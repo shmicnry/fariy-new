@@ -4,16 +4,16 @@ This package is the native implementation starting point shared by macOS and iOS
 
 ## Current screens
 
-- macOS: `NavigationSplitView` with grouped work, cognition and capability sections; settings stay in a fixed utility region.
-- macOS also includes a menu-bar Fairy host and an optional always-on-top draggable pet panel.
+- macOS: grouped workspace with searchable memory, learning and skills; source evidence, practice review, approval history, budgets and service diagnostics.
+- macOS also includes a menu-bar Fairy host and an optional always-on-top draggable Fairy character. The transparent stage uses the existing Fairy artwork. The character blinks, tilts toward the pointer, and reacts to speech playback.
 - The pet panel reads real worker, memory, course, approval, skill and autonomy state; it does not fabricate activity.
 - Drag position persists as normalized coordinates and clamps back into the visible frame after screen changes;
-  double-click the face opens the console, and the context menu offers console, refresh and hide.
+  drag the character to move her and double-click to bring forward the single workspace window. The pet controls offer quick chat, speech, pinning and mouse pass-through. When mouse pass-through is enabled, the desktop shows a separate clickable recovery button. The macOS menu bar and workspace settings also provide the toggle.
 - iOS: five-tab `TabView`, large navigation titles, sheets, scrolling and success haptics.
 - Initial API hydration uses structure-matched skeleton cards and respects Reduce Motion.
 - New approvals use a one-shot symbol bounce; pending work uses progress instead of looping pulse.
 - All screens use the same local Fairy API.
-- The owner token is stored in Keychain with device-only accessibility.
+- The service password is stored in Keychain with device-only accessibility. Web and native clients use password sessions.
 - Memory correction/forgetting, course assessment, approvals, skill lifecycle and autonomy candidates are actionable from the native UI.
 - The native skill detail can create one new file inside an allowlisted directory after confirmation; results include byte and SHA-256 verification.
 - Eight-second foreground polling keeps native screens close to server state.

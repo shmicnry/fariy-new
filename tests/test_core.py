@@ -160,6 +160,45 @@ def test_custom_cards_cannot_grant_permissions(client):
     )
 
 
+def test_card_template_revision_and_instance_snapshot(client):
+    draft = {"title": "读书待办", "subtype": "todo", "field_labels": ["内容"]}
+    template = post(client, "card-templates", draft, "template").json()
+    path = "/v2/card-templates/" + template["id"]
+    body = {
+        "title": "读书待办", "text": "读方田篇", "subtype": "todo",
+        "template_id": template["id"], "template_revision": template["revision"],
+    }
+    instance = post(client, "cards", body, "instance").json()
+    assert instance["template"]["field_labels"] == ["内容"]
+    assert instance["action_authority"] is False
+
+    changed = client.put(path, json={**draft, "field_labels": ["任务"], "revision": 1})
+    assert changed.status_code == 200 and changed.json()["revision"] == 2
+    assert post(client, "cards", body, "stale").status_code == 409
+    assert client.delete(path + "?revision=2").status_code == 200
+    assert not client.get("/v2/card-templates").json()
+    assert post(client, "cards", body, "instance").json() == instance
+    assert client.get("/v2/cards").json()[0]["template"]["field_labels"] == ["内容"]
+
+
+def test_approval_template_creates_only_pending_note_confirmation(client):
+    draft = {"title": "笔记复核", "subtype": "approval", "field_labels": ["事项"]}
+    template = post(client, "card-templates", draft, "template").json()
+    body = {
+        "title": "笔记复核", "text": "复核方田笔记",
+        "template_id": template["id"], "template_revision": 1,
+    }
+    assert post(client, "cards", {**body, "subtype": "todo"}, "wrong-type").status_code == 422
+    pending = post(client, "approvals", body, "approval").json()
+    assert pending["action"] == "save_note" and pending["decision"] is None
+    assert not client.get("/v2/notes").json()
+    changed = client.put("/v2/card-templates/" + template["id"],
+                         json={**draft, "enabled": False, "revision": 1})
+    assert changed.status_code == 200
+    assert post(client, "approvals", {**body, "template_revision": 2}, "disabled").status_code == 409
+    assert post(client, "approvals", body, "approval").json() == pending
+
+
 def test_timezone_required(client):
     assert (
         post(
@@ -382,3 +421,16 @@ def test_mac_config_is_inert(client):
         "com.apple.TextEdit"
     ]
     assert client.post("/v2/mac/runs").status_code == 501
+
+def test_transfer_preview_retry_and_integrity(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAIRY_DATA_ROOT", str(tmp_path))
+    body = {"filename": "学习笔记.txt", "content_base64": "ZmFpcnk="}
+    response = post(client, "transfers", body, "transfer-A")
+    assert response.status_code == 200
+    item = response.json()
+    assert post(client, "transfers", body, "transfer-A").json()["id"] == item["id"]
+    assert "content_base64" not in client.get("/v2/transfers").json()[0]
+    assert client.get("/v2/transfers/" + item["id"]).content == b"fairy"
+    assert post(client, "transfers", {**body, "filename": "../notes"}, "transfer-B").status_code == 422
+    (tmp_path / "transfers" / item["sha256"]).write_bytes(b"changed")
+    assert client.get("/v2/transfers/" + item["id"]).status_code == 409

@@ -1,9 +1,11 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-type="software">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#2563eb">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <meta name="theme-color" content="#245ace">
   <meta name="color-scheme" content="light dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -12,21 +14,41 @@
   <link rel="icon" href="/assets/fairy-icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
   <link rel="stylesheet" href="/assets/style.css">
-  <title>Fairy</title>
+  <link rel="stylesheet" href="/assets/workspace.css">
+  <link rel="stylesheet" href="/assets/console.css">
+  <title>Fairy 服务管理后台</title>
 </head>
 <body>
+  <section class="access-screen" aria-labelledby="accessTitle">
+    <div class="access-card continuous-surface">
+      <div class="access-brand">
+        <img class="access-icon" src="/assets/fairy-icon.svg" width="84" height="84" alt="">
+        <span class="access-name">Fairy</span>
+        <span class="access-context">服务管理后台</span>
+      </div>
+      <div class="access-form">
+        <h1 id="accessTitle">登录</h1>
+        <form id="login" hidden>
+          <label>
+            <span>密码</span>
+            <input id="password" type="password" autocomplete="current-password" required maxlength="256">
+          </label>
+          <button id="signIn" class="button button-primary">登录</button>
+        </form>
+        <p id="accessError" role="status">正在检查本机服务…</p>
+      </div>
+    </div>
+  </section>
   <aside class="sidebar">
     <div class="sidebar-identity">
-      <div class="window-chrome" aria-hidden="true"><i></i><i></i><i></i></div>
-      <h1>Fairy</h1>
-      <p>认知与自主能力工作台</p>
+      <img class="sidebar-brand" src="/assets/fairy-icon.svg" width="38" height="38" alt="">
+      <div><h1>Fairy</h1><p>服务管理后台</p></div>
     </div>
     <div class="sidebar-scroll">
       <nav id="nav" aria-label="Fairy 管理导航"></nav>
     </div>
     <div class="sidebar-utility">
       <nav id="systemNav" aria-label="Fairy 系统导航"></nav>
-      <p class="hint">开发版 0.3<br>状态以真实 API 为准</p>
     </div>
   </aside>
   <div
@@ -39,19 +61,21 @@
   ></div>
   <main>
     <header>
-      <div>
-        <h1 id="title">运行概览</h1>
+      <div class="page-heading">
+        <p id="pageGroup" class="page-group">概览与运行</p>
+        <h1 id="title">运行总览</h1>
         <p id="status">未连接</p>
       </div>
       <div class="header-actions">
+        <button id="pageFinder" class="button button-secondary" type="button" aria-haspopup="dialog">
+          <span class="finder-title">查找页面</span>
+          <span class="finder-compact-title">页面菜单</span>
+        </button>
         <button id="notificationButton" class="icon-button notification-button" type="button" aria-label="打开通知中心" title="通知中心">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 10a5.5 5.5 0 0 1 11 0v4l1.5 2.5h-14L6.5 14zM10 19h4"/></svg>
           <span id="notificationBadge" class="notification-badge" hidden>0</span>
         </button>
-        <form id="login">
-          <input id="token" type="password" placeholder="本地服务令牌" autocomplete="off" aria-label="服务令牌">
-          <button>连接</button>
-        </form>
+        <button id="logout" class="button button-secondary" type="button">退出登录</button>
       </div>
     </header>
     <section id="syncNotice" class="sync-notice" hidden role="status">
@@ -61,28 +85,6 @@
     <section id="content" aria-live="polite"></section>
     <p id="error" role="alert"></p>
   </main>
-  <nav id="mobileTabs" class="mobile-tabs" aria-label="iPhone 导航">
-    <a href="#overview">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V20h-6v-6h-4v6H4z"/></svg>
-      <span>运行</span>
-    </a>
-    <a href="#chat">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5h14v10H9l-4 3z"/></svg>
-      <span>对话</span>
-    </a>
-    <a href="#memories">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5 14.1 10l5.9.3-4.6 3.7 1.4 5.8-4.8-3.4-5 3.4 1.5-5.8L4 10.3l6-.3z"/></svg>
-      <span>记忆</span>
-    </a>
-    <a href="#learning">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5.5h6a2 2 0 0 1 2 2v11a2 2 0 0 0-2-2h-6zM19.5 5.5h-4a2 2 0 0 0-2 2v11a2 2 0 0 1 2-2h4z"/></svg>
-      <span>学习</span>
-    </a>
-    <a href="#more" data-overflow>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h5v5H5zM14 6h5v5h-5zM5 15h5v5H5zM14 15h5v5h-5z"/></svg>
-      <span>更多</span>
-    </a>
-  </nav>
   <dialog id="detailDialog" class="detail-dialog" aria-labelledby="dialogTitle">
     <div class="dialog-surface continuous-surface">
       <div class="dialog-header">

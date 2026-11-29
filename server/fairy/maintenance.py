@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from uuid import uuid4
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import psycopg
 from psycopg import sql
@@ -25,7 +25,8 @@ def native_url(database_url):
     parsed = urlsplit(database_url.replace("postgresql+psycopg://", "postgresql://", 1))
     if parsed.scheme != "postgresql":
         raise ValueError("postgresql_database_required")
-    return urlunsplit(parsed)
+    query = urlencode(parse_qsl(parsed.query, keep_blank_values=True), quote_via=quote)
+    return urlunsplit(parsed._replace(query=query))
 
 
 def tool(name):

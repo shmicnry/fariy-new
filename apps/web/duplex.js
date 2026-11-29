@@ -1,3 +1,6 @@
+import {character, trackMouth} from './workspace.js';
+import {explain} from './p1.js';
+
 const workStateLabels = {
     QUEUED: '排队中',
     RUNNING: '处理中',
@@ -17,7 +20,7 @@ const orbLabels = {
 };
 
 export async function renderDuplex(ui) {
-    const {el, api, panel, button, controlLabel, openDialog, closeDialog, showToast, getToken} = ui;
+    const {el, api, panel, button, controlLabel, validateFields, openDialog, closeDialog, showToast} = ui;
     let disposed = false;
     let connected = false;
     let ready = false;
@@ -28,6 +31,7 @@ export async function renderDuplex(ui) {
     let processor = null;
     let worksTimer = null;
     let flashTimer = null;
+    let stopMouth;
     let playing = null;
     let worksSnapshot = '';
     const queue = [];
@@ -39,6 +43,7 @@ export async function renderDuplex(ui) {
     stagePanel.append(el('p', '直接开口和 Fairy 说话：她边听边想，回应时你随时可以插话打断；短促的附和（比如「嗯」「对」）不会打断她。', 'muted'));
     const stage = el('div', undefined, 'duplex-stage');
     stage.dataset.state = 'disconnected';
+    const actor = character(ui, {label:'全双工对话'});
     const orbWrap = el('div', undefined, 'duplex-orb-wrap');
     const orb = el('div', undefined, 'duplex-orb');
     orbWrap.append(
@@ -51,29 +56,35 @@ export async function renderDuplex(ui) {
     for (let i = 0; i < 5; i += 1) bars.append(el('span'));
     const stateLabel = el('p', orbLabels.disconnected, 'duplex-state-label');
     stateLabel.setAttribute('aria-live', 'polite');
-    stage.append(orbWrap, bars, stateLabel);
+    const voiceState = el('div', undefined, 'duplex-voice-state');
+    voiceState.append(orbWrap, bars, stateLabel);
+    stage.append(actor, voiceState);
     stagePanel.append(stage);
     const setOrb = (state) => {
         const next = orbLabels[state] ? state : 'idle';
         stage.dataset.state = next;
         stateLabel.textContent = orbLabels[next];
+        actor.updateInteraction(next === 'disconnected' ? 'idle' : playing ? 'speaking' : next);
     };
 
     const controls = el('div', undefined, 'button-row duplex-controls');
     const connectBtn = el('button', '开始对话', 'button button-primary');
     connectBtn.type = 'button';
+    const canConnect = location.protocol !== 'file:' && Boolean(navigator.mediaDevices?.getUserMedia && window.AudioContext);
     const restoreConnect = () => {
-        connectBtn.disabled = false;
+        connectBtn.disabled = !canConnect;
         connectBtn.textContent = '开始对话';
         connectBtn.className = 'button button-primary';
     };
+    restoreConnect();
+    if (!canConnect) stagePanel.append(el('p', '全双工对话需要连接 Fairy 服务并使用支持麦克风的浏览器。', 'muted'));
     connectBtn.onclick = () => {
         if (connected) teardown('对话结束');
         else connect();
     };
     const interruptBtn = button('中断', async () => {
         if (!connected) throw new Error('请先开始对话');
-        send({type: 'interrupt'});
+        if (!send({type: 'interrupt'})) throw Error('连接已断开，请重新连接。');
     });
     const delegateBtn = el('button', '委派后台任务', 'button button-secondary');
     delegateBtn.type = 'button';
@@ -84,21 +95,21 @@ export async function renderDuplex(ui) {
         }
         const body = el('div', undefined, 'confirm-content');
         const textarea = el('textarea');
-        textarea.rows = 4;
-        controlLabel('任务内容', textarea, body, '任务会在后台运行，结果将在你空闲时播报。');
+        controlLabel('任务说明', textarea, body, {rows: 4, maxChars: 16000, required: true, help: '任务结果会在你空闲时播报。'});
         const actions = el('div', undefined, 'button-row dialog-actions');
         const cancel = el('button', '取消', 'button button-secondary');
         cancel.type = 'button';
         cancel.onclick = closeDialog;
         const submit = button('开始委派', async () => {
+            if (!validateFields(textarea)) return false;
             const text = textarea.value.trim();
-            if (!text) throw new Error('请先填写任务内容');
-            send({type: 'delegate', text});
+            if (!send({type: 'delegate', text})) throw Error('连接已断开，已保留任务说明。');
             closeDialog();
+            return false;
         });
         actions.append(cancel, submit);
         body.append(actions);
-        openDialog('委派后台任务', body, {variant: 'modal'});
+        openDialog('委派后台任务', body, {variant: 'modal', dismissOnBackdrop: false});
         textarea.focus();
     };
     controls.append(connectBtn, interruptBtn, delegateBtn);
@@ -118,25 +129,29 @@ export async function renderDuplex(ui) {
     };
     const composer = el('div', undefined, 'duplex-composer');
     const input = el('input');
-    input.className = 'control';
     input.type = 'text';
-    input.placeholder = '也可以打字交流…';
-    input.setAttribute('aria-label', '文字输入');
+    controlLabel('文字消息', input, composer, {maxChars: 16000, required: true});
     const sendText = () => {
+        if (!validateFields(input)) return false;
         const text = input.value.trim();
-        if (!text) return;
-        if (!connected) {
-            showToast('请先开始对话', 'error');
-            return
+        if (!connected || !send({type: 'text', text})) {
+            showToast(connected ? '连接已断开，已保留文字。' : '请先开始对话', 'error');
+            return false;
         }
         addBubble('user', text);
-        send({type: 'text', text});
         input.value = '';
+        input.dispatchEvent(new Event('input', {bubbles:true}));
+        input.focus();
+        return false;
     };
-    input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') sendText();
+    const sendButton = button('发送', () => sendText());
+    input.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.repeat && !event.isComposing && event.keyCode !== 229) {
+            event.preventDefault();
+            sendButton.click();
+        }
     });
-    composer.append(input, button('发送', async () => sendText()));
+    composer.append(sendButton);
     transcriptPanel.append(composer);
 
     const worksPanel = panel('后台任务');
@@ -239,10 +254,17 @@ export async function renderDuplex(ui) {
         };
         micSource.connect(processor);
         processor.connect(audioCtx.destination);
-        const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v2/duplex/ws`);
+        let socket;
+        try {
+            socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v2/duplex/ws`);
+        } catch {
+            teardown('连接失败，请重试', 'error');
+            return;
+        }
         ws = socket;
-        socket.onopen = () => send({type: 'auth', token: getToken()});
+        socket.onopen = () => send({type: 'auth'});
         socket.onmessage = (event) => {
+            if (ws !== socket) return;
             let msg;
             try {
                 msg = JSON.parse(event.data);
@@ -252,7 +274,7 @@ export async function renderDuplex(ui) {
             handle(msg);
         };
         socket.onclose = () => {
-            if (disposed) return;
+            if (disposed || ws !== socket) return;
             if (connected) teardown('连接已断开', 'error');
             else {
                 stopMic();
@@ -286,9 +308,13 @@ export async function renderDuplex(ui) {
             case 'transcript':
                 addBubble('user', msg.text);
                 break;
-            case 'reply':
-                addBubble('assistant', msg.text, '路由 ' + (msg.route || '本地'));
+            case 'reply': {
+                const route = msg.route;
+                const source = route?.provider === 'memory' ? '已确认记忆'
+                    : route?.cloud_used ? '云副模型' : '本地主模型';
+                addBubble('assistant', msg.text, route?.model ? source + ' · ' + route.model : source);
                 break;
+            }
             case 'speech':
                 onSpeech(msg);
                 break;
@@ -306,7 +332,7 @@ export async function renderDuplex(ui) {
                 break;
             case 'error':
             case 'asr_error':
-                showToast(msg.detail || '发生错误', 'error');
+                showToast(msg.detail ? explain(msg.detail) : '发生错误', 'error');
                 break;
         }
     }
@@ -368,11 +394,17 @@ export async function renderDuplex(ui) {
         src.buffer = next.buffer;
         src.connect(audioCtx.destination);
         playing = {src, playbackKey: next.playbackKey, seq: next.seq, item: next.item};
+        const started = audioCtx.currentTime;
+        actor.updateInteraction('speaking');
+        stopMouth?.();
+        stopMouth = trackMouth(actor, next.buffer, () => playing?.src === src ? audioCtx.currentTime - started : null);
         src.onended = () => {
-            const was = playing;
+            if (playing?.src !== src) return;
             playing = null;
-            if (was && was.src === src) ack(next.item, next.seq, !next.item.cancelled && !disposed);
+            stopMouth?.();
+            ack(next.item, next.seq, !next.item.cancelled && !disposed);
             pump();
+            if (!playing) setOrb(stage.dataset.state);
         };
         src.start();
     }
@@ -425,6 +457,7 @@ export async function renderDuplex(ui) {
             } catch { /* 已关闭 */ }
         }
         queue.length = 0;
+        stopMouth?.();
         if (playing) {
             try {
                 playing.src.stop();
@@ -446,7 +479,13 @@ export async function renderDuplex(ui) {
         }
     }
     function send(obj) {
-        if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+        if (ws?.readyState !== WebSocket.OPEN) return false;
+        try {
+            ws.send(JSON.stringify(obj));
+            return true;
+        } catch {
+            return false;
+        }
     }
     return {dispose}
 }

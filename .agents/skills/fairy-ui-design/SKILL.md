@@ -1,22 +1,26 @@
 ---
 name: fairy-ui-design
-description: Design or audit Fairy’s macOS, iPhone, PWA, and native interfaces so navigation, loading, disclosure, shape, state, direct manipulation, and purposeful motion explain the product before helper copy does.
+description: Refine Fairy product requirements, user flows, page specs, and interactive prototypes, or design and audit its web admin, macOS, iPhone, and PWA interfaces.
 ---
 
-# Fairy UI Design
+# Fairy Requirements and UI Design
 
-Use this skill when designing, reviewing, or implementing any Fairy surface,
-including memory review, learning, model routing, skills, approvals, Mac
-operations, autonomy, notifications, PWA, and SwiftUI screens.
+## Choose the scope
 
-Read
-[references/design-standards.md](references/design-standards.md) before making
-visual or interaction decisions. Read
-[references/interaction-patterns.md](references/interaction-patterns.md) when
-changing sidebars, loading states, progressive disclosure, continuous corners,
-or named motion effects. Read
-[references/sources-and-rationale.md](references/sources-and-rationale.md) when
-traceability to the source material matters.
+- **Requirements or PRD review:** use [requirements and flows](references/requirements-and-flows.md).
+  Reconcile the current brief, relevant prior decisions, and available evidence.
+  Preserve existing requirement IDs and turn uncertain claims into checkable questions.
+- **Page design or prototype:** use [page design and prototype handoff](references/prototype-handoff.md).
+  Carry the relevant requirements into screen, control, state, and acceptance specs.
+  Choose fidelity and tools according to the review question.
+- **UI implementation or audit:** use [design standards](references/design-standards.md)
+  and the applicable [interaction patterns](references/interaction-patterns.md).
+  Check the actual controls from their normal entry points. A focused visual change
+  can start with the existing requirements and affected states.
+
+For an end-to-end request, connect the problem and flow to the page spec, prototype,
+and acceptance evidence. Read [sources and rationale](references/sources-and-rationale.md)
+when attribution or a design reference matters.
 
 ## Direction
 
@@ -61,9 +65,10 @@ traceability to the source material matters.
    implementing it. Prefer opacity, transform,
    color and small number changes. Never animate layout dimensions, large blur,
    or looping decoration. Respect reduced motion.
-11. Preserve platform behavior: macOS uses dense sidebar, toolbar, menus,
-   keyboard, drag, hover and adjustable panes; iPhone uses 44pt targets, bottom
-   navigation, sheets, safe areas, haptics and gesture-led hierarchy.
+11. Identify the surface before making navigation decisions. The Fairy web
+    admin uses a desktop sidebar and a page menu in the header at narrow
+    widths. Native iPhone can use a tab bar, sheets, safe areas, and 44pt
+    targets. A narrow PWA viewport retains the web admin role.
 
 ## Workflow
 

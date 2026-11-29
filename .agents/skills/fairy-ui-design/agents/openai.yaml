@@ -1,5 +1,5 @@
 interface:
-  display_name: "Fairy UI Design"
-  short_description: "Functional UI for Fairy cognition surfaces."
-  default_prompt: "Use $fairy-ui-design to audit and redesign Fairy interfaces."
+  display_name: "Fairy Requirements and UI Design"
+  short_description: "Fairy requirements, user flows, and interface design."
+  default_prompt: "Use $fairy-ui-design to turn this Fairy requirement into a user flow, page spec, and acceptance criteria."
   brand_color: "#235F79"

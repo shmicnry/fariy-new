@@ -407,7 +407,7 @@ class Service:
                 )
             return view(r)
 
-    def custom_card(self, title, text, subtype, remind_at, key):
+    def custom_card(self, title, text, subtype, remind_at, key, template_id=None, template_revision=None):
         if subtype not in ("note", "todo", "reminder", "anniversary"):
             fail(422, "custom_card_cannot_authorize_actions")
         if remind_at:
@@ -416,19 +416,58 @@ class Service:
                     raise ValueError()
             except ValueError:
                 fail(422, "reminder_requires_timezone")
-        return self.create(
-            "card",
-            {
-                "title": title,
-                "text": text,
-                "type": "custom",
-                "subtype": subtype,
-                "remind_at": remind_at,
-                "choices": [],
-                "action_authority": False,
-            },
-            key,
-        )
+        payload = {
+            "title": title,
+            "text": text,
+            "type": "custom",
+            "subtype": subtype,
+            "remind_at": remind_at,
+            "choices": [],
+            "action_authority": False,
+        }
+        if template_id is None:
+            if template_revision is not None:
+                fail(422, "card_template_id_required")
+            return self.create("card", payload, key)
+        with self.db.tx() as s:
+            body = {"kind": "card", **payload, "template_id": template_id, "template_revision": template_revision}
+            cached = self.replay(s, key, body)
+            if cached is not None:
+                return cached
+            payload["template"] = self.card_template_snapshot(s, template_id, template_revision, subtype)
+            record = self.db.add(s, "owner", "card", payload)
+            self.db.emit(s, "owner", "card.created", {"id": record.id})
+            result = view(record)
+            self.remember_result(s, key, body, result)
+            return result
+
+    def card_template_snapshot(self, s, id, revision, subtype):
+        record = self.get(s, id, "card_template")
+        data = json.loads(record.payload)
+        if record.status != "active" or not data["enabled"]:
+            fail(409, "card_template_unavailable")
+        if record.revision != revision:
+            fail(409, "revision_conflict")
+        if data["subtype"] != subtype:
+            fail(422, "card_template_type_mismatch")
+        return {"template_id": record.id, "revision": record.revision, **data}
+
+    def update_card_template(self, id, revision, payload):
+        with self.db.tx() as s:
+            record = self.get(s, id, "card_template")
+            if record.status != "active":
+                fail(404, "card_template_unavailable")
+            if record.revision != revision:
+                fail(409, "revision_conflict")
+            if payload is None:
+                record.status = "deleted"
+                event = "card_template.deleted"
+            else:
+                record.payload = json.dumps(payload, ensure_ascii=False)
+                event = "card_template.updated"
+            record.revision += 1
+            self.db.emit(s, "owner", event, {"id": record.id, "revision": record.revision})
+            return view(record)
 
     def material(self, title, text, key, request_body=None):
         with self.db.tx() as s:
@@ -597,12 +636,17 @@ class Service:
             self.db.emit(s, "owner", "config.updated", {"revision": r.revision})
             return view(r)
 
-    def propose_note(self, title, text, key):
+    def propose_note(self, title, text, key, template_id=None, template_revision=None):
         with self.db.tx() as s:
             body = {"title": title, "text": text, "action": "save_note"}
+            if template_id is not None:
+                body.update(template_id=template_id, template_revision=template_revision)
+            elif template_revision is not None:
+                fail(422, "card_template_id_required")
             old = self.replay(s, key, body)
             if old is not None:
                 return old
+            template = self.card_template_snapshot(s, template_id, template_revision, "approval") if template_id is not None else None
             r = self.db.add(
                 s,
                 "owner",
@@ -616,6 +660,7 @@ class Service:
                         datetime.now(timezone.utc) + timedelta(minutes=5)
                     ).isoformat(),
                     "decision": None,
+                    **({"template": template} if template is not None else {}),
                 },
             )
             self.db.emit(s, "owner", "approval.proposed", {"id": r.id})

@@ -818,7 +818,8 @@ def test_pwa_shell_is_served_and_does_not_cache_api(env):
     assert 'class="sidebar-identity"' in shell
     assert 'class="sidebar-scroll"' in shell
     assert 'class="sidebar-utility"' in shell
-    assert 'data-overflow' in shell
+    assert 'id="pageFinder"' in shell
+    assert 'class="mobile-tabs"' not in shell
 
     styles = client.get("/assets/style.css").text
     assert ".route-skeleton" in styles

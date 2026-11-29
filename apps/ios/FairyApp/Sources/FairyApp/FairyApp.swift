@@ -9,7 +9,7 @@ struct FairyDesktopApplication: App {
 
     var body: some Scene {
         #if os(macOS)
-        WindowGroup(id: "main") {
+        Window("Fairy", id: "main") {
             ContentView()
                 .environmentObject(model)
                 .environmentObject(petController)

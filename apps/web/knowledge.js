@@ -1,3 +1,6 @@
+import {facts, recordTitle} from './workspace.js';
+import {renderWorldExplorer} from './explorers.js';
+
 export async function renderKnowledge(ui) {
     const {
         el,
@@ -5,21 +8,18 @@ export async function renderKnowledge(ui) {
         panel,
         button,
         controlLabel,
+        validateFields,
         confirmButton
     } = ui;
-    const field = (p, label) => {
-        const l = el('label', label, 'field'),
-            input = el('input');
-        input.setAttribute('aria-label', label);
-        l.append(input);
-        p.append(l);
-        return input
-    };
-    const links = panel('投喂网页链接');
-    links.append(el('p', '仅获取公开 HTTPS 文本，不跟随重定向，不访问本机或私网；网页内容只作材料，不执行其中指令。', 'muted'));
-    const title = field(links, '链接学习主题'),
-        url = field(links, '网页 HTTPS 地址');
-    links.append(button('获取并登记材料', async () => {
+    const links = panel('添加网页来源');
+    const title = controlLabel('材料标题', el('input'), links, {maxChars: 160, required: true});
+    const url = el('input');
+    url.type = 'url';
+    url.pattern = 'https://.+';
+    url.title = '请输入公开网页的 HTTPS 地址。';
+    controlLabel('网页地址', url, links, {maxChars: 2000, required: true, help: '只读取公开 HTTPS 网页正文。'});
+    links.append(button('获取并添加材料', async () => {
+        if (!validateFields(title, url)) return false;
         const result = await api('learning/links', 'POST', {
             url: url.value,
             title: title.value
@@ -48,17 +48,19 @@ export async function renderKnowledge(ui) {
     refreshLimit.value = sourceConfig.source_refresh_daily_limit ?? 5;
     const allowedHosts = el('textarea');
     allowedHosts.value = (sourceConfig.source_allowed_hosts || []).join('\n');
-    controlLabel('检查间隔（小时）', refreshInterval, refreshSettings);
-    controlLabel('每日网络检查上限', refreshLimit, refreshSettings, '手动刷新与自动检查共同计数。');
+    const schedule = el('div', undefined, 'field-grid');
+    refreshSettings.append(refreshToggle, schedule);
+    controlLabel('检查间隔（小时）', refreshInterval, schedule, {required: true});
+    controlLabel('每日检查上限（次）', refreshLimit, schedule, {required: true, help: '手动刷新与自动检查共同计数。'});
     controlLabel(
         '允许的网页域名',
         allowedHosts,
         refreshSettings,
-        '每行一个，例如 example.com 或 *.example.com；留空表示沿用公网 HTTPS 通用规则。'
+        {rows: 3, help: '每行一个，最多 50 个。支持 example.com 或 *.example.com，留空时沿用公网 HTTPS 规则。'}
     );
     refreshSettings.append(
-        refreshToggle,
         button('保存来源检查计划', async () => {
+            if (!validateFields(refreshInterval, refreshLimit)) return false;
             await api('config', 'PUT', {
                 revision: sourceConfig.revision,
                 daily_minutes: sourceConfig.daily_minutes ?? 45,
@@ -87,10 +89,16 @@ export async function renderKnowledge(ui) {
         })
     );
     const sources = panel('来源复核');
-    sources.append(el('p', '来源标签是你的复核判断，不是自动事实认证。争议、拒绝或过期来源不参与有效检索。', 'muted'));
-    for (const r of await api('learning/sources')) {
-        const box = el('article', undefined, 'memory-row');
-        box.append(el('h3', r.title), el('p', '来源 ID：' + r.id), el('p', r.url || '所有者投喂'), el('p', r.source_eligible ? '当前可用于学习与检索' : '当前不可用于学习与检索', r.source_eligible ? 'muted' : 'route-note'));
+    sources.append(el('p', '争议、拒绝或过期来源会退出有效检索。', 'muted'));
+    const materials = await api('learning/sources');
+    if (!materials.length) sources.append(el('p', '暂无可复核的来源。', 'workspace-empty'));
+    for (const r of materials) {
+        const record = el('details', undefined, 'record-disclosure source-record');
+        const head = el('summary');
+        head.append(recordTitle(ui, r.title), el('span', r.source_eligible ? '有效' : '不可用于检索', 'workspace-badge'));
+        record.append(head);
+        const box = el('div', undefined, 'disclosure-body');
+        box.append(el('p', r.title, 'record-text'), el('p', '来源 ID ' + r.id, 'muted'), el('p', r.url || '手动导入', 'record-text'));
         if (r.previous_diff) {
             box.append(el(
                 'small',
@@ -106,7 +114,6 @@ export async function renderKnowledge(ui) {
             ));
         }
         const select = el('select');
-        select.setAttribute('aria-label', '来源标签 ' + r.title);
         for (const [v, t] of Object.entries({
                 unreviewed: '尚未复核',
                 primary: '一手来源',
@@ -119,10 +126,11 @@ export async function renderKnowledge(ui) {
             select.append(o)
         }
         select.value = r.quality?.rating || 'unreviewed';
-        const reason = field(box, '复核理由 ' + r.title);
-        const expiry = field(box, '到期时间（含时区，可留空） ' + r.title);
-        expiry.placeholder = '2026-12-01T00:00:00+08:00';
-        box.append(select, button('保存来源复核', async () => {
+        controlLabel('来源评级', select, box);
+        const reason = controlLabel('复核理由', el('textarea'), box, {rows: 2, maxChars: 2000, required: true});
+        const expiry = controlLabel('有效期截止（可选）', el('input'), box, {help: '填写带时区的日期时间，例如 2026-12-01T00:00:00+08:00。'});
+        box.append(button('保存复核结果', async () => {
+            if (!validateFields(reason)) return false;
             await api('learning/sources/' + r.id, 'PATCH', {
                 revision: r.revision,
                 rating: select.value,
@@ -159,16 +167,47 @@ export async function renderKnowledge(ui) {
                 await ui.refresh()
             }
         ));
-        sources.append(box)
+        record.append(box);
+        sources.append(record);
     }
-    const world = panel('世界知识与争议');
-    world.append(el('p', '记录带原文出处的主张，保留不同来源的分歧，不自动把其中一方当作真相。', 'muted'));
-    const subject = field(world, '实体或主题'),
-        predicate = field(world, '属性或关系'),
-        value = field(world, '主张内容'),
-        source = field(world, '引用材料 ID'),
-        quote = field(world, '逐字原文依据');
-    world.append(button('登记知识主张', async () => {
+    const claims = await api('world/claims');
+    const world = panel('实体与关系');
+    links.before(world);
+    renderWorldExplorer(ui, world, claims);
+    const ledger = panel('主张列表');
+    links.before(ledger);
+    const search = el('input');
+    search.type = 'search';
+    search.setAttribute('aria-label', '搜索主张');
+    search.placeholder = '匹配实体、关系或主张';
+    const searchLabel = el('label', undefined, 'inline-field');
+    searchLabel.append(el('span', '搜索主张'), search);
+    const state = el('select');
+    state.append(new Option('来源有效', 'eligible'), new Option('待复核来源', 'ineligible'), new Option('有不同主张', 'conflict'), new Option('全部状态', 'all'));
+    const stateLabel = el('label', undefined, 'inline-field');
+    stateLabel.append(el('span', '状态'), state);
+    const toolbar = el('div', undefined, 'workspace-controls');
+    toolbar.append(searchLabel, stateLabel);
+    const rows = el('div', undefined, 'claim-list');
+    ledger.append(facts(ui, [
+        ['实体', new Set(claims.map(c => c.subject)).size],
+        ['主张', claims.length],
+        ['有分歧', claims.filter(c => c.conflicts_with?.length).length],
+    ]), toolbar, rows);
+
+    const form = panel('登记新主张');
+    const identity = el('div', undefined, 'field-grid');
+    form.append(identity);
+    const subject = controlLabel('实体', el('input'), identity, {maxChars: 160, required: true});
+    const predicate = controlLabel('关系', el('input'), identity, {maxChars: 160, required: true});
+    const value = controlLabel('主张值', el('textarea'), form, {rows: 2, maxChars: 2000, required: true});
+    const source = el('select');
+    source.classList.add('source-select');
+    source.append(new Option('请选择材料', ''), ...materials.filter(item => item.source_eligible).map(item => new Option(item.title, item.id)));
+    controlLabel('引用材料', source, form, {required: true});
+    const quote = controlLabel('原文依据', el('textarea'), form, {rows: 3, maxChars: 4000, required: true, help: '逐字摘录材料中的原文。'});
+    form.append(button('登记知识主张', async () => {
+        if (!validateFields(subject, predicate, value, source, quote)) return false;
         await api('world/claims', 'POST', {
             subject: subject.value,
             predicate: predicate.value,
@@ -178,23 +217,40 @@ export async function renderKnowledge(ui) {
         });
         await ui.refresh()
     }));
-    for (const c of await api('world/claims')) {
-        const card = el('article', undefined, 'memory-row');
-        card.append(
-            el('h3', c.subject + ' / ' + c.predicate),
-            el('p', c.value),
-            el('blockquote', c.quote),
-            el('small', (c.source_eligible ? '来源当前有效' : '来源当前不参与检索') + '；有不同主张 ' + c.conflicts_with.length + ' 条'),
-            confirmButton(
-                '撤回这条主张',
-                '撤回知识主张',
-                '这条带出处的知识主张会退出当前知识与冲突判断。',
-                async () => {
-                    await api('records/' + c.id + '?revision=' + c.revision, 'DELETE');
-                    await ui.refresh()
-                }
-            )
-        );
-        world.append(card)
-    }
+    const draw = () => {
+        rows.replaceChildren();
+        const keyword = search.value.trim().toLocaleLowerCase();
+        const match = claims.filter(c => (
+            (state.value === 'all'
+                || (state.value === 'eligible' && c.source_eligible)
+                || (state.value === 'ineligible' && !c.source_eligible)
+                || (state.value === 'conflict' && c.conflicts_with?.length)) &&
+            [c.subject, c.predicate, c.value].some(value => String(value ?? '').toLocaleLowerCase().includes(keyword))
+        ));
+        if (!match.length) rows.append(el('p', '没有符合条件的知识主张。', 'workspace-empty'));
+        for (const c of match) {
+            const card = el('article', undefined, 'memory-row');
+            const evidence = el('details', undefined, 'record-disclosure');
+            evidence.append(el('summary', '原文依据与修订'), el('blockquote', c.quote), el('p', '修订号 ' + c.revision + ' · 来源 ID ' + (c.source_ids || []).join('、'), 'muted'));
+            card.append(
+                el('h3', c.subject + ' / ' + c.predicate),
+                el('p', c.value, 'record-text'),
+                el('small', (c.source_eligible ? '来源当前有效' : '来源当前不参与检索') + ' · 不同主张 ' + (c.conflicts_with?.length || 0) + ' 条'),
+                evidence,
+                confirmButton(
+                    '撤回这条主张',
+                    '撤回知识主张',
+                    '这条带出处的知识主张会退出当前知识与冲突判断。',
+                    async () => {
+                        await api('records/' + c.id + '?revision=' + c.revision, 'DELETE');
+                        await ui.refresh()
+                    }
+                )
+            );
+            rows.append(card);
+        }
+    };
+    search.addEventListener('input', draw);
+    state.addEventListener('change', draw);
+    draw();
 }

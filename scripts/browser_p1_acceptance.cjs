@@ -41,9 +41,9 @@ const assert = require('node:assert/strict');
         recursive: true
     });
     await page.goto(base);
-    await page.getByLabel('服务令牌').fill(token);
+    await page.getByLabel('密码', {exact: true}).fill(process.env.FAIRY_PASSWORD);
     await page.getByRole('button', {
-        name: '连接',
+        name: '登录',
         exact: true
     }).click();
     await page.getByText('已连接本机服务', {

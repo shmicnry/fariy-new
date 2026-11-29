@@ -29,9 +29,9 @@ const assert = require('node:assert/strict');
         recursive: true
     });
     await page.goto(base);
-    await page.getByLabel('服务令牌').fill(process.env.FAIRY_TOKEN);
+    await page.getByLabel('密码', {exact: true}).fill(process.env.FAIRY_PASSWORD);
     await page.getByRole('button', {
-        name: '连接',
+        name: '登录',
         exact: true
     }).click();
     await page.getByText('已连接本机服务').waitFor();
@@ -154,7 +154,7 @@ const assert = require('node:assert/strict');
     fs.writeFileSync('docs/implementation/browser-results.json', JSON.stringify({
         suite: 'isolated local HTTP + Chromium',
         status: 'passed',
-        checks: ['token login', 'text material registration', 'worker checkpoint', 'manual assessment', 'non-executable acquired knowledge', 'source memory and mind projection', 'approval executes one internal note', 'inert Mac allowlist persistence', '390px no horizontal overflow', 'no browser runtime errors'],
+        checks: ['password login', 'text material registration', 'worker checkpoint', 'manual assessment', 'non-executable acquired knowledge', 'source memory and mind projection', 'approval executes one internal note', 'inert Mac allowlist persistence', '390px no horizontal overflow', 'no browser runtime errors'],
         screenshots: fs.readdirSync(dir),
         real_model_tested: false,
         mac_actions_performed: false

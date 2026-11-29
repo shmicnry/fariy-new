@@ -1,13 +1,16 @@
 from __future__ import annotations
 import asyncio
+import base64
+import binascii
+import hashlib
+import tempfile
 import json
 from datetime import datetime, timezone
 import os
 import secrets
 from pathlib import Path
-from urllib.parse import urlparse
 from typing import Literal
-from fastapi import FastAPI, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
@@ -38,6 +41,7 @@ from .maintenance import health_status as backup_health_status
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
 from .duplex import DuplexRuntime, DuplexSession
+from .web_login import COOKIE, WebLogin, matching_origin
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -123,6 +127,32 @@ class Card(Text):
     title: str = Field(min_length=1, max_length=160)
     subtype: Literal["note", "todo", "reminder", "anniversary"] = "note"
     remind_at: str | None = None
+    template_id: str | None = Field(default=None, max_length=100)
+    template_revision: int | None = Field(default=None, ge=1)
+
+
+class CardTemplate(Strict):
+    title: str = Field(min_length=1, max_length=160)
+    subtype: Literal["note", "todo", "reminder", "anniversary", "approval"]
+    field_labels: list[str] = Field(min_length=1, max_length=6)
+    enabled: bool = True
+
+    @field_validator("field_labels")
+    @classmethod
+    def validate_field_labels(cls, labels):
+        clean = [label.strip() for label in labels]
+        if any(not label or len(label) > 60 for label in clean) or len(set(clean)) != len(clean):
+            raise ValueError("invalid_card_template_fields")
+        return clean
+
+
+class CardTemplateUpdate(CardTemplate):
+    revision: int = Field(ge=1)
+
+
+class ApprovalRequest(Material):
+    template_id: str | None = Field(default=None, max_length=100)
+    template_revision: int | None = Field(default=None, ge=1)
 
 
 class Assessment(Strict):
@@ -266,7 +296,6 @@ class DevicePair(Strict):
 
 
 def create_app(url=None, token=None, transport=None, secrets_dir=None):
-    Path("var").mkdir(exist_ok=True)
     database_url = url or os.getenv("FAIRY_DATABASE_URL")
     if not database_url:
         raise RuntimeError("database_url_required")
@@ -374,9 +403,6 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @app.middleware("http")
     async def local_boundary(request, call_next):
-        from urllib.parse import urlsplit
-        from fastapi.responses import JSONResponse
-
         host = request.url.hostname
         trusted_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
         if os.getenv("FAIRY_ALLOW_LAN") == "1":
@@ -388,17 +414,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         if (host or "").casefold() not in trusted_hosts:
             return JSONResponse({"detail": "loopback_host_required"}, status_code=421)
         origin = request.headers.get("origin")
-        if origin:
-            parsed = urlsplit(origin)
-            if (
-                parsed.hostname != host
-                or parsed.port != request.url.port
-                or parsed.scheme != request.url.scheme
-            ):
-                return JSONResponse({"detail": "same_origin_required"}, status_code=403)
+        if origin and not matching_origin(origin, host, request.url.port, request.url.scheme):
+            return JSONResponse({"detail": "same_origin_required"}, status_code=403)
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'"
         )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -406,7 +426,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     secret = token if token is not None else os.getenv("FAIRY_TOKEN", "")
 
-    async def auth(authorization: str = Header(default="")):
+    web_login = WebLogin(os.getenv("FAIRY_WEB_PASSWORD_FILE"))
+    web_login.register(app)
+
+    async def auth(request: Request, authorization: str = Header(default="")):
         if not secret:
             fail(503, "server_token_not_configured")
         if secrets.compare_digest(
@@ -417,6 +440,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             device_id = devices.authenticate(authorization[7:])
             if device_id:
                 return {"principal": "device", "device_id": device_id}
+        session_id = request.cookies.get(COOKIE)
+        if not authorization and web_login.authenticated(session_id):
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                web_login.require_origin(request)
+            return {"principal": "owner", "device_id": None, "web_session": session_id}
         fail(401, "unauthorized")
 
     async def key(idempotency_key: str = Header(min_length=1, max_length=128)):
@@ -440,6 +468,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "scope": "owner",
             "principal": "confirmed_by_token",
             "storage": db.engine.dialect.name,
+            "data_directory": os.getenv("FAIRY_DATA_ROOT"),
             "text_model": bool(model_settings.runtime()["ollama_model"]),
             "primary_provider": "ollama",
             "cloud_fallback_configured": model_settings.public()["cloud_ready"],
@@ -727,6 +756,64 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def material(body: Material, k=Depends(key)):
         return service.material(body.title, body.text, k)
 
+    @api.get("/transfers")
+    def transfers(session=Depends(auth)):
+        owner_only(session)
+        return service.list("file_transfer")
+
+    def transfer_root():
+        directory = os.environ.get("FAIRY_DATA_ROOT") or app.state.worker_state_dir
+        return Path(directory) / "transfers"
+
+    @api.post("/transfers")
+    def upload_transfer(body: FileMaterial, k=Depends(key), session=Depends(auth)):
+        owner_only(session)
+        name = body.filename.strip()
+        if name in ("", ".", "..") or "/" in name or chr(92) in name or any(ord(ch) < 32 for ch in name):
+            fail(422, "invalid_filename")
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except (ValueError, binascii.Error):
+            fail(422, "invalid_file_encoding")
+        if not 0 < len(content) <= 1048576:
+            fail(422, "transfer_size_out_of_range")
+        digest = hashlib.sha256(content).hexdigest()
+        data = {"filename": name, "size": len(content), "sha256": digest}
+        directory = transfer_root()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with db.tx() as tx:
+            fingerprint = {"kind": "file_transfer", **data}
+            prior = service.replay(tx, k, fingerprint)
+            if prior is not None:
+                return prior
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as staged:
+                try:
+                    staged.write(content)
+                    staged.flush()
+                    os.fsync(staged.fileno())
+                    os.replace(staged.name, directory / digest)
+                finally:
+                    Path(staged.name).unlink(missing_ok=True)
+            row = db.add(tx, "owner", "file_transfer", data)
+            result = view(row)
+            db.emit(tx, "owner", "transfer.created", {"id": row.id})
+            service.remember_result(tx, k, fingerprint, result)
+            return result
+
+    @api.get("/transfers/{id}")
+    def download_transfer(id: str, session=Depends(auth)):
+        owner_only(session)
+        with db.sessions() as tx:
+            row = service.get(tx, id, "file_transfer")
+            if row.status != "active":
+                fail(404, "transfer_unavailable")
+            data = json.loads(row.payload)
+        path = transfer_root() / data["sha256"]
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != data["sha256"]:
+            fail(409, "transfer_content_unavailable")
+        return FileResponse(path, filename=data["filename"], media_type="application/octet-stream",
+                            headers={"Cache-Control": "no-store"})
+
     @api.post("/learning/files")
     def file_material(body: FileMaterial, k=Depends(key)):
         return LearningService(db).ingest(body.filename, body.content_base64, k)
@@ -901,16 +988,35 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @api.post("/cards")
     def card(body: Card, k=Depends(key)):
         return service.custom_card(
-            body.title, body.text, body.subtype, body.remind_at, k
+            body.title, body.text, body.subtype, body.remind_at, k,
+            body.template_id, body.template_revision,
         )
 
     @api.get("/cards")
     def cards():
         return service.list("card")
 
+    @api.get("/card-templates")
+    def templates():
+        return service.list("card_template")
+
+    @api.post("/card-templates")
+    def create_template(body: CardTemplate, k=Depends(key)):
+        return service.create("card_template", body.model_dump(), k)
+
+    @api.put("/card-templates/{id}")
+    def update_template(id: str, body: CardTemplateUpdate):
+        return service.update_card_template(
+            id, body.revision, body.model_dump(exclude={"revision"})
+        )
+
+    @api.delete("/card-templates/{id}")
+    def delete_template(id: str, revision: int = Query(ge=1)):
+        return service.update_card_template(id, revision, None)
+
     @api.post("/approvals")
-    def propose(body: Material, k=Depends(key)):
-        return service.propose_note(body.title, body.text, k)
+    def propose(body: ApprovalRequest, k=Depends(key)):
+        return service.propose_note(body.title, body.text, k, body.template_id, body.template_revision)
 
     @api.get("/approvals")
     def approvals():
@@ -1224,6 +1330,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if session["device_id"] and not devices.active(session["device_id"]):
                     yield 'event: device.revoked\ndata: {"type":"device.revoked"}\n\n'
                     return
+                if session.get("web_session") and not web_login.authenticated(session["web_session"]):
+                    yield 'event: session.expired\ndata: {"type":"session.expired"}\n\n'
+                    return
                 batch = events(cursor, 100)
                 for event in batch:
                     cursor = event["seq"]
@@ -1257,11 +1366,13 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             await websocket.close(code=4421)
             return
         origin = websocket.headers.get("origin")
-        if origin:
-            host_header = (websocket.headers.get("host") or "").split(":")[0]
-            if (urlparse(origin).hostname or "").casefold() != host_header.casefold():
-                await websocket.close(code=4403)
-                return
+        same_origin = matching_origin(
+            origin, websocket.url.hostname, websocket.url.port,
+            "https" if websocket.url.scheme == "wss" else "http",
+        )
+        if origin and not same_origin:
+            await websocket.close(code=4403)
+            return
         try:
             first = await asyncio.wait_for(websocket.receive(), timeout=5)
         except (asyncio.TimeoutError, WebSocketDisconnect):
@@ -1275,13 +1386,16 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             hello = {}
         supplied = hello.get("token", "") if isinstance(hello, dict) and hello.get("type") == "auth" else ""
         device_id = None
+        web_session = None
         if not secret or not isinstance(supplied, str):
             await websocket.close(code=4401)
             return
         if not secrets.compare_digest(supplied.encode(), secret.encode()):
             if supplied.startswith("fd_"):
                 device_id = devices.authenticate(supplied)
-            if not device_id:
+            if not supplied and same_origin and web_login.authenticated(websocket.cookies.get(COOKIE)):
+                web_session = websocket.cookies.get(COOKIE)
+            if not device_id and not web_session:
                 await websocket.close(code=4401)
                 return
         session = DuplexSession(websocket, duplex, "dx-" + secrets.token_hex(8))
@@ -1295,8 +1409,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         })
         duplex.adopt_completed(session)
 
-        async def watch_device():
-            while devices.active(device_id):
+        async def watch_auth():
+            while devices.active(device_id) if device_id else web_login.authenticated(web_session):
                 await asyncio.sleep(1)
             session.close()
             try:
@@ -1304,7 +1418,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             except (RuntimeError, WebSocketDisconnect):
                 pass
 
-        watcher = asyncio.create_task(watch_device()) if device_id else None
+        watcher = asyncio.create_task(watch_auth()) if device_id or web_session else None
         try:
             while not session.closed:
                 raw = await websocket.receive()

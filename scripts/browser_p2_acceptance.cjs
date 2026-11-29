@@ -15,9 +15,9 @@ const assert = require('node:assert/strict');
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(process.env.FAIRY_TEST_URL || 'http://127.0.0.1:18844');
-    await page.getByLabel('服务令牌').fill(process.env.FAIRY_TOKEN);
+    await page.getByLabel('密码', {exact: true}).fill(process.env.FAIRY_PASSWORD);
     await page.getByRole('button', {
-        name: '连接',
+        name: '登录',
         exact: true
     }).click();
     await page.getByText('已连接本机服务', {

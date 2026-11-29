@@ -12,7 +12,7 @@ const evolutionSample = {
 };
 
 export async function renderAutonomy(ui) {
-    const {el, api, panel, button, controlLabel, confirmButton} = ui;
+    const {el, api, panel, button, controlLabel, validateFields, confirmButton} = ui;
     const configs = await api('config');
     const config = configs[0] || {
         revision: 0, daily_minutes: 45, pet_enabled: false,
@@ -32,20 +32,17 @@ export async function renderAutonomy(ui) {
     minutes.min = 0;
     minutes.max = 240;
     minutes.value = config.autonomy_daily_minutes;
-    minutes.setAttribute('aria-label', '每日自主分钟');
     const items = el('input');
     items.type = 'number';
     items.min = 0;
     items.max = 100;
     items.value = config.autonomy_daily_items;
-    items.setAttribute('aria-label', '每日自主候选数');
     const topicEnabled = el('input');
     topicEnabled.type = 'checkbox';
     topicEnabled.checked = Boolean(config.autonomy_topic_enabled);
     topicEnabled.setAttribute('aria-label', '启用主题选题');
     const topics = el('textarea');
     topics.value = (config.autonomy_topics || []).join('\n');
-    topics.setAttribute('aria-label', '自主主题列表');
     const metrics = el('div', undefined, 'metric-grid');
     const minuteMetric = el('article', undefined, 'metric');
     const minuteValue = el('strong', '0 / 0');
@@ -85,14 +82,17 @@ export async function renderAutonomy(ui) {
     const enabledLabel = el('label', undefined, 'check');
     enabledLabel.append(enabled, el('span', '启用受预算约束的自主候选'));
     autonomy.append(enabledLabel);
-    controlLabel('每日自主时长（分钟）', minutes, autonomy);
-    controlLabel('每日候选数量', items, autonomy);
+    const limits = el('div', undefined, 'field-grid');
+    autonomy.append(limits);
+    controlLabel('每日自主时长（分钟）', minutes, limits, {required: true});
+    controlLabel('每日候选上限（个）', items, limits, {required: true});
     const topicLabel = el('label', undefined, 'check');
     topicLabel.append(topicEnabled, el('span', '把我登记的主题纳入自主候选'));
     autonomy.append(topicLabel);
-    controlLabel('自主主题（每行一个）', topics, autonomy, '需先在「知识与来源」配置允许域名，主题候选才会产生；学习仍通过你可见的来源导入完成，不会自动浏览网页。');
+    controlLabel('自主学习主题', topics, autonomy, {rows: 3, help: '每行填写一个主题，最多 20 个，每个最多 120 个字符。生成候选前请在「世界模型」配置允许的网页域名。'});
     autonomy.append(
         button('保存自主预算', async () => {
+            if (!validateFields(minutes, items)) return false;
             await api('config', 'PUT', {
                 revision: config.revision,
                 daily_minutes: config.daily_minutes,
@@ -216,8 +216,9 @@ export async function renderAutonomy(ui) {
         }
         if (['active', 'paused'].includes(goal.status)) {
             const summary = el('textarea');
-            controlLabel('完成结果与验证依据', summary, row);
+            controlLabel('结果与验收依据', summary, row, {rows: 4, maxChars: 8000, required: true});
             row.append(button('完成并结算', async () => {
+                if (!validateFields(summary)) return false;
                 await api('autonomy/goals/' + goal.id + '/complete', 'POST', {
                     revision: goal.revision,
                     summary: summary.value,
@@ -243,6 +244,7 @@ export async function renderAutonomy(ui) {
     }
 
     const lab = panel('隔离进化实验');
+    autonomy.before(lab);
     lab.append(el('p', '固定用例由所有者提供，候选输出只在记录中比较。评分器不可被候选修改，实验通过也不会自动部署运行版本。', 'muted'));
     const currentRelease = await api('evolution/release');
     lab.append(el('p', currentRelease
@@ -257,7 +259,8 @@ export async function renderAutonomy(ui) {
     };
     const experimentInput = el('textarea');
     experimentInput.value = JSON.stringify(evolutionSample, null, 2);
-    controlLabel('实验用例与候选输出（JSON）', experimentInput, lab, '固定输入只用于隔离比较，不会自动改动运行版本。');
+    experimentInput.classList.add('code-field');
+    controlLabel('评测用例与候选输出（JSON）', experimentInput, lab, {rows: 9, help: '编辑示例 JSON 后可运行隔离评测。'});
     lab.append(button('运行隔离评测', async () => {
         let body;
         try {

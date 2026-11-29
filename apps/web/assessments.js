@@ -8,26 +8,19 @@ export async function renderAssessments(ui) {
         api,
         panel,
         button,
+        controlLabel,
+        validateFields,
         confirmButton
     } = ui;
-    const make = (p, label, type = 'input') => {
-        const l = el('label', label, 'field'),
-            x = el(type);
-        x.setAttribute('aria-label', label);
-        l.append(x);
-        p.append(l);
-        return x
-    };
+    const make = (parent, title, type, options) => controlLabel(title, el(type), parent, options);
     const form = panel('固定题目测验');
     form.append(el('p', '由你预先确定答案，本地模型作答、程序评分。开卷使用你选择的原文依据；闭卷不提供材料。分数不代表模型参数已学习或具备通用迁移能力。', 'muted'));
-    const title = make(form, '测验名称'),
-        evidence = make(form, '测验原文依据');
-    const sourceLabel = el('label', '测验材料', 'field');
+    const title = make(form, '测验名称', 'input', {maxChars: 160, required: true});
     const source = el('select');
-    source.setAttribute('aria-label', '测验材料');
+    source.classList.add('source-select');
     const sourceMaterials = await api('learning/sources');
     if (!sourceMaterials.length) {
-        const empty = el('option', '请先在「学习中心」投喂材料');
+        const empty = el('option', '请先在「学习中心」添加材料');
         empty.value = '';
         empty.disabled = true;
         empty.selected = true;
@@ -36,7 +29,7 @@ export async function renderAssessments(ui) {
     for (const material of sourceMaterials) {
         const option = el(
             'option',
-            material.title + ' · ' + (material.quality?.rating || 'unreviewed')
+            material.title
         );
         option.value = material.id;
         option.disabled = !material.source_eligible;
@@ -45,11 +38,11 @@ export async function renderAssessments(ui) {
     }
     const firstEligible = [...source.options].find(option => !option.disabled);
     if (firstEligible) source.value = firstEligible.value;
-    sourceLabel.append(source);
-    form.append(sourceLabel);
-    const question = make(form, '题目', 'textarea'),
-        options = make(form, '备选答案（每行一个）', 'textarea'),
-        correct = make(form, '正确选项（从1开始）');
+    controlLabel('引用材料', source, form, {required: true});
+    const evidence = make(form, '原文依据', 'textarea', {rows: 3, maxChars: 4000, required: true});
+    const question = make(form, '题干', 'textarea', {rows: 2, maxChars: 1000, required: true}),
+        options = make(form, '备选答案', 'textarea', {rows: 3, required: true, help: '每行填一个答案，共 2–6 个，每个最多 1,000 个字符。'}),
+        correct = make(form, '正确选项序号', 'input', {required: true, help: '从 1 开始。'});
     correct.type = 'number';
     correct.min = 1;
     correct.max = 6;
@@ -57,9 +50,11 @@ export async function renderAssessments(ui) {
     const items = [],
         preview = el('div');
     const add = () => {
+        if (!validateFields(question, options, correct)) return false;
         const choices = options.value.split('\n').map(x => x.trim()).filter(Boolean),
             index = Number(correct.value) - 1;
         if (!question.value.trim() || choices.length < 2 || choices.length > 6 || !Number.isInteger(index) || index < 0 || index >= choices.length) throw Error('请填写题目、2–6个选项，并选择正确答案序号');
+        if (choices.some(choice => Array.from(choice).length > 1000)) throw Error('每个备选答案最多 1,000 个字符。');
         if (items.length >= 10) throw Error('每份测验最多10题');
         items.push({
             question: question.value.trim(),
@@ -68,11 +63,13 @@ export async function renderAssessments(ui) {
         });
         preview.append(el('p', '第' + items.length + '题：' + question.value.trim() + '（正确答案：' + choices[index] + '）'));
         question.value = '';
+        question.dispatchEvent(new Event('input'));
         options.value = '';
         correct.value = 1
     };
     form.append(button('加入题目', add), preview, el('p', '每份1–10题。标准答案只用于程序评分，不会发送给模型。', 'muted'), button('保存固定题目', async () => {
-        if (question.value.trim()) add();
+        if (!validateFields(title, source, evidence)) return false;
+        if ((question.value.trim() || options.value.trim()) && add() === false) return false;
         await api('learning/quizzes', 'POST', {
             title: title.value,
             source_id: source.value,
@@ -88,16 +85,16 @@ export async function renderAssessments(ui) {
         '本地模型只生成候选题。你必须核对原文、修改答案并确认后，草稿才会变成可执行测验。',
         'muted'
     ));
-    const draftTitle = make(drafts, '草稿标题'),
-        draftEvidence = make(drafts, '草稿原文依据'),
-        draftCount = make(drafts, '生成题目数量');
+    const draftTitle = make(drafts, '草稿名称', 'input', {maxChars: 160, required: true});
+    const draftSource = el('select');
+    draftSource.classList.add('source-select');
+    controlLabel('引用材料', draftSource, drafts, {required: true});
+    const draftEvidence = make(drafts, '原文依据', 'textarea', {rows: 3, maxChars: 4000, required: true});
+    const draftCount = make(drafts, '生成题数', 'input', {required: true});
     draftCount.type = 'number';
     draftCount.min = 1;
     draftCount.max = 5;
     draftCount.value = 3;
-    const draftSourceLabel = el('label', '草稿材料', 'field');
-    const draftSource = el('select');
-    draftSource.setAttribute('aria-label', '草稿材料');
     for (const material of sourceMaterials) {
         const option = el('option', material.title);
         option.value = material.id;
@@ -105,10 +102,9 @@ export async function renderAssessments(ui) {
         draftSource.append(option);
     }
     if (firstEligible) draftSource.value = source.value;
-    draftSourceLabel.append(draftSource);
     drafts.append(
-        draftSourceLabel,
         button('生成待审阅草稿', async () => {
+            if (!validateFields(draftTitle, draftSource, draftEvidence, draftCount)) return false;
             const result = await api('learning/quizzes/drafts', 'POST', {
                 source_id: draftSource.value,
                 title: draftTitle.value,
@@ -126,7 +122,6 @@ export async function renderAssessments(ui) {
         const row = el('article', undefined, 'memory-row');
         const reviewTitle = el('input');
         reviewTitle.value = draft.title;
-        reviewTitle.setAttribute('aria-label', '草稿确认标题');
         const reviewQuestions = el('textarea');
         reviewQuestions.value = JSON.stringify(
             draft.questions.map(({question, choices, correct_index}) => ({
@@ -137,18 +132,17 @@ export async function renderAssessments(ui) {
             null,
             2
         );
-        reviewQuestions.setAttribute('aria-label', '草稿题目核对');
+        reviewQuestions.classList.add('code-field');
         row.append(
             el('h3', draft.title),
             el('p', '模型 ' + draft.model + ' · 待人工审阅 · 尚不可执行', 'route-note'),
-            el('blockquote', draft.evidence),
-            el('label', '草稿确认标题', 'field'),
-            el('label', '草稿题目核对', 'field')
+            el('blockquote', draft.evidence)
         );
-        row.querySelectorAll('label')[0].append(reviewTitle);
-        row.querySelectorAll('label')[1].append(reviewQuestions);
+        controlLabel('测验名称', reviewTitle, row, {maxChars: 160, required: true});
+        controlLabel('题目与答案（JSON）', reviewQuestions, row, {rows: 7, required: true});
         row.append(
             button('确认并创建测验', async () => {
+                if (!validateFields(reviewTitle, reviewQuestions)) return false;
                 let questions;
                 try {
                     questions = JSON.parse(reviewQuestions.value);

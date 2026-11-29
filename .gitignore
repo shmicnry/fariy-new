@@ -10,3 +10,9 @@ var/
 build/
 **/.build/
 *.egg-info/
+
+# Optional owner-supplied portrait and face layers are local assets.
+apps/web/fairy-character.png
+apps/web/fairy-blink.png
+apps/web/fairy-speak.png
+apps/ios/FairyApp/Assets.xcassets/FairyDesktop*.imageset/

@@ -45,6 +45,13 @@ def test_future_schema_refused(tmp_path):
         Store(url)
 
 
+def test_native_postgres_backup_url_encodes_socket_spaces():
+    from fairy.maintenance import native_url
+
+    url = "postgresql+psycopg://owner@/fairy?host=%2Ftmp%2FFairy+Data&port=5432"
+    assert native_url(url) == "postgresql://owner@/fairy?host=%2Ftmp%2FFairy%20Data&port=5432"
+
+
 def test_postgres_backup_restore_and_digest(tmp_path):
     source_url = postgres_database()
     target_url = postgres_database()

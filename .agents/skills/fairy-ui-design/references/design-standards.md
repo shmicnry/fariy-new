@@ -1,6 +1,6 @@
 # Fairy UI Design Language and Interaction Standard
 
-Version 1.1. This is the normative design reference for Fairy web, PWA, macOS,
+Version 1.2. This is the normative design reference for Fairy web, PWA, macOS,
 and iPhone interfaces.
 
 ## 1. Product direction
@@ -48,6 +48,16 @@ with a drawer or page that contains the object.
 ## 3. Visual tokens
 
 ### Color
+
+The Fairy web admin uses the blue-and-white palette from the running web
+stylesheets. Use the existing roles `--canvas`, `--surface`, `--ink`,
+`--accent`, `--line`, and `--focus` in `apps/web/style.css` and its workspace
+overrides. In the light theme, the workspace canvas is `#F6F8FC`, the
+surface is `#FFFFFF`, and the accent is `#245ACE`. Keep the runtime's
+dark-theme overrides and use the deep canvas locally where it serves a view.
+
+Native palette baseline. Prefer the current native theme definitions when
+working in existing code.
 
 - Canvas: `#EAF0F3`
 - Deep canvas: `#DFE8ED`
@@ -131,7 +141,12 @@ Rules:
 
 - Visible labels remain after input.
 - Help text appears only for privacy, format, or safety constraints.
-- Inline validation describes the fix.
+- Inline validation describes the fix and places focus at the first invalid
+  control. Put action errors in the active surface, including inside a dialog.
+- Source input bounds from the actual contract. A count or truncation indicator
+  must use the documented unit. Keep an accessible way to read the full value.
+- On failed submit, preserve edits. Refresh the changed data region when a
+  full-page refresh would interrupt editing or lose selection.
 - Enter submits only when composition has ended; IME candidate selection must
   never send the message.
 - Shift+Enter inserts a line break in message composers.
@@ -163,8 +178,10 @@ Rules:
   in secondary ink; reserve full-strength text for selection and current state.
 - When the middle list overflows, only that region scrolls. Top identity and
   bottom settings/help/version remain stable.
-- On iPhone, convert persistent sidebar navigation into the platform's tab,
-  sheet or push-navigation structure; do not reproduce the desktop sidebar.
+- For the web admin and its PWA, use desktop sidebar navigation and a compact
+  header menu in narrow windows. Keep every admin destination reachable. The
+  bottom tab bar belongs to appropriate native iPhone surfaces.
+- On native iPhone, use the platform's tab, sheet, or push-navigation structure.
 
 ### Skill lifecycle
 

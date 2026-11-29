@@ -30,8 +30,9 @@ Use a three-region structure on macOS and dense web workspaces:
    capabilities merely to shorten the list.
 6. Middle region: `min-height: 0; overflow: auto; overscroll-behavior: contain`.
    Keep focus visible while scrolling and preserve the selected row.
-7. iPhone uses bottom navigation plus sheets or a pushed page for overflow. The
-   desktop sidebar is not a mobile pattern.
+7. The web admin keeps its service-management role at narrow widths. A header
+   menu or search exposes the same routes; native iPhone can use tabs, sheets,
+   or pushed pages for its own navigation.
 
 For Fairy, preserve visibility of operational groups such as 工作台, 记忆与学习,
 能力与控制, and 自主性. Move version, help, diagnostics and account-level settings

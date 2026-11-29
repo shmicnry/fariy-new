@@ -1,0 +1,154 @@
+export const cardTypes = {note: '便笺', todo: '待办', reminder: '提醒', anniversary: '纪念日', approval: '事项确认'};
+
+export function renderCardPreview(ui, card, target, bodyText) {
+    const {el} = ui;
+    const badge = el('span', cardTypes[card.subtype] || '卡片', 'workspace-badge');
+    const title = el('strong', card.title || '未命名卡片');
+    target.replaceChildren(badge, title);
+    if (bodyText !== undefined) target.append(el('p', bodyText, 'record-text'));
+    if (card.field_labels?.length) {
+        const fields = el('dl', undefined, 'card-preview-fields');
+        for (const label of card.field_labels) {
+            fields.append(el('dt', label), el('dd', label === card.field_labels[0] && bodyText ? bodyText : '示例内容'));
+        }
+        target.append(fields);
+    }
+    if (card.subtype === 'approval') {
+        const buttons = el('div', undefined, 'approval-preview');
+        buttons.setAttribute('aria-label', '事项确认卡按钮示例');
+        buttons.append(el('span', '批准一次'), el('span', '拒绝请求'));
+        target.append(buttons);
+    }
+}
+
+export async function renderCardTemplates(ui) {
+    const {el, api, panel, button, controlLabel, validateFields, confirmButton} = ui;
+    const p = panel('卡片模板编辑器');
+    const templates = await api('card-templates');
+    const grid = el('div', undefined, 'template-studio');
+    const list = el('nav', undefined, 'template-list');
+    list.setAttribute('aria-label', '已保存的卡片模板');
+    const edit = el('div', undefined, 'template-editor');
+    const preview = el('article', undefined, 'card-preview template-preview');
+    preview.setAttribute('aria-label', '卡片实时预览');
+    grid.append(list, edit, preview);
+    p.append(grid);
+    let selected;
+    const passive = (text, listener) => {
+        const b = el('button', text, 'flow-choice');
+        b.type = 'button';
+        b.addEventListener('click', listener);
+        return b;
+    };
+    function draw(t) {
+        selected = t;
+        list.replaceChildren(passive('新建卡片模板', () => draw(null)));
+        if (!templates.length) list.append(el('p', '暂无已保存模板。', 'workspace-empty'));
+        for (const template of templates) {
+            const row = passive(template.title, () => draw(template));
+            row.setAttribute('aria-pressed', String(selected?.id === template.id));
+            row.append(el('small', cardTypes[template.subtype] + ' · ' + (template.enabled ? '已启用' : '已停用') + ' · v' + template.revision, 'muted'));
+            list.append(row);
+        }
+
+        edit.replaceChildren(el('h3', t ? '编辑卡片模板' : '新建卡片模板'));
+        const title = controlLabel('模板名称', el('input'), edit, {required: true, maxChars: 160});
+        title.value = t?.title || '';
+        title.dispatchEvent(new Event('input'));
+        const type = el('select');
+        type.append(...Object.entries(cardTypes).map(([id,name]) => new Option(name, id)));
+        type.value = t?.subtype || 'note';
+        controlLabel('模板类别', type, edit);
+        const fields = el('textarea');
+        fields.value = (t?.field_labels || ['内容']).join('\n');
+        controlLabel('展示字段', fields, edit, {required: true, rows: 3, help: '每行一个字段，最多 6 个，每项最多 60 字。'});
+        const enabled = el('input');
+        enabled.type = 'checkbox';
+        enabled.checked = t?.enabled ?? true;
+        const availability = el('label', undefined, 'check');
+        availability.append(enabled, el('span', '可在对话中调用'));
+        edit.append(availability);
+        const draft = () => ({title: title.value.trim(), subtype: type.value,
+            field_labels: fields.value.split('\n').map(text => text.trim()).filter(Boolean), enabled: enabled.checked});
+        const drawPreview = () => renderCardPreview(ui, draft(), preview);
+        for (const control of [title,type,fields]) control.addEventListener('input', drawPreview);
+        drawPreview();
+
+        edit.append(button('保存模板', async () => {
+            if (!validateFields(title, fields)) return false;
+            const data = draft();
+            if (data.field_labels.length > 6 || new Set(data.field_labels).size !== data.field_labels.length
+                || data.field_labels.some(label => Array.from(label).length > 60)) {
+                fields.setCustomValidity('请填写最多 6 个互不重复的展示字段，每项最多 60 字。');
+                validateFields(fields);
+                fields.setCustomValidity('');
+                return false;
+            }
+            const saved = t ? await api('card-templates/' + encodeURIComponent(t.id), 'PUT', {...data, revision:t.revision})
+                : await api('card-templates', 'POST', data);
+            const index = templates.findIndex(item => item.id === saved.id);
+            if (index < 0) templates.push(saved);
+            else templates[index] = saved;
+            draw(saved);
+        }));
+        if (t) edit.append(confirmButton('删除模板', '删除卡片模板', '此模板将从对话选择器移除，已创建的卡片保留。', async () => {
+            await api('card-templates/' + encodeURIComponent(t.id) + '?revision=' + t.revision, 'DELETE');
+            templates.splice(templates.findIndex(item => item.id === t.id), 1);
+            draw(templates[0]);
+        }));
+    }
+    draw(templates[0]);
+}
+
+export async function mountCardComposer(ui, parent, text, progress) {
+    const {el, api, button, controlLabel, validateFields} = ui;
+    const all = await api('card-templates').catch(() => []);
+    const templates = all.filter(template => template.enabled);
+    const box = el('details', undefined, 'record-disclosure chat-card-picker');
+    box.append(el('summary', '从模板发送卡片'));
+    parent.append(box);
+    if (!templates.length) {
+        const link = el('a', '在卡片管理启用模板');
+        link.href = '#cards';
+        box.append(link);
+        return;
+    }
+    const select = el('select');
+    select.append(...templates.map(item => new Option(item.title, item.id)));
+    controlLabel('卡片模板', select, box);
+    const preview = el('article', undefined, 'card-preview');
+    const status = el('p', '', 'muted');
+    status.setAttribute('role', 'status');
+    const template = () => templates.find(item => item.id === select.value);
+    const draw = () => renderCardPreview(ui, template(), preview, text.value || '卡片正文预览');
+    select.addEventListener('change', draw);
+    text.addEventListener('input', () => { if (box.open) draw(); });
+    box.addEventListener('toggle', () => { if (box.open) draw(); });
+    const review = el('a', '查看处理结果');
+    review.hidden = true;
+    box.append(preview, button('发送卡片', async () => {
+        if (text.disabled || !validateFields(text)) return false;
+        const current = template();
+        const content = text.value;
+        text.disabled = true;
+        try {
+            if (current.subtype === 'approval') {
+                await api('approvals', 'POST', {title: current.title, text: content,
+                    template_id:current.id, template_revision:current.revision});
+                review.href = '#approvals';
+                status.textContent = '事项确认已送交待确认队列。';
+            } else {
+                await api('cards', 'POST', {title: current.title, text:content, subtype:current.subtype,
+                    template_id:current.id, template_revision:current.revision});
+                review.href = '#cards';
+                status.textContent = '卡片已保存。';
+            }
+            review.hidden = false;
+            progress.textContent = status.textContent;
+            text.value = '';
+            text.dispatchEvent(new Event('input'));
+        } finally {
+            text.disabled = false;
+        }
+    }), status, review);
+}

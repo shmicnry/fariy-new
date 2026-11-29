@@ -30,6 +30,12 @@
 
 Fairy 0.3 实现 **Ollama 本地主模型 + 可配置云副模型 + 可审阅记忆 + 学习与世界知识 + 技能/Mac + iPhone/Mac 界面 + 自主预算与隔离进化实验**。当前版本还增加了 macOS 常驻 worker/API、全页面 SSE 更新、通知中心、本地 TTS/OCR、只读 Mac helper 和 SwiftUI 操作页面。
 
+## V4.1 三端交付
+
+iPhone 使用对话、互传、搜索、设置四栏。在搜索页可继续进入记忆、学习和待确认，按关键词查找已载入的消息、文件、记忆或课程。Mac 设置和网页「设备与连接」提供同一所有者的文件收发入口。服务端接受非空且不超过 1 MiB 的文件，元数据保存在 PostgreSQL，正文按 SHA-256 放入数据根的 transfers 目录。完整恢复需要同时备份该目录与数据库。
+
+Mac 的全局桌宠允许和本机可见分别控制。私有人物图层仅在本机打包时加入，公共代码使用 Fairy 图标作为缺省形象。运行 `scripts/package_macos.sh /path/to/Fairy.dmg` 生成 ad hoc 签名的 Apple Silicon 本机包。
+
 ## 当前可以做什么
 
 - 先调用本机 Ollama 原生 `/api/chat`。本地明确表示能力/知识不足，或发生已配置的技术故障时，最多调用一次云副模型。
@@ -87,7 +93,7 @@ Ollama 应已启动，且模型已经安装。本次在你的机器上使用已�
 
 「Mac 操作」页可配置应用与目录允许范围。`mac_execute` 只有在至少一个允许应用存在时才能开启；开启后仍需要安装并限时授权 `Mac 启动允许应用` 技能，返回结果明确标为“窗口未验证”。`mac_file_write` 与目录范围同时开启后，可逐次授权 `Mac 创建允许文件`，仅在允许目录内创建 `0600` 新文件，不覆盖已有文件，并回读字节与 SHA-256。系统仍不允许任意 shell、参数透传、键盘/指针注入、屏幕录制、文件追加/覆盖/删除。
 
-管理网页已是可安装 PWA。iPhone 本地用 Safari 连接可信 HTTPS 地址后，可通过“添加到主屏幕”使用大标题、底部标签栏、44pt 控件、毛玻璃和安全区布局。Service Worker 只缓存静态外壳，不缓存 `/v2/` API 数据。
+管理网页已是可安装 PWA。iPhone 本地用 Safari 连接可信 HTTPS 地址后，可通过“添加到主屏幕”使用页头菜单、44pt 控件、毛玻璃和安全区布局。Service Worker 只缓存静态外壳，不缓存 `/v2/` API 数据。
 
 默认 API 只接受回环 Host。物理 iPhone 接入时，应通过可信 HTTPS 反代或 Tailscale Serve，并同时设置：
 
@@ -96,7 +102,7 @@ export FAIRY_ALLOW_LAN=1
 export FAIRY_ALLOWED_HOSTS='你的精确HTTPS主机名'
 ```
 
-只监听可信私有网络，不应把 `0.0.0.0:8010` 明文暴露到公网。原生 SwiftUI 页面的地址栏可填写该 HTTPS 地址，所有者令牌保存到 Keychain。
+只监听可信私有网络，不应把 `0.0.0.0:8010` 明文暴露到公网。原生 SwiftUI 页面的地址栏可填写该 HTTPS 地址，登录密码保存到 Keychain。
 
 ### 体验记忆闭环
 
@@ -108,7 +114,19 @@ export FAIRY_ALLOWED_HOSTS='你的精确HTTPS主机名'
 
 纠正保留历史，遗忘清除对应记忆版本；原始材料/对话证据保留供手动查看。需要删除来源时使用来源删除 API，会级联失效其派生内容。不保证清除 PostgreSQL 物理页、已有备份或供应商副本。
 
-## 常驻 API 与学习 worker
+## macOS 数据目录与网页登录
+
+在 DMG 打开「安装 Fairy 服务」，首次安装会让你选择数据文件夹。也可以在本机运行：
+
+```sh
+/opt/homebrew/bin/python3.12 scripts/fairy_local.py install --data-folder /Volumes/FastStorage/Fairy
+```
+
+安装器需要 Homebrew Python 3.12 和 PostgreSQL 16。它会把代码和单一 Python 运行环境装在本机，将数据保存在所选目录的 `fairy-data-v1` 下。其中 `database` 保存记忆、技能、学习记录与配置，`state` 保存凭据与运行状态，`models` 保存本地语音模型，`backups` 保存备份。Ollama 模型仍由 Ollama 管理。重新运行安装器可选择其他目录，迁移时核对数据库记录数量并保留旧数据供恢复。外置盘不在时服务等待重连，避免写入同名本机目录。
+
+安装完成后访问 `http://127.0.0.1:8010/`。首次安装在服务终端中设置密码，浏览器和原生客户端都使用此密码连接。浏览器刷新保留会话，原生客户端将密码存入钥匙串。「设备与连接」显示当前数据目录。服务只监听本机。受信的旧设备与命令行自动化仍可走兼容 API，网页和原生客户端都使用密码。浏览器验收脚本使用环境变量 `FAIRY_PASSWORD`。
+
+## 开发部署的独立 API 和学习 worker
 
 macOS 用户级 LaunchAgent 使用独立运行副本和共享状态目录，避免后台进程受 `Documents` 目录 TCC 限制：
 

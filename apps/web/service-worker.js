@@ -1,13 +1,19 @@
-const CACHE = 'fairy-shell-v26';
+const CACHE = 'fairy-shell-v35';
 const SHELL = [
   '/',
   '/assets/style.css',
+  '/assets/workspace.css',
+  '/assets/workspace.js',
+  '/assets/explorers.js',
+  '/assets/cards.js',
+  '/assets/console.css',
   '/assets/app.js',
   '/assets/p1.js',
   '/assets/knowledge.js',
   '/assets/assessments.js',
   '/assets/p3.js',
   '/assets/p5.js',
+  '/assets/duplex.js',
   '/assets/manifest.webmanifest',
   '/assets/fairy-icon.svg',
   '/assets/fairy-icon-192.png',
@@ -29,7 +35,7 @@ self.addEventListener('activate', event => {
 
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/v2/')) return;
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin || (url.pathname.startsWith('/v2/') || url.pathname.startsWith('/auth/'))) return;
   event.respondWith(
     fetch(event.request)
       .then(response => {

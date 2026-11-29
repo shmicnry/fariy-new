@@ -17,8 +17,8 @@ const token = process.env.FAIRY_TOKEN;
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base);
-    await page.getByLabel('服务令牌').fill(token);
-    await page.getByRole('button', {name: '连接', exact: true}).click();
+    await page.getByLabel('密码', {exact: true}).fill(process.env.FAIRY_PASSWORD);
+    await page.getByRole('button', {name: '登录', exact: true}).click();
     await page.getByText('已连接本机服务', {exact: true}).waitFor();
     await page.locator('#nav a[href="#learning"]').click();
 

@@ -1,5 +1,13 @@
+import {mountCardComposer} from './cards.js';
+import {trackMouth} from './workspace.js';
+
 // Model settings, reviewed memory and conversation use the same authenticated API.
 const errors = {
+    revision_conflict: '这条记录已更新，请刷新后再试。',
+    empty_text: '请填写消息内容。',
+    card_template_unavailable: '这个卡片模板已停用或删除，请重新选择。',
+    card_template_type_mismatch: '卡片类型与已保存的模板不匹配。',
+    invalid_card_template_fields: '每个展示字段须填写且不可重复。',
     model_not_configured: '请先在「模型与路由」选择本地模型。',
     local_unavailable: 'Ollama 当前不可用，请确认本机服务已启动且模型已安装。',
     local_timeout: '本地模型超时。可以缩短问题、调整超时或选择其他本地模型。',
@@ -49,30 +57,22 @@ const fields = ['ollama_base_url', 'ollama_model', 'local_timeout_seconds', 'loc
 
 const taskLabels = { chat: '对话', reasoning: '推理', code: '代码', writing: '写作' };
 
-function field(ui, parent, title, value = '', type = 'text') {
-    const label = ui.el('label', title, 'field');
+function field(ui, parent, title, value = '', type = 'text', options) {
     const input = ui.el(type === 'textarea' ? 'textarea' : 'input');
     if (type !== 'textarea') input.type = type;
     input.value = value;
-    input.setAttribute('aria-label', title);
-    label.append(input);
-    parent.append(label);
-    return input;
+    return ui.controlLabel(title, input, parent, options);
 }
 
 function choice(ui, parent, title, values, value) {
-    const label = ui.el('label', title, 'field');
     const select = ui.el('select');
-    select.setAttribute('aria-label', title);
     for (const [v, text] of values) {
         const o = ui.el('option', text);
         o.value = v;
         select.append(o)
     }
     select.value = value;
-    label.append(select);
-    parent.append(label);
-    return select;
+    return ui.controlLabel(title, select, parent);
 }
 
 function check(ui, parent, title, value) {
@@ -136,8 +136,8 @@ export async function renderModels(ui) {
     };
     const local = ui.panel('本地主模型');
     local.append(ui.el('p', '每轮先交给本机 Ollama。切换模型不会下载新模型。', 'muted'));
-    const url = field(ui, local, 'Ollama 地址', cfg.ollama_base_url);
-    const name = field(ui, local, '本地模型名称', cfg.ollama_model);
+    const url = field(ui, local, 'Ollama 服务地址', cfg.ollama_base_url, 'url');
+    const name = field(ui, local, '本地模型名称', cfg.ollama_model, 'text', {maxChars: 160, required: true});
     const installed = ui.el('div');
     installed.className = 'model-list';
     local.append(ui.button('检测本机模型', async () => {
@@ -145,13 +145,16 @@ export async function renderModels(ui) {
         installed.replaceChildren();
         installed.append(ui.el('p', result.reachable ? 'Ollama 已连接，点击模型名称进行选择。' : '无法连接 Ollama，请检查本机服务。'));
         for (const m of result.models.filter(m => !m.capabilities.length || m.capabilities.includes('completion'))) installed.append(ui.button(m.name, () => {
-            name.value = m.name
+            name.value = m.name;
+            name.dispatchEvent(new Event('input', {bubbles: true}));
         }));
     }), installed);
-    const ctx = field(ui, local, '上下文窗口', cfg.local_context_window, 'number');
+    const limits = ui.el('div', undefined, 'field-grid');
+    local.append(limits);
+    const ctx = field(ui, limits, '上下文窗口（Token）', cfg.local_context_window, 'number', {required: true});
     ctx.min = 4096;
     ctx.max = 65536;
-    const timeout = field(ui, local, '本地超时（秒）', cfg.local_timeout_seconds, 'number');
+    const timeout = field(ui, limits, '请求超时（秒）', cfg.local_timeout_seconds, 'number', {required: true});
     timeout.min = 5;
     timeout.max = 180;
     const memory = choice(ui, local, '对话记忆', [
@@ -164,9 +167,9 @@ export async function renderModels(ui) {
         const card = { id: p.id || newId(), refs: {} };
         const box = ui.el('div', undefined, 'profile-card');
         const grid = ui.el('div', undefined, 'profile-grid');
-        card.refs.name = field(ui, grid, '档案名称', p.name || '');
-        card.refs.model = field(ui, grid, '模型名称', p.model || '');
-        card.refs.context_window = field(ui, grid, '上下文窗口', p.context_window ?? 16384, 'number');
+        card.refs.name = field(ui, grid, '档案名称', p.name || '', 'text', {maxChars: 60, required: true});
+        card.refs.model = field(ui, grid, '模型名称', p.model || '', 'text', {maxChars: 160, required: true});
+        card.refs.context_window = field(ui, grid, '上下文窗口（Token）', p.context_window ?? 16384, 'number');
         card.refs.context_window.min = 4096;
         card.refs.context_window.max = 65536;
         card.refs.max_output_tokens = field(ui, grid, '最大输出 Token', p.max_output_tokens ?? 1536, 'number');
@@ -187,11 +190,12 @@ export async function renderModels(ui) {
     local.append(localList, addLocalBtn);
     const cloud = ui.panel('云副模型');
     const enabled = check(ui, cloud, '允许本地能力不足或故障时调用云副模型', cfg.cloud_enabled);
-    const base = field(ui, cloud, '云接口地址（兼容 Chat Completions）', cfg.cloud_base_url);
+    const base = field(ui, cloud, '云服务接口地址', cfg.cloud_base_url, 'url', {maxChars: 500, help: '填写兼容 Chat Completions 的服务地址。'});
     base.placeholder = 'https://你的服务商/v1';
-    const model = field(ui, cloud, '云模型名称', cfg.cloud_model);
+    const model = field(ui, cloud, '云模型名称', cfg.cloud_model, 'text', {maxChars: 160});
     const key = field(ui, cloud, '云 API 密钥', '', 'password');
     key.autocomplete = 'off';
+    key.maxLength = 4096;
     key.placeholder = cfg.cloud_key_configured ? '已配置，留空保持' : '尚未配置';
     const keyStatus = ui.el('p', cfg.cloud_key_configured ? '密钥已配置；服务不会返回密钥内容。' : '密钥仅保存在本机私有目录，保存后不回显。', 'muted');
     cloud.append(keyStatus);
@@ -248,12 +252,13 @@ export async function renderModels(ui) {
         const card = { id: p.id || newId(), refs: {} };
         const box = ui.el('div', undefined, 'profile-card');
         const grid = ui.el('div', undefined, 'profile-grid');
-        card.refs.name = field(ui, grid, '档案名称', p.name || '');
-        card.refs.base_url = field(ui, grid, '接口地址（兼容 Chat Completions）', p.base_url || '');
+        card.refs.name = field(ui, grid, '档案名称', p.name || '', 'text', {maxChars: 60, required: true});
+        card.refs.base_url = field(ui, grid, '云服务接口地址', p.base_url || '', 'url', {maxChars: 500});
         card.refs.base_url.placeholder = 'https://你的服务商/v1';
-        card.refs.model = field(ui, grid, '模型名称', p.model || '');
+        card.refs.model = field(ui, grid, '模型名称', p.model || '', 'text', {maxChars: 160});
         card.refs.api_key = field(ui, grid, 'API 密钥', '', 'password');
         card.refs.api_key.autocomplete = 'off';
+        card.refs.api_key.maxLength = 4096;
         card.refs.timeout_seconds = field(ui, grid, '超时（秒）', p.timeout_seconds ?? 60, 'number');
         card.refs.timeout_seconds.min = 5;
         card.refs.timeout_seconds.max = 120;
@@ -301,6 +306,8 @@ export async function renderModels(ui) {
     triggers.append(ui.el('p', '需要你补充信息或明确拒绝的回答不会自动转交云端。路由依据不是正确率证明，你也可以逐轮选择处理方式。', 'muted'));
     const status = ui.el('p', '配置版本 ' + cfg.revision, 'muted');
     triggers.append(ui.button('保存模型与路由', async () => {
+        const profiles = [...localCards, ...cloudCards].flatMap(card => Object.values(card.refs).filter(input => input.type !== 'checkbox' && input.type !== 'password'));
+        if (!ui.validateFields(url, name, ctx, timeout, base, model, quota, inputPrice, outputPrice, costLimit, ...profiles)) return false;
         const payload = {
             revision: cfg.revision
         };
@@ -446,8 +453,8 @@ export async function renderMemories(ui) {
         }), history);
         row.append(ui.button('纠正记忆', () => {
             const editor = ui.el('div');
-            const text = field(ui, editor, '纠正后的内容', m.text, 'textarea');
-            const reason = field(ui, editor, '纠正原因', '');
+            const text = field(ui, editor, '更正后的记忆', m.text, 'textarea', {rows: 5, maxChars: 16000, required: true});
+            const reason = field(ui, editor, '更正理由', '', 'textarea', {rows: 2, maxChars: 1000, required: true});
             const subject = choice(ui, editor, '纠正后的主体', [
                 ['owner', '我（用户）'],
                 ['assistant', 'Fairy（助手）'],
@@ -455,6 +462,7 @@ export async function renderMemories(ui) {
                 ['unspecified', '主体尚未明确']
             ], m.subject || 'unspecified');
             editor.append(ui.button('保存纠正', async () => {
+                if (!ui.validateFields(text, reason)) return false;
                 await ui.api('memories/' + m.id, 'PATCH', {
                     revision: m.revision,
                     text: text.value,
@@ -481,9 +489,10 @@ export async function renderMemories(ui) {
         list.append(row)
     }
     const search = ui.panel('检索当前记忆');
-    const q = field(ui, search, '检索关键词', '');
+    const q = field(ui, search, '记忆检索关键词', '', 'search', {maxChars: 1000});
     const result = ui.el('div');
     search.append(ui.button('查询记忆', async () => {
+        if (!ui.validateFields(q)) return false;
         const data = await ui.api('memories?q=' + encodeURIComponent(q.value));
         result.replaceChildren();
         if (!data.results.length) result.append(ui.el('p', '没有匹配到当前有效记忆。', 'muted'));
@@ -491,207 +500,374 @@ export async function renderMemories(ui) {
     }), result);
 }
 
-export async function renderConversation(ui) {
+let conversationDraft = '';
+export function clearConversationDraft() { conversationDraft = ''; }
+
+export async function renderConversation(ui, {parent, compact = false, actor} = {}) {
     const cfg = await ui.api('models/config');
-    const p = ui.panel('与 Fairy 对话');
+    const p = ui.panel('与 Fairy 对话', parent);
+    if (compact) p.classList.add('overview-composer');
     p.append(ui.el('p', '本地主模型：' + (cfg.ollama_model || '尚未选择') + ' · 云副模型' + (cfg.cloud_ready ? '已启用' : '未启用'), 'muted'));
-    const routing = choice(ui, p, '本轮处理方式', [
+    const routingOptions = compact ? ui.el('details', undefined, 'record-disclosure composer-routing') : p;
+    if (compact) {
+        routingOptions.append(ui.el('summary', '模型路由'));
+        p.append(routingOptions);
+    }
+    const routing = choice(ui, routingOptions, '本轮模型路由', [
         ['auto', '本机优先，必要时请副模型协助'],
         ['local_only', '仅在本机处理'],
         ['cloud_assist', '先由本机处理，再请副模型协助']
     ], 'auto');
-    const text = field(ui, p, '输入消息', '', 'textarea');
-    text.placeholder = '例如：请记住，我喜欢喝茉莉花茶。';
+    const text = field(ui, p, '消息', conversationDraft, 'textarea', {rows: compact ? 2 : 3, maxChars: 16000, required: true});
+    text.placeholder = '给 Fairy 发消息';
+    text.addEventListener('input', () => { conversationDraft = text.value; });
     const voice = await ui.api('voice/status').catch(() => ({
         local_tts: false,
         local_asr: false,
     }));
-    const speechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const browserVoice = location.protocol !== 'file:';
+    const speechRecognition = browserVoice && (window.SpeechRecognition || window.webkitSpeechRecognition);
     const localAsr = Boolean(
         voice.local_asr
         && navigator.mediaDevices?.getUserMedia
         && window.MediaRecorder
     );
-    const voiceInput = ui.el('button', localAsr ? '本地语音输入' : '语音输入');
-    const speakReply = ui.el('button', '朗读最新回答');
-    voiceInput.setAttribute('aria-label', localAsr ? '本地语音输入' : '语音输入');
-    speakReply.setAttribute('aria-label', '朗读最新回答');
-    if (!localAsr && !speechRecognition) {
-        voiceInput.disabled = true;
-        voiceInput.title = '当前浏览器不提供语音识别';
-    }
-    if (!voice.local_tts && !('speechSynthesis' in window)) {
-        speakReply.disabled = true;
-        speakReply.title = '当前浏览器不提供语音合成';
-    }
-    const speechStatus = ui.el(
-        'p',
-        localAsr
-            ? '本地 Whisper 转写：录音只写入临时目录，转写完成后删除，不经过云模型。'
-            : speechRecognition
-                ? '本地 ASR 尚未配置，当前使用浏览器语音识别；音频可能由系统或浏览器供应商处理。'
-                : '本地 ASR 尚未配置，当前浏览器也不提供语音识别；文字对话仍可使用。',
-        'muted'
-    );
+    const voiceInput = ui.el('button', undefined, 'button button-secondary');
+    const speakReply = ui.el('button', undefined, 'button button-secondary');
+    voiceInput.type = speakReply.type = 'button';
+    const canListen = localAsr || Boolean(speechRecognition);
+    const canSpeak = voice.local_tts || (browserVoice && 'speechSynthesis' in window);
+    const speechHelp = ui.el('p', localAsr
+        ? '录音在本机转写，转写后可编辑再发送。'
+        : speechRecognition
+            ? '浏览器听写可能由系统或浏览器提供商处理。'
+            : '本机语音输入尚未配置。', 'muted');
+    const speechStatus = ui.el('p', '', 'speech-status');
+    speechStatus.setAttribute('role', 'status');
+    speechStatus.hidden = true;
+    const showSpeech = message => {
+        speechStatus.textContent = message;
+        speechStatus.hidden = !message;
+    };
     const composerTools = ui.el('div', undefined, 'composer-tools');
     composerTools.append(voiceInput, speakReply);
-    p.append(composerTools, speechStatus);
+    p.append(composerTools, speechHelp, speechStatus);
+
     let recognition = null;
     let mediaRecorder = null;
     let mediaStream = null;
-    let recordingChunks = [];
     let localAudio = null;
     let localAudioUrl = null;
+    let browserSpeech = null;
+    let disposed = false;
+    let voicePhase = 'idle';
+    let preparingSpeech = false;
+    let speechTicket = 0;
+    let stopMouth;
+    let mouthReset;
+    let inFlight = false;
+    let latestTurns = [];
+    let pendingPreview = null;
+    let readSequence = 0;
+
+    const syncInteraction = () => {
+        const state = voicePhase !== 'idle' && voicePhase !== 'requesting' ? voicePhase
+            : inFlight || latestTurns.some(turn => turn.status === 'pending') ? 'thinking' : 'idle';
+        actor?.updateInteraction(state);
+        voiceInput.textContent = voicePhase === 'listening' ? localAsr ? '停止本地录音' : '停止听写'
+            : voicePhase === 'requesting' ? '正在申请麦克风…'
+            : voicePhase === 'transcribing' ? '正在转写…'
+            : localAsr ? '本地语音输入' : '语音输入';
+        voiceInput.disabled = !canListen || ['requesting', 'transcribing'].includes(voicePhase);
+        speakReply.textContent = preparingSpeech || voicePhase === 'speaking' ? '停止朗读' : '朗读最新回答';
+        speakReply.disabled = !canSpeak || ['requesting', 'listening', 'transcribing'].includes(voicePhase)
+            || (!preparingSpeech && voicePhase !== 'speaking' && !latestTurns.some(turn => turn.reply));
+    };
+    const setVoice = phase => {
+        voicePhase = phase;
+        syncInteraction();
+    };
     const appendTranscript = transcript => {
-        const before = text.value.trim();
-        text.value = [before, transcript.trim()].filter(Boolean).join(' ');
+        if (disposed || !transcript?.trim()) return;
+        text.value = [text.value.trim(), transcript.trim()].filter(Boolean).join(' ');
+        text.dispatchEvent(new Event('input', {bubbles: true}));
     };
-    const startWebSpeech = () => {
-        recognition = new speechRecognition();
-        recognition.lang = 'zh-CN';
-        recognition.interimResults = true;
-        recognition.continuous = false;
-        const before = text.value.trim();
-        recognition.onresult = event => {
-            let transcript = '';
-            for (let i = event.resultIndex; i < event.results.length; i++) {
-                transcript += event.results[i][0].transcript;
-            }
-            text.value = [before, transcript.trim()].filter(Boolean).join(' ');
+    const stopAudio = () => {
+        ++speechTicket;
+        preparingSpeech = false;
+        stopMouth?.();
+        stopMouth = null;
+        clearTimeout(mouthReset);
+        actor?.updateMouth(0);
+        if (localAudio) {
+            localAudio.onplaying = localAudio.onended = localAudio.onerror = null;
+            localAudio.pause();
+            localAudio = null;
+        }
+        if (localAudioUrl) URL.revokeObjectURL(localAudioUrl);
+        localAudioUrl = null;
+        if (browserSpeech) {
+            browserSpeech = null;
+            speechSynthesis.cancel();
+        }
+        if (voicePhase === 'speaking') setVoice('idle');
+        else syncInteraction();
+    };
+
+    function startBrowserRecognition() {
+        let transcript = '';
+        let failed = false;
+        const session = new speechRecognition();
+        recognition = session;
+        session.lang = 'zh-CN';
+        session.interimResults = true;
+        session.onstart = () => {
+            if (disposed) return;
+            setVoice('listening');
+            showSpeech('正在听写，完成后可编辑文字。');
         };
-        recognition.onerror = event => {
-            speechStatus.textContent = '语音输入失败：' + event.error;
+        session.onresult = event => {
+            if (disposed) return;
+            const results = Array.from(event.results);
+            transcript = results.filter(result => result.isFinal).map(result => result[0].transcript).join(' ');
+            const interim = results.filter(result => !result.isFinal).map(result => result[0].transcript).join(' ');
+            if (interim) showSpeech('听写中 · ' + interim);
         };
-        recognition.onend = () => {
+        session.onerror = event => {
+            failed = true;
+            if (!disposed) showSpeech(event.error === 'not-allowed' ? '浏览器未授予麦克风权限。' : '语音输入失败，请重试。');
+        };
+        session.onend = () => {
+            if (recognition !== session || disposed) return;
             recognition = null;
-            voiceInput.textContent = '语音输入';
-            speechStatus.textContent = text.value ? '语音已转为可编辑文字。' : '';
+            appendTranscript(transcript);
+            setVoice('idle');
+            if (!failed) showSpeech(transcript ? '已填入输入框，可以编辑后发送。' : '没有听到清晰的语音。');
         };
-        voiceInput.textContent = '停止听写';
-        speechStatus.textContent = '正在通过浏览器听写……';
-        recognition.start();
-    };
-    const transcribeLocalAudio = async (mimeType = 'audio/webm') => {
-        const bytes = new Uint8Array(await new Blob(recordingChunks, {type: mimeType}).arrayBuffer());
-        if (bytes.byteLength > 10_000_000) throw Error('录音超过 10 MB 上限');
-        let binary = '';
-        for (const byte of bytes) binary += String.fromCharCode(byte);
-        const result = await ui.api('voice/transcribe', 'POST', {
-            audio_base64: btoa(binary),
-            media_type: mimeType,
-            language: 'zh',
-        });
-        appendTranscript(result.text);
-    };
-    const startLocalRecording = async () => {
         try {
-            mediaStream = await navigator.mediaDevices.getUserMedia({audio: true});
-            recordingChunks = [];
-            mediaRecorder = new MediaRecorder(mediaStream);
-            mediaRecorder.ondataavailable = event => {
-                if (event.data.size) recordingChunks.push(event.data);
+            session.start();
+        } catch {
+            recognition = null;
+            setVoice('idle');
+            showSpeech('无法开始浏览器听写，请重试。');
+        }
+    }
+
+    async function startLocalRecording() {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+            if (disposed) {
+                stream.getTracks().forEach(track => track.stop());
+                return;
+            }
+            mediaStream = stream;
+            const recorder = new MediaRecorder(stream);
+            mediaRecorder = recorder;
+            const chunks = [];
+            let bytes = 0;
+            recorder.ondataavailable = event => {
+                if (!event.data.size) return;
+                bytes += event.data.size;
+                if (bytes <= 10_000_000) chunks.push(event.data);
+                else if (recorder.state === 'recording') recorder.stop();
             };
-            mediaRecorder.onstop = async () => {
-                const mimeType = (mediaRecorder?.mimeType || 'audio/webm').split(';')[0];
-                mediaStream?.getTracks().forEach(track => track.stop());
+            recorder.onstop = async () => {
+                stream.getTracks().forEach(track => track.stop());
                 mediaStream = null;
-                voiceInput.textContent = '本地语音输入';
-                speechStatus.textContent = '正在使用本地 Whisper 转写……';
+                mediaRecorder = null;
+                if (disposed) return;
+                if (bytes > 10_000_000 || bytes === 0) {
+                    setVoice('idle');
+                    showSpeech(bytes ? '录音超过 10 MB，请缩短后重试。' : '本次录音没有收到音频。');
+                    return;
+                }
+                setVoice('transcribing');
+                showSpeech('正在使用本地 Whisper 转写……');
                 try {
-                    await transcribeLocalAudio(mimeType);
-                    speechStatus.textContent = text.value ? '语音已转为可编辑文字。' : '没有识别到语言。';
-                } catch (error) {
-                    speechStatus.textContent = '本地语音转写失败：' + error.message;
+                    const mediaType = (recorder.mimeType || 'audio/webm').split(';')[0];
+                    const data = new Uint8Array(await new Blob(chunks).arrayBuffer());
+                    if (disposed) return;
+                    let binary = '';
+                    for (const byte of data) binary += String.fromCharCode(byte);
+                    const result = await ui.api('voice/transcribe', 'POST', {
+                        audio_base64: btoa(binary), media_type: mediaType, language: 'zh',
+                    });
+                    if (disposed) return;
+                    appendTranscript(result.text);
+                    showSpeech(result.text?.trim() ? '已填入输入框，可以编辑后发送。' : '没有听到清晰的语音。');
+                } catch {
+                    if (!disposed) showSpeech('本机转写失败，请重试或改用文字。');
                 } finally {
-                    mediaRecorder = null;
+                    if (!disposed) setVoice('idle');
                 }
             };
-            mediaRecorder.start();
-            voiceInput.textContent = '停止本地录音';
-            speechStatus.textContent = '正在本地录音；再次点击停止并转写。';
-        } catch (error) {
-            speechStatus.textContent = '无法开始录音：' + error.message;
+            recorder.onerror = () => {
+                recorder.onstop = null;
+                stream.getTracks().forEach(track => track.stop());
+                mediaStream = mediaRecorder = null;
+                if (!disposed) {
+                    setVoice('idle');
+                    showSpeech('录音中断，请检查麦克风后重试。');
+                }
+            };
+            recorder.start(600);
+            setVoice('listening');
+            showSpeech('正在本地录音，再点一次停止并转写。');
+        } catch {
             mediaStream?.getTracks().forEach(track => track.stop());
-            mediaStream = null;
+            mediaStream = mediaRecorder = null;
+            if (!disposed) {
+                setVoice('idle');
+                showSpeech('无法使用麦克风，请检查网页或系统权限。');
+            }
         }
-    };
-    voiceInput.onclick = async () => {
-        if (localAsr) {
+    }
+
+    voiceInput.onclick = () => {
+        if (voicePhase === 'listening') {
             if (mediaRecorder?.state === 'recording') {
+                setVoice('transcribing');
+                showSpeech('正在准备转写…');
                 mediaRecorder.stop();
-            } else {
-                await startLocalRecording();
+            } else if (recognition) {
+                setVoice('transcribing');
+                showSpeech('正在完成听写…');
+                recognition.stop();
             }
             return;
         }
-        if (!speechRecognition) return;
-        if (recognition) {
-            recognition.stop();
-            recognition = null;
-            voiceInput.textContent = '语音输入';
-            speechStatus.textContent = '';
-            return;
-        }
-        startWebSpeech();
+        if (!canListen) return;
+        stopAudio();
+        setVoice('requesting');
+        showSpeech('等待麦克风权限…');
+        if (localAsr) startLocalRecording();
+        else startBrowserRecognition();
     };
-    let latestTurns = [];
+
+    async function followAudio(audio, blob) {
+        const Context = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        if (!actor || !Context || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        try {
+            const context = new Context(1, 1, 22050);
+            const data = await context.decodeAudioData(await blob.arrayBuffer());
+            if (disposed || localAudio !== audio || audio.ended) return;
+            stopMouth?.();
+            stopMouth = trackMouth(actor, data, () => !disposed && localAudio === audio && !audio.ended && !audio.paused ? audio.currentTime : null);
+        } catch {
+            // The reading state remains available if waveform decoding is unsupported.
+        }
+    }
+
     speakReply.onclick = async () => {
-        const reply = [...latestTurns].reverse().find(turn => turn.reply)?.reply;
-        if (!reply) {
-            speechStatus.textContent = '还没有可朗读的回答。';
+        if (preparingSpeech || voicePhase === 'speaking') {
+            stopAudio();
+            showSpeech('朗读已停止。');
             return;
         }
+        const reply = latestTurns.findLast(turn => turn.reply)?.reply;
+        if (!reply) return;
+        const ticket = ++speechTicket;
+        preparingSpeech = true;
+        syncInteraction();
+        showSpeech('正在准备朗读…');
+        const finish = message => {
+            if (ticket !== speechTicket || disposed) return;
+            stopAudio();
+            showSpeech(message);
+        };
+        const playing = message => {
+            if (ticket !== speechTicket || disposed) return;
+            preparingSpeech = false;
+            setVoice('speaking');
+            showSpeech(message);
+        };
         if (voice.local_tts) {
-            speechStatus.textContent = '正在生成本机语音……';
             try {
                 const response = await ui.apiResponse('voice/speak', 'POST', {text: reply});
-                if (localAudioUrl) URL.revokeObjectURL(localAudioUrl);
-                localAudioUrl = URL.createObjectURL(await response.blob());
-                localAudio = new Audio(localAudioUrl);
-                localAudio.onended = () => speechStatus.textContent = '本地朗读完成。';
-                await localAudio.play();
-                speechStatus.textContent = '正在本地朗读最新回答。';
-            } catch (error) {
-                speechStatus.textContent = '本机朗读失败：' + error.message;
+                const blob = await response.blob();
+                if (ticket !== speechTicket || disposed) return;
+                localAudioUrl = URL.createObjectURL(blob);
+                const audio = new Audio(localAudioUrl);
+                localAudio = audio;
+                audio.onplaying = () => {
+                    playing('正在本地朗读最新回答。');
+                    followAudio(audio, blob);
+                };
+                audio.onended = () => finish('本地朗读完成。');
+                audio.onerror = () => finish('未能播放本机语音。');
+                await audio.play();
+            } catch {
+                finish('本机朗读失败，请重试。');
             }
             return;
         }
-        if (!('speechSynthesis' in window)) return;
-        speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(reply);
-        utterance.lang = 'zh-CN';
-        speechSynthesis.speak(utterance);
-        speechStatus.textContent = '正在通过浏览器朗读最新回答。';
-    };
-    const progress = ui.el('p', '记忆提案需要你在「记忆审阅」中确认。', 'muted');
-    p.append(progress);
-    let inFlight = false;
-    const send = ui.button('发送', async () => {
-        if (inFlight || !text.value.trim()) return;
-        inFlight = true;
-        send.disabled = true;
-        text.disabled = true;
-        progress.textContent = '本地主模型正在处理……';
+        if (!canSpeak) return;
         try {
-            const r = await ui.api('turns', 'POST', {
-                text: text.value,
-                routing: routing.value
-            });
-            text.value = '';
-            progress.textContent = r.error ? explain(r.error) : (r.memory_proposal_ids?.length ? '回答已返回，有 ' + r.memory_proposal_ids.length + ' 条记忆提案等待审阅。' : '回答已返回。');
-            followLatest = true;
-            await refresh()
+            const utterance = new SpeechSynthesisUtterance(reply);
+            browserSpeech = utterance;
+            utterance.lang = 'zh-CN';
+            utterance.onstart = () => playing('正在通过浏览器朗读最新回答。');
+            utterance.onboundary = () => {
+                actor?.updateMouth(.5);
+                clearTimeout(mouthReset);
+                mouthReset = setTimeout(() => actor?.updateMouth(0), 105);
+            };
+            utterance.onend = () => finish('朗读完成。');
+            utterance.onerror = () => finish('浏览器朗读失败。');
+            speechSynthesis.speak(utterance);
+        } catch {
+            finish('浏览器朗读失败。');
+        }
+    };
+    syncInteraction();
+    const progress = ui.el('p', 'Enter 发送 · Shift+Enter 换行', 'muted compose-progress');
+    progress.setAttribute('role', 'status');
+    p.append(progress);
+    const send = ui.button('发送', async () => {
+        if (inFlight || text.disabled || !ui.validateFields(text)) return false;
+        const sent = text.value;
+        inFlight = true;
+        text.disabled = true;
+        pendingPreview = {text: sent, time: Date.now()};
+        followLatest = true;
+        drawTurns();
+        syncInteraction();
+        progress.textContent = '已提交，正在等待服务回应…';
+        try {
+            const result = await ui.api('turns', 'POST', {text: sent, routing: routing.value});
+            if (disposed) return false;
+            const failed = result.error || ['interrupted', 'failed'].includes(result.status);
+            if (!failed) {
+                text.value = '';
+                text.dispatchEvent(new Event('input', {bubbles:true}));
+            }
+            progress.textContent = failed
+                ? (result.error ? explain(result.error) : '本轮未完成。') + ' 已保留原文。'
+                : result.memory_proposal_ids?.length ? '有 ' + result.memory_proposal_ids.length + ' 条记忆提案等待审阅。' : '已收到回答。';
+            ++readSequence;
+            latestTurns = [...latestTurns.filter(turn => turn.id !== result.id), result];
+            return false;
+        } catch (error) {
+            if (disposed) return false;
+            progress.textContent = '发送未完成，已保留原文。';
+            throw error;
         } finally {
+            pendingPreview = null;
             inFlight = false;
-            send.disabled = false;
-            text.disabled = false
+            text.disabled = false;
+            if (!disposed) {
+                syncInteraction();
+                drawTurns();
+                if (document.activeElement === document.body) text.focus({preventScroll:true});
+            }
         }
     });
-    p.append(send);
+    composerTools.prepend(send);
     text.addEventListener('keydown', event => {
         if (
             event.key === 'Enter'
             && !event.shiftKey
+            && !event.repeat
             && !event.isComposing
             && event.keyCode !== 229
         ) {
@@ -699,14 +875,21 @@ export async function renderConversation(ui) {
             send.click();
         }
     });
-    const history = ui.panel('对话记录');
+    const history = ui.panel(compact ? '最近对话' : '对话记录', parent);
     history.classList.add('conversation-panel');
+    if (compact) {
+        history.classList.add('overview-history');
+        p.before(history);
+    }
     const toolbar = ui.el('div', undefined, 'conversation-toolbar');
     const jumpLatest = ui.el('button', '跳到最新', 'button button-secondary');
     jumpLatest.type = 'button';
     jumpLatest.hidden = true;
     toolbar.append(jumpLatest);
     const output = ui.el('div', undefined, 'conversation-scroll');
+    output.tabIndex = 0;
+    output.setAttribute('aria-label', '对话记录');
+    output.setAttribute('aria-live', 'polite');
     history.append(toolbar, output);
     let followLatest = true;
     const updateFollowState = () => {
@@ -721,13 +904,20 @@ export async function renderConversation(ui) {
         jumpLatest.hidden = true;
     };
     async function refresh() {
+        const request = ++readSequence;
         const turns = await ui.api('turns');
+        if (disposed || request !== readSequence) return;
         latestTurns = turns;
+        syncInteraction();
+        drawTurns();
+    }
+    function drawTurns() {
         if (!output.isConnected) return;
         const previousTop = output.scrollTop;
+        const hadFocus = output.contains(document.activeElement);
         output.replaceChildren();
-        if (!turns.length) output.append(ui.el('p', '从一条消息开始。', 'muted'));
-        for (const t of turns.slice(-30)) {
+        if (!latestTurns.length && !pendingPreview) output.append(ui.el('p', '从一条消息开始。', 'muted'));
+        for (const t of latestTurns.slice(compact ? -3 : -30)) {
             const article = ui.el('article', undefined, 'conversation');
             article.append(ui.el('p', t.text, 'user-message'));
             article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
@@ -748,6 +938,13 @@ export async function renderConversation(ui) {
             }));
             output.append(article)
         }
+        if (pendingPreview && !latestTurns.some(turn => turn.text === pendingPreview.text
+            && (turn.status === 'pending' || Date.parse(turn.created_at) >= pendingPreview.time - 1500))) {
+            const article = ui.el('article', undefined, 'conversation');
+            article.append(ui.el('p', pendingPreview.text, 'user-message'), ui.el('p', '正在连接本机服务…', 'assistant-message'));
+            output.append(article);
+        }
+        if (hadFocus && document.activeElement === document.body) output.focus({preventScroll:true});
         requestAnimationFrame(() => {
             if (followLatest) {
                 output.scrollTop = output.scrollHeight;
@@ -758,17 +955,31 @@ export async function renderConversation(ui) {
             }
         });
     }
-    await refresh();
+    await Promise.all([refresh(), mountCardComposer(ui, p, text, progress)]);
     return {
         refresh,
+        dispose() {
+            disposed = true;
+            recognition?.abort();
+            if (mediaRecorder) {
+                mediaRecorder.onstop = null;
+                if (mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+            }
+            mediaStream?.getTracks().forEach(track => track.stop());
+            stopAudio();
+        },
         onEvent: event => {
-            if (event.type === 'model.dispatched') progress.textContent = event.payload.phase === 'cloud' ? '云副模型正在协助……' : '本地主模型正在处理……'
+            if (!/^(input\.received|model\.|turn\.)/.test(event.type)) return false;
+            if (event.type === 'model.dispatched' && inFlight) {
+                progress.textContent = event.payload?.phase === 'cloud' ? '云副模型正在协助……' : '本地主模型正在处理……';
+            }
+            return true;
         }
     };
 }
 
-// SSE carries the bearer in a header, never in a URL. Cursor survives reconnects in memory.
-export function watchEvents(getToken, onEvent, onConnection, initialCursor = 0) {
+// SSE uses the same session as the API and resumes from the last event cursor.
+export function watchEvents(onEvent, onConnection, initialCursor = 0) {
     const abort = new AbortController();
     let cursor = Math.max(0, Number(initialCursor) || 0);
     let stopped = false;
@@ -786,13 +997,15 @@ export function watchEvents(getToken, onEvent, onConnection, initialCursor = 0) 
     (async () => {
         while (!stopped) {
             try {
+                const headers = {'Last-Event-ID': String(cursor)};
                 const response = await fetch('/v2/stream', {
-                    headers: {
-                        Authorization: 'Bearer ' + getToken(),
-                        'Last-Event-ID': String(cursor)
-                    },
+                    headers,
                     signal: abort.signal
                 });
+                if (response.status === 401) {
+                    onEvent({type: 'session.expired'});
+                    break;
+                }
                 if (!response.ok) throw Error('event_stream_unavailable');
                 onConnection(true);
                 const reader = response.body.getReader();
@@ -814,7 +1027,7 @@ export function watchEvents(getToken, onEvent, onConnection, initialCursor = 0) 
                         const data = frame.split('\n').find(x => x.startsWith('data: '));
                         if (data) {
                             const event = JSON.parse(data.slice(6));
-                            if (event.type === 'device.revoked') {
+                            if (['device.revoked', 'session.expired'].includes(event.type)) {
                                 onEvent(event);
                                 stopped = true;
                                 abort.abort();
@@ -840,11 +1053,46 @@ export function watchEvents(getToken, onEvent, onConnection, initialCursor = 0) 
     };
 }
 
-// Device tokens are shown exactly once at pairing; the service keeps only a hash.
+// Older paired devices can still be revoked while new clients sign in with the service password.
 export async function renderDevices(ui) {
-    const paired = ui.panel('已配对设备');
+    const capabilities = await ui.api('capabilities');
+    if (capabilities.data_directory) {
+        const storage = ui.panel('本机数据目录');
+        storage.append(ui.el('code', capabilities.data_directory, 'storage-path'));
+    }
+    const inbox = ui.panel('文件互传');
+    const picker = ui.el('input');
+    picker.type = 'file';
+    ui.controlLabel('选择待发送的文件', picker, inbox, {required:true, help:'确认发送后，同一所有者的已连接客户端可下载。单个文件最大 1 MiB。'});
+    const list = ui.el('div', undefined, 'workspace-list');
+    const drawFiles = async () => {
+        const files = await ui.api('transfers');
+        list.replaceChildren();
+        for (const file of [...files].reverse()) {
+            const link = ui.el('a', file.filename + ' · ' + file.size + ' 字节');
+            link.href = '/v2/transfers/' + encodeURIComponent(file.id);
+            link.download = file.filename;
+            list.append(link);
+        }
+        if (!files.length) list.append(ui.el('p', '暂无可接收文件。', 'workspace-empty'));
+    };
+    inbox.append(ui.button('确认发送文件', async () => {
+        if (!ui.validateFields(picker)) return false;
+        const file = picker.files[0];
+        if (!file.size || file.size > 1048576) throw Error('请选择非空且不超过 1 MiB 的文件。');
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = '';
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        await ui.api('transfers', 'POST', {filename:file.name, content_base64:btoa(binary)});
+        picker.value = '';
+        await drawFiles();
+    }), ui.button('刷新文件列表', drawFiles, 'secondary'), list);
+    await drawFiles().catch(() => list.append(ui.el('p', '当前服务未提供文件列表。', 'muted')));
+    const access = ui.panel('设备登录');
+    access.append(ui.el('p', '网页与原生应用共用服务密码。', 'muted'));
+    const paired = ui.panel('旧版配对记录');
     const devices = await ui.api('devices');
-    if (!devices.length) paired.append(ui.el('p', '还没有配对任何设备。', 'muted'));
+    if (!devices.length) paired.append(ui.el('p', '暂无旧版配对记录。', 'workspace-empty'));
     for (const d of devices) {
         const row = ui.el('div', undefined, 'row');
         row.append(ui.el('strong', d.name));
@@ -852,7 +1100,7 @@ export async function renderDevices(ui) {
         if (d.status === 'active') row.append(ui.confirmButton(
             '吊销此设备',
             '吊销「' + d.name + '」',
-            '吊销后该设备的令牌立即失效，正在进行的事件连接会在约 1 秒内断开。此操作不可撤销，需要重新配对才能恢复连接。',
+            '吊销后旧版连接凭据立即失效。新版应用可使用服务密码重新连接。',
             async () => {
                 await ui.api('devices/' + encodeURIComponent(d.id) + '/revoke', 'POST', {});
                 await ui.refresh()
@@ -860,35 +1108,4 @@ export async function renderDevices(ui) {
         ));
         paired.append(row)
     }
-    const pair = ui.panel('配对新设备');
-    const name = field(ui, pair, '设备名称', '');
-    name.placeholder = '例如：办公室 iPhone';
-    name.maxLength = 64;
-    pair.append(ui.button('生成设备令牌', async () => {
-        const r = await ui.api('devices', 'POST', {name: name.value.trim()});
-        if (!r.token) {
-            const body = ui.el('div', undefined, 'confirm-content');
-            body.append(ui.el('p', '这次请求命中了重复提交保护，令牌不会再次显示。请重新点击生成。'));
-            ui.openDialog('令牌未重复显示', body, {variant: 'confirm', dismissOnBackdrop: false});
-            return
-        }
-        // The dialog lives outside the routed content, so the one-time token survives the list refresh.
-        const body = ui.el('div', undefined, 'confirm-content');
-        const tokenBox = ui.el('code', r.token, 'token-display');
-        const actions = ui.el('div', undefined, 'button-row dialog-actions');
-        actions.append(
-            ui.button('复制令牌', async () => {
-                await navigator.clipboard.writeText(r.token)
-            }, 'secondary'),
-            ui.button('我已保存，关闭', async () => ui.closeDialog(), 'secondary')
-        );
-        body.append(
-            ui.el('p', '令牌只显示这一次，服务端仅保存它的哈希。请立即复制并保存到「' + r.name + '」；关闭此窗口后无法再查看。'),
-            tokenBox,
-            actions
-        );
-        ui.openDialog('设备令牌（仅显示一次）', body, {dismissOnBackdrop: false});
-        name.value = '';
-        await ui.refresh()
-    }));
 }

@@ -130,6 +130,20 @@ Source: Ludi, “苹果的圆角，为什么看着更顺？”.
 - The product already has a quiet cool-neutral visual language; the standards
   preserve it rather than replacing it for novelty.
 
+## Requirements and prototype methods
+
+- 90n's product designer material informed separating the problem, flow,
+  design-system rules, and one-question prototype brief. Fairy ties each of
+  those pieces to the current request and reviews only the evidence needed for
+  the decision. [90n Product Designers Pack](https://90n.ai/resources/product-designers-pack)
+- AI-Product-Skills informed carrying stable requirements through page specs
+  and acceptance, and distinguishing a standalone prototype from one using
+  the existing frontend. [AI-Product-Skills repository](https://github.com/mingdui/AI-Product-Skills)
+
+- B2B PM Workbench informed checking operational roles, approval paths, data
+  contracts, and handoff together. Fairy applies these checks to the existing
+  owner and device scope. [B2B PM Workbench listing](https://skillhub.360.com/skills/b2b-pm-workbench)
+
 ## Attribution
 
 Some review language and method are informed by the `unslop` skill by Damir

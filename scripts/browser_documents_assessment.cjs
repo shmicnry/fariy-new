@@ -23,9 +23,9 @@ const fs = require('node:fs');
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(base);
-    await page.getByLabel('服务令牌').fill(token);
+    await page.getByLabel('密码', {exact: true}).fill(process.env.FAIRY_PASSWORD);
     await page.getByRole('button', {
-        name: '连接',
+        name: '登录',
         exact: true
     }).click();
     await page.getByText('已连接本机服务', {
