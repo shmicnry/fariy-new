@@ -223,3 +223,7 @@ docs/implementation/ v4.3 方案、P1 最新交付与运行证据
 ```
 
 原始资料中的命令与部署建议仅作设计输入。仓库保持私有，未替你选择开源许可证。当前服务是本机单所有者模型，没有公网多用户认证。
+
+### Compose 网页密码
+
+启动 Compose 的 API 后，运行 `docker compose exec api python -m fairy.web_login /app/var/web-password.json` 交互设置密码。密码文件保存在已有的 fairy_state 卷中。再次启动沿用该文件，主动更换密码可加 `--replace`。

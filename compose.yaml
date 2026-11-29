@@ -18,6 +18,7 @@ services:
       FAIRY_TOKEN: ${FAIRY_TOKEN:?set FAIRY_TOKEN}
       FAIRY_DATABASE_URL: postgresql+psycopg://fairy:${FAIRY_DB_PASSWORD}@db/fairy
       FAIRY_STATE_DIR: /app/var
+      FAIRY_WEB_PASSWORD_FILE: /app/var/web-password.json
     volumes: [fairy_state:/app/var]
     healthcheck:
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]

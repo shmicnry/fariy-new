@@ -590,3 +590,21 @@ def test_evolution_regressions_block_composition(factory):
         json={"candidate": "cand_a"},
     )
     assert r.status_code == 409
+
+
+@pytest.mark.parametrize("outcome,expected", [("displayed", "DISPLAYED"), ("failed", "PLAYBACK_FAILED")])
+def test_unplayed_work_keeps_result_without_audio_delivery(factory, outcome, expected):
+    app, c = factory()
+    fake_voice(app)
+    if outcome == "displayed":
+        def unavailable(_):
+            raise HTTPException(503, "no_audio")
+        app.state.voice.speak = unavailable
+    with c, c.websocket_connect("/v2/duplex/ws") as ws:
+        auth(ws)
+        ws.send_json({"type": "delegate", "text": "fixture work"})
+        work = drain(ws, lambda m: m.get("type") == "work")[0]["work"]
+        speech = drain(ws, lambda m: m.get("type") == "speech")[0]
+        ws.send_json({"type": "playback_ack", "item_id": work["id"], "playback_id": speech["playback_id"],
+                      "seq": speech["seq"], "played": False, "outcome": outcome})
+        assert wait_work(c, work["id"], expected)["result"]["reply"]

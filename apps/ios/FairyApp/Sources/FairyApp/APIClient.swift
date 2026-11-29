@@ -259,7 +259,7 @@ actor FairyAPI {
     private var authenticatedUntil = Date.distantPast
     private var loginTask: Task<Void, Error>?
 
-    init(baseURL: URL, password: String) {
+    init(baseURL: URL, password: String, configuration: URLSessionConfiguration = .ephemeral) {
         self.baseURL = baseURL
         self.password = password
         var address = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
@@ -267,7 +267,6 @@ actor FairyAPI {
         address?.query = nil
         address?.fragment = nil
         origin = address?.string ?? baseURL.absoluteString
-        let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 330
         configuration.timeoutIntervalForResource = 360
         self.session = URLSession(configuration: configuration, delegate: SameOriginSession(), delegateQueue: nil)

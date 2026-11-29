@@ -40,6 +40,7 @@ let routeLoadingToken = 0;
 let routeLoadingTimer = null;
 let renderedUnread = null;
 const reminderTimers = new Map();
+let reminderSession = 0;
 const names = {
     overview: '运行总览',
     mind: '心智识海',
@@ -373,6 +374,7 @@ function saveNotifications() {
     renderedUnread = unread;
 }
 function addNotification(event, meta) {
+    if (!connected) return;
     const id = String(event.id || event.seq || crypto.randomUUID());
     if (notifications.some(item => item.id === id)) return;
     notifications.unshift({
@@ -387,11 +389,13 @@ function addNotification(event, meta) {
     showSystemNotification(meta);
 }
 async function showSystemNotification(meta) {
-    if (!('Notification' in window) || Notification.permission !== 'granted' || !document.hidden) return;
+    const session = reminderSession;
+    if (!connected || !('Notification' in window) || Notification.permission !== 'granted' || !document.hidden) return;
     const options = {body: meta.text, tag: 'fairy-' + meta.text, silent: false};
     try {
         if ('serviceWorker' in navigator) {
             const registration = await navigator.serviceWorker.ready;
+            if (!connected || session !== reminderSession) return;
             await registration.showNotification('Fairy', options);
         } else {
             new Notification('Fairy', options);
@@ -462,7 +466,8 @@ function showSyncNotice(event, meta) {
     $('syncNoticeText').textContent = `${text}${pendingUpdates > 1 ? `（${pendingUpdates} 项）` : ''}`;
     $('syncNotice').hidden = false;
 }
-function scheduleReminders(cards) {
+function scheduleReminders(cards, session = reminderSession) {
+    if (!connected || session !== reminderSession) return;
     const active = new Set();
     for (const card of cards) {
         if (!card.remind_at) continue;
@@ -471,16 +476,23 @@ function scheduleReminders(cards) {
         const key = `${card.id}:${card.remind_at}`;
         active.add(key);
         if (reminderTimers.has(key)) continue;
-        const delay = Math.min(at - Date.now(), 2_147_000_000);
-        const timer = setTimeout(() => {
+        const check = async () => {
+            if (!connected || session !== reminderSession || !reminderTimers.has(key)) return;
+            const remaining = at - Date.now();
+            if (remaining > 0) {
+                reminderTimers.set(key, setTimeout(check, Math.min(remaining, 2_147_000_000)));
+                return;
+            }
             reminderTimers.delete(key);
+            const current = await sessionStatus().catch(() => null);
+            if (!current?.authenticated || !connected || session !== reminderSession) return;
             const meta = {text: `提醒：${card.title}`, routes: ['cards'], notify: true};
             addNotification(
                 {id: `reminder:${key}`, type: 'card.reminder_due', created_at: new Date().toISOString()},
                 meta
             );
-        }, delay);
-        reminderTimers.set(key, timer);
+        };
+        reminderTimers.set(key, setTimeout(check, Math.min(at - Date.now(), 2_147_000_000)));
     }
     for (const [key, timer] of reminderTimers) {
         if (!active.has(key)) {
@@ -870,8 +882,9 @@ async function renderRoute(route, ui) {
         applyCourseFilter();
     } else if (route === 'cards') {
         await renderCardTemplates(ui);
+        const session = reminderSession;
         const cards = await api('cards');
-        scheduleReminders(cards);
+        scheduleReminders(cards, session);
         const library = panel('卡片列表与预览');
         const filter = el('select');
         filter.setAttribute('aria-label', '筛选卡片类别');
@@ -1180,7 +1193,9 @@ document.addEventListener('keydown', event => {
 });
 window.addEventListener('hashchange', () => run(render));
 async function startSession() {
+    const session = reminderSession;
     await api('capabilities');
+    if (session !== reminderSession) return;
     connected = true;
     $('status').textContent = '已连接本机服务';
     access.hidden = true;
@@ -1188,12 +1203,14 @@ async function startSession() {
     document.body.classList.remove('offline');
     if (stopEvents) stopEvents();
     const head = await api('events/head');
+    if (!connected || session !== reminderSession) return;
     const storedCursor = Number(localStorage.getItem(eventCursorKey) || '0');
     const initialCursor = Number.isFinite(storedCursor) && storedCursor > 0
         ? storedCursor
         : head.seq || 0;
     localStorage.setItem(eventCursorKey, String(initialCursor));
     stopEvents = watchEvents(event => {
+        if (!connected || session !== reminderSession) return;
         if (event.type === 'session.expired') {
             run(() => returnToLogin('登录已过期，请重新登录。'));
             return;
@@ -1235,11 +1252,12 @@ async function startSession() {
             }
         }
     }, online => {
+        if (!connected || session !== reminderSession) return;
         document.body.classList.toggle('offline', !online);
         $('status').textContent = online ? '已连接本机服务' : '连接中断，正在重连……'
     }, initialCursor);
     await render();
-    scheduleReminders(await api('cards'));
+    scheduleReminders(await api('cards'), session);
 }
 
 async function sessionStatus() {
@@ -1257,6 +1275,9 @@ function showLogin(session, message = '') {
 }
 
 async function returnToLogin(message = '') {
+    ++reminderSession;
+    for (const timer of reminderTimers.values()) clearTimeout(timer);
+    reminderTimers.clear();
     connected = false;
     stopEvents?.();
     stopEvents = null;

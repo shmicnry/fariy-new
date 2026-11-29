@@ -19,6 +19,7 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 SUPPORT = Path.home() / "Library/Application Support/Fairy"
 RUNTIME = SUPPORT / "worker-runtime"
@@ -200,18 +201,27 @@ def prepare_runtime(source):
     return python
 
 
-def copy_runtime(source):
+def stage_runtime(source, stage):
+    # Preserve local runtime dependencies and state. Replace the entire shipped payload.
+    if RUNTIME.exists():
+        def managed_payload(directory, names):
+            return {"apps", "scripts", "server", "requirements.lock"} & set(names) if Path(directory) == RUNTIME else set()
+        shutil.copytree(RUNTIME, stage, symlinks=True, ignore=managed_payload)
+    else:
+        stage.mkdir(mode=0o700)
     for relative in ("server", "apps/web"):
-        shutil.copytree(source / relative, RUNTIME / relative, dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    deployed_script = RUNTIME / "scripts/fairy_local.py"
-    deployed_script.parent.mkdir(exist_ok=True)
-    shutil.copy2(source / "scripts/fairy_local.py", deployed_script)
-    bridge = source / "apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge"
-    if bridge.is_file():
-        target = RUNTIME / "apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(bridge, target)
+        target = stage / relative
+        shutil.copytree(source / relative, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    script = stage / "scripts/fairy_local.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source / "scripts/fairy_local.py", script)
+    if (source / "requirements.lock").is_file():
+        shutil.copy2(source / "requirements.lock", stage / "requirements.lock")
+    relative = Path("apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge")
+    bridge = stage / relative
+    if (source / relative).is_file():
+        bridge.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, bridge)
 
 
 def install_agents(python):
@@ -241,22 +251,27 @@ def install(selection):
     marker_file = destination / ".fairy-storage"
     if destination.is_symlink() or (destination.exists() and not marker_file.is_file()):
         raise RuntimeError("目标位置已有非 Fairy 数据。请另选文件夹。")
+    old_config = CONFIG.read_bytes() if CONFIG.exists() else None
+    binding = json.loads(old_config) if old_config else {}
+    old_root = Path(binding["data_dir"]) if binding else SUPPORT
+    if marker_file.is_symlink():
+        raise RuntimeError("Fairy 数据目录标识是符号链接，请核对磁盘。")
+    if destination == old_root and (
+        not marker_file.is_file() or marker_file.read_text().strip() != binding.get("marker")
+    ):
+        raise RuntimeError("数据目录标识已变化，请接回原数据盘后重试。")
     pg = ensure_postgres()
     ignore_storage(selection)
     if not TOKEN.exists():
         atomic(TOKEN, secrets.token_urlsafe(32).encode())
-    old_config = CONFIG.read_bytes() if CONFIG.exists() else None
-    old_root = Path(json.loads(old_config)["data_dir"]) if old_config else SUPPORT
     old_database = previous_database()
     if loaded("api") and api("/v2/duplex/status")["active_sessions"]:
         raise RuntimeError("请先结束当前语音会话。")
-    python = prepare_runtime(source)
     previous = {role: (plist(role).read_bytes(), loaded(role)) for role in LABELS if plist(role).is_file()}
-    with tempfile.TemporaryDirectory(prefix="fairy-migration-") as scratch:
+    with tempfile.TemporaryDirectory(prefix=".fairy-migration-", dir=RUNTIME.parent) as scratch:
         saved = Path(scratch)
-        for relative in ("server", "apps/web"):
-            if (RUNTIME / relative).exists():
-                shutil.copytree(RUNTIME / relative, saved / relative)
+        prior_runtime = RUNTIME.with_name(RUNTIME.name + ".previous-" + uuid4().hex)
+        activated = False
         try:
             for role in ("backup", "api", "worker"):
                 stop(role)
@@ -279,8 +294,13 @@ def install(selection):
             atomic(CONFIG, json.dumps({
                 "data_dir": str(destination), "marker": marker, "pg_bin": str(pg),
             }, ensure_ascii=False, indent=2).encode())
-            if source != RUNTIME:
-                copy_runtime(source)
+            stage = saved / "next-runtime"
+            stage_runtime(source, stage)
+            if RUNTIME.exists():
+                RUNTIME.rename(prior_runtime)
+            stage.rename(RUNTIME)
+            activated = True
+            python = prepare_runtime(RUNTIME)
             password_file = destination / "state/web-password.json"
             if not password_file.is_file():
                 run(python, "-m", "fairy.web_login", password_file,
@@ -296,13 +316,14 @@ def install(selection):
         except BaseException:
             for role in reversed(LABELS):
                 stop(role)
-            if old_config:
+            if activated:
+                RUNTIME.rename(saved / "failed-runtime")
+            if prior_runtime.exists():
+                prior_runtime.rename(RUNTIME)
+            if old_config is not None:
                 atomic(CONFIG, old_config)
             else:
                 CONFIG.unlink(missing_ok=True)
-            for relative in ("server", "apps/web"):
-                if (saved / relative).exists():
-                    shutil.copytree(saved / relative, RUNTIME / relative, dirs_exist_ok=True)
             for role in LABELS:
                 if role in previous:
                     atomic(plist(role), previous[role][0])
@@ -311,6 +332,8 @@ def install(selection):
                 else:
                     plist(role).unlink(missing_ok=True)
             raise
+        if prior_runtime.exists():
+            shutil.rmtree(prior_runtime)
     print(f"数据目录: {destination}\n本机入口: {BASE}")
 
 

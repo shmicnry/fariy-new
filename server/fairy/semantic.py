@@ -105,7 +105,12 @@ class SemanticService:
             ):
                 return None
             with self.db.tx() as session:
+                # db.tx holds the owner lock; another request may have filled these keys.
+                existing = self._cached(session, [keys[text] for text in missing])
                 for text, vector in zip(missing, embeddings):
+                    if keys[text] in existing:
+                        vectors[text] = existing[keys[text]]
+                        continue
                     if len(vector) > 4096:
                         return None
                     vectors[text] = vector

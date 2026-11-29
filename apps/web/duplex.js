@@ -6,7 +6,9 @@ const workStateLabels = {
     RUNNING: '处理中',
     COMPLETED: '已完成 · 待播报',
     DELIVERING: '正在播报',
-    DELIVERED: '已送达',
+    DELIVERED: '已播完',
+    DISPLAYED: '文字已展示 · 音频未播完',
+    PLAYBACK_FAILED: '音频播放失败 · 结果已保存',
     FAILED: '失败',
     CANCELLING: '取消中',
     CANCELLED: '已取消'
@@ -341,10 +343,10 @@ export async function renderDuplex(ui) {
         if (!items.has(id)) items.set(id, {cancelled: false, acked: new Set(), bubble: null});
         return items.get(id)
     };
-    function ack(item, seq, played) {
+    function ack(item, seq, played, outcome) {
         if (item.acked.has(seq)) return;
         item.acked.add(seq);
-        send({type: 'playback_ack', item_id: item.id, playback_id: item.playbackId, seq, played});
+        send({type: 'playback_ack', item_id: item.id, playback_id: item.playbackId, seq, played, outcome});
     }
     function onSpeech(msg) {
         const playbackKey = msg.playback_id ?? msg.item_id;
@@ -361,7 +363,7 @@ export async function renderDuplex(ui) {
             return
         }
         if (!msg.audio_base64) {
-            ack(item, msg.seq, true);
+            ack(item, msg.seq, false, 'displayed');
             return
         }
         let bytes;
@@ -370,7 +372,7 @@ export async function renderDuplex(ui) {
             bytes = new Uint8Array(raw.length);
             for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
         } catch {
-            ack(item, msg.seq, true);
+            ack(item, msg.seq, false, 'failed');
             return
         }
         audioCtx.decodeAudioData(bytes.buffer.slice(0)).then((buffer) => {
@@ -380,7 +382,7 @@ export async function renderDuplex(ui) {
             }
             queue.push({playbackKey, seq: msg.seq, buffer, item});
             pump();
-        }).catch(() => ack(item, msg.seq, true));
+        }).catch(() => ack(item, msg.seq, false, 'failed'));
     }
     function pump() {
         if (playing || !queue.length || disposed) return;

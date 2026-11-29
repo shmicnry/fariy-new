@@ -360,9 +360,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
-        recalled = (await recall_memories(service.recall_query(text)))["results"]
-        context, snapshot = service.model_context(text, recalled=recalled)
+        snapshot = {}
         try:
+            recalled = (await recall_memories(service.recall_query(text)))["results"]
+            context, snapshot = service.model_context(text, recalled=recalled)
             result = await router.answer(r, text, routing, context, snapshot)
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)

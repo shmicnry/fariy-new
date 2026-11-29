@@ -44,6 +44,12 @@ final class FairyModel: ObservableObject {
     #endif
     @Published var showConnection = false
     @Published var lastError: String?
+    @Published private(set) var connectionID = UUID()
+    private var connectAttempt = UUID()
+    private let makeClient: (URL, String) -> FairyAPI
+    init(makeClient: @escaping (URL, String) -> FairyAPI = { FairyAPI(baseURL: $0, password: $1) }) {
+        self.makeClient = makeClient
+    }
     private var api: FairyAPI?
     func connectedClient() throws -> FairyAPI {
         guard let api else { throw URLError(.notConnectedToInternet) }
@@ -69,23 +75,47 @@ final class FairyModel: ObservableObject {
             lastError = "本机服务可使用 HTTP，其他地址请使用 HTTPS。"
             return
         }
-        let client = FairyAPI(baseURL: url, password: password)
+        let attempt = UUID()
+        connectAttempt = attempt
+        let client = makeClient(url, password)
         do {
             let capabilities = try await client.capabilities()
-            if savePassword {
-                try await Task.detached {
-                    if FairyCredential.read() != password { try FairyCredential.save(password) }
-                }.value
+            guard attempt == connectAttempt else { return }
+            if savePassword && FairyCredential.read() != password {
+                try FairyCredential.save(password)
             }
+            pollingTask?.cancel()
             api = client
+            connectionID = UUID()
+            turns = []
+            memories = []
+            courses = []
+            approvals = []
+            cards = []
+            skills = []
+            skillOutputs = [:]
+            autonomyCandidates = []
+            autonomyGoals = []
+            autonomyBudget = nil
+            workerStatus = nil
+            modelSummary = nil
+            semanticSummary = nil
+            knownApprovalIDs = nil
+            knownReminderIDs = nil
+            petEnabled = false
+            isLoading = false
+            isWorking = false
+            hasLoaded = false
+            lastError = nil
             dataDirectory = capabilities.dataDirectory
             UserDefaults.standard.set(baseURL, forKey: "fairy.base-url")
             savedAddress = baseURL
             status = "已连接本机 Fairy"
             showConnection = false
             await refreshAll()
-            startPolling()
+            if self.api === client { startPolling() }
         } catch {
+            guard attempt == connectAttempt else { return }
             status = "连接失败，请检查地址与密码"
             lastError = error.localizedDescription
         }
@@ -105,47 +135,52 @@ final class FairyModel: ObservableObject {
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
-                guard let self, self.api != nil else { return }
+                guard !Task.isCancelled, let self, self.api != nil else { return }
                 await self.refreshAll()
             }
         }
     }
 
     func refreshAll() async {
-        guard let api else { return }
+        guard let api, !isLoading else { return }
         isLoading = true
         defer {
-            isLoading = false
-            hasLoaded = true
+            if self.api === api {
+                isLoading = false
+                hasLoaded = true
+            }
         }
         do {
-            turns = try await api.turns()
+            let result = try await api.turns()
+            guard self.api === api else { return }
+            turns = result
             status = "已连接本机 Fairy"
         } catch {
+            guard self.api === api else { return }
             status = "连接中断"
         }
-        if let value = try? await api.memories() { memories = value }
-        if let value = try? await api.courses() { courses = value }
-        if let value = try? await api.approvals() {
+        if let value = try? await api.memories(), self.api === api { memories = value }
+        if let value = try? await api.courses(), self.api === api { courses = value }
+        if let value = try? await api.approvals(), self.api === api {
             approvals = value
             await notifyNewApprovals()
         }
-        if let value = try? await api.cards() {
+        if let value = try? await api.cards(), self.api === api {
             cards = value
             await notifyDueReminders()
         }
-        if let value = try? await api.skills() { skills = value }
-        if let value = try? await api.autonomyBudget() { autonomyBudget = value }
-        if let value = try? await api.autonomyCandidates() {
+        if let value = try? await api.skills(), self.api === api { skills = value }
+        if let value = try? await api.autonomyBudget(), self.api === api { autonomyBudget = value }
+        if let value = try? await api.autonomyCandidates(), self.api === api {
             autonomyCandidates = value.filter { $0.status == "proposed" }
         }
-        if let value = try? await api.autonomyGoals() {
+        if let value = try? await api.autonomyGoals(), self.api === api {
             autonomyGoals = value
         }
-        if let value = try? await api.workerStatus() { workerStatus = value }
-        if let value = try? await api.modelSummary() { modelSummary = value }
-        if let value = try? await api.semanticSummary() { semanticSummary = value }
-        if let value = try? await api.configs().first {
+        if let value = try? await api.workerStatus(), self.api === api { workerStatus = value }
+        if let value = try? await api.modelSummary(), self.api === api { modelSummary = value }
+        if let value = try? await api.semanticSummary(), self.api === api { semanticSummary = value }
+        if let value = try? await api.configs().first, self.api === api {
             petEnabled = value.petEnabled
         }
     }
@@ -154,13 +189,15 @@ final class FairyModel: ObservableObject {
     func send(_ text: String, routing: String = "auto") async -> Bool {
         guard let api, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isWorking else { return false }
         isWorking = true
-        defer { isWorking = false }
+        defer { if self.api === api { isWorking = false } }
         do {
             let turn = try await api.send(text, routing: routing)
+            guard self.api === api else { return false }
             turns.removeAll { $0.id == turn.id }
             turns.append(turn)
             return true
         } catch {
+            guard self.api === api else { return false }
             lastError = error.localizedDescription
             return false
         }
@@ -170,8 +207,11 @@ final class FairyModel: ObservableObject {
         guard let api else { return }
         do {
             try await api.cancelTurn(turn.id)
-            turns = try await api.turns()
+            let result = try await api.turns()
+            guard self.api === api else { return }
+            turns = result
         } catch {
+            guard self.api === api else { return }
             lastError = error.localizedDescription
         }
     }
@@ -219,12 +259,14 @@ final class FairyModel: ObservableObject {
             return false
         }
         isWorking = true
-        defer { isWorking = false }
+        defer { if self.api === api { isWorking = false } }
         do {
             try await operation(api)
+            guard self.api === api else { return false }
             await refreshAll()
             return true
         } catch {
+            guard self.api === api else { return false }
             lastError = error.localizedDescription
             return false
         }
@@ -293,15 +335,18 @@ final class FairyModel: ObservableObject {
             return
         }
         isWorking = true
-        defer { isWorking = false }
+        defer { if self.api === api { isWorking = false } }
         do {
-            skillOutputs[skill.id] = try await api.invokeSkill(
+            let result = try await api.invokeSkill(
                 skill.id,
                 query: query,
                 path: path,
                 content: content
             )
+            guard self.api === api else { return }
+            skillOutputs[skill.id] = result
         } catch {
+            guard self.api === api else { return }
             lastError = error.localizedDescription
         }
     }
@@ -382,8 +427,10 @@ final class FairyModel: ObservableObject {
             var config = try await api.configs().first ?? FairyConfig.defaultValue
             config.petEnabled = enabled
             let saved = try await api.updateConfig(config)
+            guard self.api === api else { return }
             petEnabled = saved.petEnabled
         } catch {
+            guard self.api === api else { return }
             lastError = error.localizedDescription
         }
     }
@@ -411,6 +458,7 @@ final class FairyModel: ObservableObject {
     }
 
     private func notifyNewApprovals() async {
+        let origin = connectionID
         let current = Set(approvals.map(\.id))
         guard let previous = knownApprovalIDs else {
             knownApprovalIDs = current
@@ -425,6 +473,7 @@ final class FairyModel: ObservableObject {
             return
         }
         for approval in approvals where newIDs.contains(approval.id) {
+            guard origin == connectionID else { return }
             let content = UNMutableNotificationContent()
             content.title = "Fairy 有待确认操作"
             content.body = approval.title
@@ -440,6 +489,7 @@ final class FairyModel: ObservableObject {
     }
 
     private func notifyDueReminders() async {
+        let origin = connectionID
         let current = Set(cards.filter { $0.remindedAt != nil }.map(\.id))
         guard let previous = knownReminderIDs else {
             knownReminderIDs = current
@@ -454,6 +504,7 @@ final class FairyModel: ObservableObject {
             return
         }
         for card in cards where newIDs.contains(card.id) {
+            guard origin == connectionID else { return }
             let content = UNMutableNotificationContent()
             content.title = "Fairy 提醒"
             content.body = card.title
@@ -555,6 +606,7 @@ struct ContentView: View {
             }
             #endif
         }
+        .id(model.connectionID)
         .tint(Color(red: 0.141, green: 0.353, blue: 0.808))
         .overlay {
             if model.isLoading && !model.hasLoaded {

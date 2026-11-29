@@ -268,7 +268,9 @@ class DuplexSession:
             "playback_id": uuid4().hex,
             "kind": kind,
             "total": len(chunks),
-            "played": set(),
+            "acknowledged": set(),
+            "text_only": set(),
+            "playback_failed": False,
             "stopped": False,
             "done": asyncio.Event(),
         }
@@ -286,6 +288,8 @@ class DuplexSession:
                     audio_b64 = None  # text-only fallback keeps non-mac hosts usable
                 if pb["stopped"]:
                     break
+                if not audio_b64:
+                    pb["text_only"].add(seq)
                 await self.send({
                     "type": "speech", "item_id": item_id, "playback_id": pb["playback_id"], "kind": kind,
                     "seq": seq, "total": len(chunks), "text": chunk,
@@ -297,12 +301,16 @@ class DuplexSession:
                     await asyncio.wait_for(pb["done"].wait(), timeout=180)
                 except asyncio.TimeoutError:
                     pb["stopped"] = True
-            return "interrupted" if pb["stopped"] else "played"
+            if pb["playback_failed"]:
+                return "failed"
+            if pb["stopped"]:
+                return "interrupted"
+            return "displayed" if pb["text_only"] else "played"
         finally:
             if self.playback is pb:
                 self.playback = None
 
-    def ack(self, item_id: str, seq: int, played: bool, playback_id: str | None = None) -> None:
+    def ack(self, item_id: str, seq: int, played: bool, playback_id: str | None = None, outcome=None) -> None:
         pb = self.playback
         if not pb or pb["item_id"] != item_id:
             return
@@ -310,12 +318,16 @@ class DuplexSession:
             return
         if type(played) is not bool or type(seq) is not int or not 0 <= seq < pb["total"]:
             return
-        if not played:
+        displayed = outcome == "displayed" and seq in pb["text_only"]
+        if pb["stopped"]:
+            return
+        if outcome == "failed" or (not played and not displayed):
+            pb["playback_failed"] = outcome == "failed"
             pb["stopped"] = True
             pb["done"].set()
             return
-        pb["played"].add(seq)
-        if len(pb["played"]) >= pb["total"]:
+        pb["acknowledged"].add(seq)
+        if len(pb["acknowledged"]) >= pb["total"]:
             pb["done"].set()
 
     async def interrupt(self) -> None:
@@ -341,7 +353,7 @@ class DuplexSession:
         elif kind == "interrupt":
             await self.interrupt()
         elif kind == "playback_ack":
-            self.ack(msg.get("item_id"), msg.get("seq"), msg.get("played"), msg.get("playback_id"))
+            self.ack(msg.get("item_id"), msg.get("seq"), msg.get("played"), msg.get("playback_id"), msg.get("outcome"))
         elif kind == "delegate":
             text = str(msg.get("text") or "").strip()[:16000]
             if not text:
@@ -469,7 +481,7 @@ class DuplexRuntime:
     def _cancel_cleanup(self, work_id: str) -> None:
         try:
             data = self._work_view(work_id)
-            if data.get("state") in ("DELIVERED", "FAILED", "CANCELLED"):
+            if data.get("state") in ("DELIVERED", "DISPLAYED", "PLAYBACK_FAILED", "FAILED", "CANCELLED"):
                 return
             self._set_work_state(work_id, "CANCELLED", cancelled_at=now())
         except Exception:
@@ -509,6 +521,13 @@ class DuplexRuntime:
                 outcome = await session.speak(work_id, "你之前让我处理的事有结果了：" + reply, kind="work")
                 if session.state == "speaking":
                     await session._set_state("idle")
+            if outcome in ("displayed", "failed"):
+                state = "DISPLAYED" if outcome == "displayed" else "PLAYBACK_FAILED"
+                try:
+                    self._set_work_state(work_id, state, expect="DELIVERING")
+                except HTTPException:
+                    pass
+                return
             if outcome == "played":
                 try:
                     self._set_work_state(work_id, "DELIVERED", expect="DELIVERING", delivered_at=now())
@@ -537,7 +556,7 @@ class DuplexRuntime:
     async def cancel_work(self, work_id: str) -> dict:
         data = self._work_view(work_id)
         state = data.get("state")
-        if state in ("DELIVERED", "CANCELLED", "FAILED"):
+        if state in ("DELIVERED", "DISPLAYED", "PLAYBACK_FAILED", "CANCELLED", "FAILED"):
             fail(409, "work_not_cancellable")
         if state == "DELIVERING":
             target = data.get("delivering_to")

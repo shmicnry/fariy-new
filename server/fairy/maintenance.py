@@ -40,7 +40,7 @@ def tool(name):
     raise ValueError(f"{name}_required")
 
 
-def backup_database(database_url, target):
+def backup_database(database_url, target, *, snapshot=None):
     target = Path(target).absolute()
     if target.exists() or target.is_symlink():
         raise ValueError("target_already_exists")
@@ -55,6 +55,7 @@ def backup_database(database_url, target):
             [
                 tool("pg_dump"),
                 "--format=custom",
+                *([f"--snapshot={snapshot}"] if snapshot is not None else []),
                 "--no-owner",
                 "--no-acl",
                 "--file",
@@ -91,6 +92,7 @@ def restore_database(source, database_url, expected_sha256):
             tool("pg_restore"),
             "--no-owner",
             "--no-acl",
+            "--single-transaction",
             "--clean",
             "--if-exists",
             "--exit-on-error",
@@ -230,8 +232,14 @@ def run_backup(database_url, directory):
         "database": make_url(database_url).database,
     }
     try:
-        expected_counts = database_counts(database_url)
-        report = backup_database(database_url, target)
+        with psycopg.connect(native_url(database_url)) as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            snapshot = connection.execute("SELECT pg_export_snapshot()").fetchone()[0]
+            expected_counts = {
+                table: connection.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))).fetchone()[0]
+                for table in TABLES
+            }
+            report = backup_database(database_url, target, snapshot=snapshot)
         drill = restore_drill(
             target,
             database_url,
