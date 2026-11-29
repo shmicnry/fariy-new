@@ -9,7 +9,7 @@ This package is the native implementation starting point shared by macOS and iOS
 - The pet panel reads real worker, memory, course, approval, skill and autonomy state; it does not fabricate activity.
 - Drag position persists as normalized coordinates and clamps back into the visible frame after screen changes;
   drag the character to move her and double-click to bring forward the single workspace window. The pet controls offer quick chat, speech, pinning and mouse pass-through. When mouse pass-through is enabled, the desktop shows a separate clickable recovery button. The macOS menu bar and workspace settings also provide the toggle.
-- iOS: five-tab `TabView`, large navigation titles, sheets, scrolling and success haptics.
+- iOS: four tabs for chat, file exchange, search and settings. Search opens memory review, courses and pending requests. File exchange previews the filename and size, then asks the owner to send. Downloads are checked against their SHA-256 before export.
 - Initial API hydration uses structure-matched skeleton cards and respects Reduce Motion.
 - New approvals use a one-shot symbol bounce; pending work uses progress instead of looping pulse.
 - All screens use the same local Fairy API.
