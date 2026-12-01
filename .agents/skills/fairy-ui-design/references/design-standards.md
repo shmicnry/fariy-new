@@ -1,6 +1,6 @@
 # Fairy UI Design Language and Interaction Standard
 
-Version 1.2. This is the normative design reference for Fairy web, PWA, macOS,
+Version 1.3. This is the normative design reference for Fairy web, PWA, macOS,
 and iPhone interfaces.
 
 ## 1. Product direction
@@ -49,11 +49,11 @@ with a drawer or page that contains the object.
 
 ### Color
 
-The Fairy web admin uses the blue-and-white palette from the running web
+The Fairy web admin uses the neutral canvas and teal controls from the running web
 stylesheets. Use the existing roles `--canvas`, `--surface`, `--ink`,
 `--accent`, `--line`, and `--focus` in `apps/web/style.css` and its workspace
-overrides. In the light theme, the workspace canvas is `#F6F8FC`, the
-surface is `#FFFFFF`, and the accent is `#245ACE`. Keep the runtime's
+overrides. In the light theme, the workspace canvas is `#F3F5F5`, the
+surface is `#FFFFFF`, and the accent is `#116E64`. Keep the runtime's
 dark-theme overrides and use the deep canvas locally where it serves a view.
 
 Native palette baseline. Prefer the current native theme definitions when
@@ -70,9 +70,30 @@ working in existing code.
 - Danger: `#9E3E3E`
 - Warning: `#7D5B21`
 
-Use one accent for selection, primary action, progress, and live status. Semantic
-colors carry meaning only. Do not add hue gradients, gradient text, colored glows,
-or neon shadows.
+Use the web accent for primary actions, selection and focus. Keep the blue star as the Fairy identity. Give warning, failure
+and success their own text and state treatment. Use labeled categorical swatches
+for distributions only.
+
+### Enterprise web workbench
+
+- Put one working object first. Overview starts with live readings and the current
+  task; memory review pairs a compact catalog with the selected record and evidence.
+  In an editor, keep the input and its source or preview within the same scan.
+- Use a cool canvas, a lightly raised outer surface and a flat reading surface.
+  A short mint-to-white gradient suits the page symbol, character stage or metric
+  summary. Put long text, controls and destructive decisions on legible surfaces.
+  Keep one light direction across borders and shadows. Check the dark equivalents.
+- For a distribution, use mutually exclusive states from the same collection.
+  Put the total inside the ring and exact counts beside labels. Give a zero total
+  a neutral track. A legend that filters records must update the same control as
+  the list, expose its pressed state, and allow clearing the filter. A time series
+  needs dated observations; one snapshot supports a count or distribution.
+- Reuse the existing route icons. Pair a status with a name or value and a
+  selected item with a visible shape or border. At narrow widths, wrap summary
+  tiles before shrinking the text, and keep the actions and filter reachable.
+- Verify with an empty collection, one dominant category and mixed states.
+  Compare the chart with the rows, keyboard-test a filter, and inspect the
+  desktop, mobile and dark views at actual size.
 
 ### Type
 

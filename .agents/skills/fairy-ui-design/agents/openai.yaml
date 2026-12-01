@@ -1,5 +1,7 @@
 interface:
-  display_name: "Fairy Requirements and UI Design"
-  short_description: "Fairy requirements, user flows, and interface design."
-  default_prompt: "Use $fairy-ui-design to turn this Fairy requirement into a user flow, page spec, and acceptance criteria."
+  display_name: "页面与 Fairy UI 设计"
+  short_description: "设计网页、App 与后台的版式和配色，并处理 Fairy 需求、流程及多端原型"
+  default_prompt: "使用 $fairy-ui-design，根据用户任务设计页面与配色，并验证交互。"
   brand_color: "#235F79"
+policy:
+  allow_implicit_invocation: true

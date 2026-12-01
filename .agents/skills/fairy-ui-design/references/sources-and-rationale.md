@@ -149,3 +149,11 @@ Source: Ludi, “苹果的圆角，为什么看着更顺？”.
 Some review language and method are informed by the `unslop` skill by Damir
 Sokolovsky, licensed CC BY 4.0. Fairy’s standards are a product-specific
 adaptation and do not reproduce the skill’s examples or assets.
+
+## Enterprise workbench composition
+
+小齐UI设计师’s two boards pair soft material surfaces with compact operational
+information. One emphasizes an active analysis card and large values. The other
+groups entry points, aligned indicators, distributions and pending records. Fairy
+adapts those hierarchies to its running service, courses and permissions, with
+its own page icons, blue palette and real counts. [Original work](https://www.douyin.com/note/7710215171406358756)

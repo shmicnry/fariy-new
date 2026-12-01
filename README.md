@@ -32,7 +32,7 @@ Fairy 0.3 实现 **Ollama 本地主模型 + 可配置云副模型 + 可审阅记
 
 ## V4.1 三端交付
 
-iPhone 使用对话、互传、搜索、设置四栏。在搜索页可继续进入记忆、学习和待确认，按关键词查找已载入的消息、文件、记忆或课程。Mac 设置和网页「设备与连接」提供同一所有者的文件收发入口。服务端接受非空且不超过 1 MiB 的文件，元数据保存在 PostgreSQL，正文按 SHA-256 放入数据根的 transfers 目录。完整恢复需要同时备份该目录与数据库。
+iPhone 使用对话、收件箱、资料库三个标签；连接与通知设置从资料库右上角进入。收件箱按待处理、提醒和历史分区，资料库提供文件互传、记忆原文、课程和关键词检索。Mac 侧栏的「文件互传」与手机复用收发组件。网页管理操作从「设备与连接」进入。服务端接受非空且不超过 1 MiB 的文件，元数据保存在 PostgreSQL，正文按 SHA-256 放入数据根的 transfers 目录。完整恢复需要同时备份该目录与数据库。
 
 Mac 的全局桌宠允许和本机可见分别控制。私有人物图层仅在本机打包时加入，公共代码使用 Fairy 图标作为缺省形象。运行 `scripts/package_macos.sh /path/to/Fairy.dmg` 生成 ad hoc 签名的 Apple Silicon 本机包。
 
@@ -227,3 +227,9 @@ docs/implementation/ v4.3 方案、P1 最新交付与运行证据
 ### Compose 网页密码
 
 启动 Compose 的 API 后，运行 `docker compose exec api python -m fairy.web_login /app/var/web-password.json` 交互设置密码。密码文件保存在已有的 fairy_state 卷中。再次启动沿用该文件，主动更换密码可加 `--replace`。
+
+### 本机搜索、肖像和专属音色
+
+在已选数据根的 `integrations/searxng.port` 填本机 SearXNG 的回环端口（须启用 JSON 格式）。网页端在「世界模型 → 来源管理」提交联网搜索；对话工具提供直达入口。iPhone 在资料库搜索中可显式查询公开网页。正文与个人对话不会附在查询中。
+
+将原肖像放入 `identity/avatar/portrait.png`。参考录音和逐字稿位于 `identity/voice/reference.wav` 和 `reference.txt`，Qwen3-TTS MLX Base 权重放入 `models/fairy-tts`，包含 MLX Audio 的本机 Python 环境位于 `models/mlx-env`。这些私有资源由所选数据根承载。配置参考音后，语音服务使用可复用的本机模型进程；资源缺失会返回具体错误。未配置参考音的安装可以使用原有 macOS 系统语音。

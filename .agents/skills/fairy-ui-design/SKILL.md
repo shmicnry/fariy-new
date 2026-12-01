@@ -1,93 +1,40 @@
 ---
 name: fairy-ui-design
-description: Refine Fairy product requirements, user flows, page specs, and interactive prototypes, or design and audit its web admin, macOS, iPhone, and PWA interfaces.
+description: 生成或改版网页、App、小程序、作品集与后台，设计页面样式、配色、信息层级和交互时默认调用。也用于 Fairy 的需求梳理、用户流程、页面规格、原型，以及 Web 后台、macOS、iPhone 和 PWA 的设计与审查。
 ---
 
-# Fairy Requirements and UI Design
+# 页面设计与 Fairy 产品设计
 
-## Choose the scope
+## 按任务选用规范
 
-- **Requirements or PRD review:** use [requirements and flows](references/requirements-and-flows.md).
-  Reconcile the current brief, relevant prior decisions, and available evidence.
-  Preserve existing requirement IDs and turn uncertain claims into checkable questions.
-- **Page design or prototype:** use [page design and prototype handoff](references/prototype-handoff.md).
-  Carry the relevant requirements into screen, control, state, and acceptance specs.
-  Choose fidelity and tools according to the review question.
-- **UI implementation or audit:** use [design standards](references/design-standards.md)
-  and the applicable [interaction patterns](references/interaction-patterns.md).
-  Check the actual controls from their normal entry points. A focused visual change
-  can start with the existing requirements and affected states.
+- **设计或改版页面。** 使用下方通用方法。先读当前产品的相邻页面、组件、品牌素材和主题变量。用户本次指定的参考和配色优先。未指定风格时，按真实内容和使用场景直接选定方向。
+- **设计 Fairy 界面。** 同时读 [Fairy 产品与多端设计规范](references/fairy-product-design.md)，用 Fairy 的组件、状态和平台约定落实通用方法。为其他产品设计时，沿用各自的品牌与导航。
+- **梳理 Fairy 需求、流程或原型。** 需求与 PRD 评审直接读[需求与流程](references/requirements-and-flows.md)；页面规格和原型交付读[页面与原型交付](references/prototype-handoff.md)。涉及视觉实现时再进入下面的页面设计步骤。
 
-For an end-to-end request, connect the problem and flow to the page spec, prototype,
-and acceptance evidence. Read [sources and rationale](references/sources-and-rationale.md)
-when attribution or a design reference matters.
+## 把审美反馈翻译成设计规格
 
-## Direction
+遇到“太挤”“不够高级”“点起来费劲”等反馈，先定位具体页面、元素和使用情境，再选能解释现象的设计术语。把判断写成一条可实施、可验收的规则：改哪个对象、采用哪个项目变量或控件行为、在哪个状态下看结果。用这条规则指导实现，并用同一场景验收。用户已经说清具体改动时，直接执行。
 
-- Product: a local-first personal cognition workspace where the owner reviews
-  memory, teaches knowledge, grants scoped abilities, and supervises autonomy.
-- Character: quiet, exact, alive.
-- World: a macOS observatory and instrument panel, with provenance and state
-  rails rather than decorative AI imagery.
-- Moments: source provenance and the current state of cognition or execution.
-- Signature: a restrained trace rail that connects a visible action or answer
-  to its state, evidence, permission, and recoverability.
+例如，手机上“重试难点”可能是入口太靠上，也可能是命中区域太小。前者调整主要操作的位置，后者保留布局、扩大热区。需要将模糊反馈转为参数时，查[术语与设计规格对照](references/feedback-to-spec.md)。
 
-## Required decisions
+## 先搭页面骨架
 
-1. Explain a function through at least one visible mechanism: spatial grouping,
-   direct control, selected state, live result, before/after transition, or
-   recoverable history. Use prose only for safety, privacy, irreversible effects,
-   unavailable capabilities, and error recovery.
-2. Keep the macOS sidebar legible before removing capability: fixed identity
-   area, grouped and scrollable middle navigation, and fixed low-frequency
-   tools. Show one unambiguous current location.
-3. Choose the smallest surface that can hold the task. Use the popup selection
-   matrix in the standards instead of calling every overlay a “弹窗”.
-4. Match the wait state to the missing information. Use geometry-shaped
-   skeletons when layout is known, determinate progress for measurable work,
-   and aspect-ratio-reserved blur-up media for images. Use a spinner only for a
-   short wait with unknown structure.
-5. Use contained disclosure only when the collapsed control still communicates
-   the hidden object, count, progress, or next action. Expanded state must be
-   reversible and must not depend on hover or gesture alone.
-6. Use continuous-curvature corners on Apple-native rounded rectangles and as a
-   progressive enhancement on web. Preserve ordinary `border-radius` and
-   concentric nesting as the fallback.
-7. Do not let a backdrop click dismiss a form with unsaved input. Confirmation
-   dialogs never dismiss on backdrop click.
-8. Use action-specific labels such as “删除来源” or “遗忘这条记忆”. Do not use
-   generic “是/否” confirmation labels.
-9. Use one border layer. Prefer separators and surface changes for nested rows.
-   When a child surface is visibly nested, set its radius with
-   `inner_radius = outer_radius - gap`.
-10. Motion must answer an action or show system state. Name an effect before
-   implementing it. Prefer opacity, transform,
-   color and small number changes. Never animate layout dimensions, large blur,
-   or looping decoration. Respect reduced motion.
-11. Identify the surface before making navigation decisions. The Fairy web
-    admin uses a desktop sidebar and a page menu in the header at narrow
-    widths. Native iPhone can use a tab bar, sheets, safe areas, and 44pt
-    targets. A narrow PWA viewport retains the web admin role.
+- 用一句话写清用户进来为了什么。拿实际标题、数字、图片和最常见的下一步排首屏。阅读页先判断是发现新书还是接着读，后台先区分巡视概览还是逐条处理。
+- 新页面或大改时，用同一内容在心里比较两个明显不同的构图，再实现适合任务的一个。例如编辑分栏与连续长文、指标总览与主从列表。用共享边线、字号、留白形成分组；只有独立选中、移动或操作的一组内容才需要自己的容器。
+- 品牌页和作品集选一处最能说明产品的真实素材，按主体位置裁切。操作密集的界面把空间给数据、输入与反馈。小屏重新安排阅读次序和操作位置，检查长中文标题。
 
-## Workflow
+## 选择一套可解释的视觉语言
 
-1. Inventory the affected pages, sidebar groups, overlays, waits, and disclosure
-   controls. Identify the primary task on each.
-2. Audit explanatory paragraphs and replace those that describe an available
-   action, state, hierarchy or transition with functional UI.
-3. Specify component type, collapsed/loading/error/populated states, copy,
-   keyboard/focus behavior, mobile adaptation, motion vocabulary and
-   accessibility before editing.
-4. Implement with existing product tokens and components before adding new ones.
-5. Render desktop, iPhone, dark, reduced-motion, fast/slow loading, empty,
-   error, collapsed, expanded and populated states. Verify no overflow, unnamed
-   controls, inconsistent targets, clipped content, baked-in placeholders,
-   unexpected layout shift or browser errors.
-6. Test state-preserving behavior: IME composition, dirty forms, scroll
-   following, long filenames, split-pane resizing, fixed/scrollable sidebar
-   regions, disclosure focus return, drawer close behavior and
-   notification/update arrival.
+- 开始配色前读[配色与版式案例](references/color-and-layout.md)。已有品牌可直接套用判断方法。全新项目优先从内容、照片或产品已有物件中找颜色。给每个颜色指派用途，再写进项目的主题变量。
+- 为当前页面确定一处视觉重心：可以是标题、作品图、关键数字或正在处理的对象。把最强的色彩或明暗对比留给它和必要操作。建立标题、正文、辅助信息的字阶；数据对齐时优先用等宽数字。把正文、说明、图例、占位文字放到实际背景上验读。
+- 决定材质出现在哪一层。玻璃用于有前后关系的局部浮层，编辑页面的平面底色可留给长文；渐变适合需要连续变化的区域。每次使用阴影、彩色描边、胶囊或装饰动效，都要能指出它在当前界面说明了什么。
 
-Do not copy video frames, component-library layouts or proprietary assets.
-Translate their observable principles into Fairy-specific behavior.
+## 让反馈跟着对象走
+
+记录触发动作、变化对象、关联区域、保留的位置、撤销或恢复路径。筛选改变集合和相应统计；选中一行只更换详情；提交先显示处理中，收到成功结果再更新计数。图片从缩略图展开可用共享元素过渡；滚轮停止时要有明确选值。频繁动作给轻反馈，整段任务完成可以更突出。减少动态效果时保留相同的信息和操作结果。
+
+## 在实际页面上验收
+
+用户觉得页面乱、松散或不够精致时，先用同一份内容做一次局部前后对照。聊天、侧栏、设置、数据卡片和暗色主题可查[费纸张的界面微调案例](references/interface-refinement.md)，优先检查内容边线、组内与组间距离、强调色落点和状态切换。
+
+通过可用预览或浏览器查看目标宽度的成品。先缩小看第一眼看到什么，再回到正常尺寸读真实内容。检查主操作、选中和键盘焦点；浅底亮黄、橙底白字、图片上叠字须测实际组合。用一个真实任务走通进入、操作和返回，并检查该任务相关的空、失败或加载状态。发现所有模块一样抢眼时，先合并弱关联边框、降低次要内容权重，再决定是否需要新颜色。只有实际看过的效果才报告为已验证。
