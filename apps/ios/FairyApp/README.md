@@ -4,21 +4,18 @@ This package is the native implementation starting point shared by macOS and iOS
 
 ## Current screens
 
-- macOS: grouped workspace with searchable memory, learning and skills; source evidence, practice review, approval history, budgets and service diagnostics.
+- macOS: a character-led conversation workspace with transcript search, request inbox, file exchange and local desktop settings. Use ⌘1–3 for the three work areas and ⌘, for settings. The service management menu opens the corresponding authenticated web page for memory, learning, autonomy, skills and permissions.
 - macOS also includes a menu-bar Fairy host and an optional always-on-top draggable Fairy character. The transparent stage uses the existing Fairy artwork. The character blinks, tilts toward the pointer, and reacts to speech playback.
-- The pet panel reads real worker, memory, course, approval, skill and autonomy state; it does not fabricate activity.
+- The pet shows the worker and actionable approval state from the connected service.
 - Drag position persists as normalized coordinates and clamps back into the visible frame after screen changes;
   drag the character to move her and double-click to bring forward the single workspace window. The pet controls offer quick chat, speech, pinning and mouse pass-through. When mouse pass-through is enabled, the desktop shows a separate clickable recovery button. The macOS menu bar and workspace settings also provide the toggle.
-- iOS: four tabs for chat, file exchange, search and settings. Search opens memory review, courses and pending requests. File exchange previews the filename and size, then asks the owner to send. Downloads are checked against their SHA-256 before export.
-- Initial API hydration uses structure-matched skeleton cards and respects Reduce Motion.
-- New approvals use a one-shot symbol bounce; pending work uses progress instead of looping pulse.
+- iOS: three tabs for chat, inbox and library, with settings in the library toolbar. Library searches files, messages, confirmed memories and courses and hosts file exchange. The shared inbox separates pending requests, reminders and history. Open a request to read the evidence and decide.
 - All screens use the same local Fairy API.
-- The service password is stored in Keychain with device-only accessibility. Web and native clients use password sessions.
-- Memory correction/forgetting, course assessment, approvals, skill lifecycle and autonomy candidates are actionable from the native UI.
-- The native skill detail can create one new file inside an allowlisted directory after confirmation; results include byte and SHA-256 verification.
+- The service password uses device-only Keychain storage. If storage is unavailable, the session stays usable until the app exits. Web and native clients use password sessions.
+- Mobile memory correction, forgetting and course assessment stay available from Library. Skill lifecycle and autonomy administration use the service management menu.
 - Eight-second foreground polling keeps native screens close to server state.
 - Device-local notifications can be enabled from Settings; APNs still requires signing and Apple credentials.
-- Conversation replies can be read with the device's `AVSpeechSynthesizer`.
+- Native conversation playback uses Fairy service audio.
 
 ## Build
 
@@ -44,6 +41,8 @@ and an App Sandbox entitlement with outbound network access for macOS. It
 builds un-signed for simulator and local verification. `Assets.xcassets`
 contains a complete iPhone, iPad and macOS AppIcon set generated from the Fairy
 SVG, with no alpha channel.
+
+Owner-supplied character images are optional. A clean checkout uses the built-in mark until a portrait is available from the service. A local universal FairyDesktopCharacter image set can supply an offline figure.
 
 The default local API address is `http://127.0.0.1:8010`. Opening a physical
 iPhone requires a trusted HTTPS address. Fairy defaults to loopback-only Host

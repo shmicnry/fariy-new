@@ -2,6 +2,18 @@ import XCTest
 @testable import FairyApp
 
 final class FairyConfigTests: XCTestCase {
+    func testInboxRequiresUndecidedRequestAndFutureDeadline() throws {
+        let deadline = "2026-12-01T02:00:00.000000+00:00"
+        let now = try XCTUnwrap(fairyDate(deadline))
+        func item(_ decision: String?, _ expires: String) -> ApprovalItem {
+            ApprovalItem(id: "1", revision: 1, title: "确认", text: "", decision: decision, digest: "d", expiresAt: expires)
+        }
+        XCTAssertTrue(item(nil, deadline).canDecide(at: now.addingTimeInterval(-1)))
+        XCTAssertFalse(item(nil, deadline).canDecide(at: now))
+        XCTAssertFalse(item("allow_once", deadline).canDecide(at: now.addingTimeInterval(-1)))
+        XCTAssertFalse(item(nil, "invalid").canDecide(at: now))
+    }
+
     func testDecodesBackendConfigWithoutLosingPetPreference() throws {
         let data = Data(
             """

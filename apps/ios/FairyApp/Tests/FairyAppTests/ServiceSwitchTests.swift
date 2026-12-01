@@ -17,8 +17,8 @@ private final class SwitchFixture: URLProtocol {
             case "/v2/capabilities", "/auth/login": payload = "{}"
             case "/v2/turns":
                 payload = first ? #"[{"id":"old","text":"first host","status":"completed"}]"# : "[]"
-            case "/v2/memories":
-                if first { payload = #"[{"id":"old","text":"private","revision":1,"source_ids":[]}]"# }
+            case "/v2/approvals":
+                if first { payload = #"[{"id":"old","text":"private","title":"request","revision":1,"digest":"digest","expires_at":"2030-01-01T12:00:00Z"}]"# }
                 else { status = 503 }
             default: break
             }
@@ -47,13 +47,13 @@ final class ServiceSwitchTests: XCTestCase {
         let oldAddress = defaults.object(forKey: "fairy.base-url")
         defer { defaults.set(oldAddress, forKey: "fairy.base-url"); SwitchFixture.resumeRequest = nil }
         await model.connect(baseURL: "https://first.invalid", password: "fixture", savePassword: false)
-        XCTAssertEqual(model.memories.count, 1)
+        XCTAssertEqual(model.approvals.count, 1)
         let waiting = expectation(description: "old refresh awaits transport")
         SwitchFixture.onDelayedRequest = { waiting.fulfill() }
         let late = Task { await model.refreshAll() }
         await fulfillment(of: [waiting], timeout: 5)
         await model.connect(baseURL: "https://second.invalid", password: "fixture", savePassword: false)
-        XCTAssertTrue(model.memories.isEmpty)
+        XCTAssertTrue(model.approvals.isEmpty)
         SwitchFixture.resumeRequest?()
         await late.value
         XCTAssertTrue(model.turns.isEmpty)

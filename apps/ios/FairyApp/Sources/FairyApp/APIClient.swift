@@ -18,7 +18,20 @@ struct TransferItem: Codable, Identifiable {
     let sha256: String
 }
 
+struct WebHit: Decodable, Hashable {
+    let title: String
+    let url: URL
+    let snippet: String
+}
+
+struct WebResults: Decodable {
+    let results: [WebHit]
+    let partial: Bool
+}
+
 struct Capabilities: Codable {
+    let identityPortrait: Bool?
+    let webSearch: Bool?
     let primaryProvider: String?
     let reviewedMemory: Bool?
     let workerStatusEndpoint: Bool?
@@ -84,6 +97,15 @@ struct BackupStatus: Decodable {
     let completedAt: String?
 }
 
+func fairyDate(_ value: String?) -> Date? {
+    guard let value else { return nil }
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = parser.date(from: value) { return date }
+    parser.formatOptions = [.withInternetDateTime]
+    return parser.date(from: value)
+}
+
 struct ApprovalItem: Codable, Identifiable {
     let id: String
     let revision: Int
@@ -92,6 +114,11 @@ struct ApprovalItem: Codable, Identifiable {
     let decision: String?
     let digest: String
     let expiresAt: String
+    var deadline: Date? { fairyDate(expiresAt) }
+    func canDecide(at now: Date = Date()) -> Bool {
+        guard decision == nil, let deadline else { return false }
+        return deadline > now
+    }
 }
 
 struct CardItem: Codable, Identifiable {
@@ -378,11 +405,14 @@ actor FairyAPI {
         return try decoder.decode(Capabilities.self, from: await request("capabilities"))
     }
 
-    #if os(macOS)
     func speechAudio(_ text: String) async throws -> Data {
         try await request("voice/speak", method: "POST", body: encode(["text": text]))
     }
-    #endif
+    func portrait() async throws -> Data { try await request("identity/portrait") }
+
+    func webSearch(_ text: String) async throws -> WebResults {
+        try decoder.decode(WebResults.self, from: await request("search/web", method: "POST", body: encode(["query": text])))
+    }
 
     func turns() async throws -> [ChatTurn] {
         return try decoder.decode([ChatTurn].self, from: await request("turns"))
@@ -629,18 +659,17 @@ enum FairyCredential {
 
     static func save(_ password: String) throws {
         let data = Data(password.utf8)
-        SecItemDelete([
+        var query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account,
-        ] as CFDictionary)
-        let status = SecItemAdd([
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ] as CFDictionary, nil)
+            kSecAttrAccount: account
+        ]
+        var status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            query[kSecValueData] = data
+            query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(query as CFDictionary, nil)
+        }
         guard status == errSecSuccess else { throw URLError(.cannotCreateFile) }
     }
 

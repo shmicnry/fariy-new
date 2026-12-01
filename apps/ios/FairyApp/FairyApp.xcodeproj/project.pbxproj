@@ -12,6 +12,8 @@
 		FA0000000000000000000016 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000019 /* ContentView.swift */; };
 		FA0000000000000000000028 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000029 /* Assets.xcassets */; };
 		FA000000000000000000002D /* MacWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA000000000000000000002C /* MacWorkspace.swift */; };
+		FA0000000000000000000031 /* SharedWorkspaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000030 /* SharedWorkspaces.swift */; };
+		FA0000000000000000000033 /* MobileWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000032 /* MobileWorkspace.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -24,6 +26,8 @@
 		FA0000000000000000000025 /* Fairy-macOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Fairy-macOS.entitlements"; sourceTree = "<group>"; };
 		FA0000000000000000000029 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		FA000000000000000000002C /* MacWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacWorkspace.swift; sourceTree = "<group>"; };
+		FA0000000000000000000030 /* SharedWorkspaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedWorkspaces.swift; sourceTree = "<group>"; };
+		FA0000000000000000000032 /* MobileWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileWorkspace.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -80,6 +84,8 @@
 				FA0000000000000000000018 /* APIClient.swift */,
 				FA0000000000000000000019 /* ContentView.swift */,
 				FA000000000000000000002C /* MacWorkspace.swift */,
+				FA0000000000000000000030 /* SharedWorkspaces.swift */,
+				FA0000000000000000000032 /* MobileWorkspace.swift */,
 			);
 			path = FairyApp;
 			sourceTree = "<group>";
@@ -157,6 +163,8 @@
 				FA0000000000000000000015 /* APIClient.swift in Sources */,
 				FA0000000000000000000016 /* ContentView.swift in Sources */,
 				FA000000000000000000002D /* MacWorkspace.swift in Sources */,
+				FA0000000000000000000031 /* SharedWorkspaces.swift in Sources */,
+				FA0000000000000000000033 /* MobileWorkspace.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

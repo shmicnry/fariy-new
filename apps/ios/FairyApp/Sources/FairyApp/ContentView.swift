@@ -13,18 +13,14 @@ final class FairyModel: ObservableObject {
     @Published var memories: [MemoryItem] = []
     @Published var courses: [CourseItem] = []
     @Published var approvals: [ApprovalItem] = []
-    @Published var skills: [SkillItem] = []
-    @Published var autonomyCandidates: [AutonomyCandidate] = []
-    @Published var autonomyGoals: [AutonomyGoal] = []
-    @Published var autonomyBudget: AutonomyBudget?
     @Published var workerStatus: WorkerStatus?
-    @Published var modelSummary: ModelSummary?
     @Published var dataDirectory: String?
-    @Published var semanticSummary: SemanticSummary?
-    @Published var skillOutputs: [String: String] = [:]
+    @Published private(set) var portraitData: Data?
+    @Published private(set) var webSearchAvailable = false
     @Published var savedAddress = UserDefaults.standard.string(forKey: "fairy.base-url")
         ?? "http://127.0.0.1:8010"
     @Published var status = "未连接"
+    @Published private(set) var credentialNotice: String?
     @Published var notificationPermission = "未检查"
     @Published var isWorking = false
     @Published var isLoading = false
@@ -81,8 +77,14 @@ final class FairyModel: ObservableObject {
         do {
             let capabilities = try await client.capabilities()
             guard attempt == connectAttempt else { return }
-            if savePassword && FairyCredential.read() != password {
-                try FairyCredential.save(password)
+            credentialNotice = nil
+            if savePassword {
+                do {
+                    if FairyCredential.read() != password { try FairyCredential.save(password) }
+                    UserDefaults.standard.set(baseURL, forKey: "fairy.base-url")
+                } catch {
+                    credentialNotice = "本次已连接。钥匙串未能保存密码，下次连接此服务时请重新输入。"
+                }
             }
             pollingTask?.cancel()
             api = client
@@ -92,14 +94,7 @@ final class FairyModel: ObservableObject {
             courses = []
             approvals = []
             cards = []
-            skills = []
-            skillOutputs = [:]
-            autonomyCandidates = []
-            autonomyGoals = []
-            autonomyBudget = nil
             workerStatus = nil
-            modelSummary = nil
-            semanticSummary = nil
             knownApprovalIDs = nil
             knownReminderIDs = nil
             petEnabled = false
@@ -107,11 +102,17 @@ final class FairyModel: ObservableObject {
             isWorking = false
             hasLoaded = false
             lastError = nil
+            portraitData = nil
+            webSearchAvailable = capabilities.webSearch == true
             dataDirectory = capabilities.dataDirectory
-            UserDefaults.standard.set(baseURL, forKey: "fairy.base-url")
             savedAddress = baseURL
             status = "已连接本机 Fairy"
             showConnection = false
+            if capabilities.identityPortrait == true {
+                let bytes = try? await client.portrait()
+                guard self.api === client else { return }
+                portraitData = bytes
+            }
             await refreshAll()
             if self.api === client { startPolling() }
         } catch {
@@ -159,8 +160,10 @@ final class FairyModel: ObservableObject {
             guard self.api === api else { return }
             status = "连接中断"
         }
+        #if os(iOS)
         if let value = try? await api.memories(), self.api === api { memories = value }
         if let value = try? await api.courses(), self.api === api { courses = value }
+        #endif
         if let value = try? await api.approvals(), self.api === api {
             approvals = value
             await notifyNewApprovals()
@@ -169,20 +172,12 @@ final class FairyModel: ObservableObject {
             cards = value
             await notifyDueReminders()
         }
-        if let value = try? await api.skills(), self.api === api { skills = value }
-        if let value = try? await api.autonomyBudget(), self.api === api { autonomyBudget = value }
-        if let value = try? await api.autonomyCandidates(), self.api === api {
-            autonomyCandidates = value.filter { $0.status == "proposed" }
-        }
-        if let value = try? await api.autonomyGoals(), self.api === api {
-            autonomyGoals = value
-        }
+        #if os(macOS)
         if let value = try? await api.workerStatus(), self.api === api { workerStatus = value }
-        if let value = try? await api.modelSummary(), self.api === api { modelSummary = value }
-        if let value = try? await api.semanticSummary(), self.api === api { semanticSummary = value }
         if let value = try? await api.configs().first, self.api === api {
             petEnabled = value.petEnabled
         }
+        #endif
     }
 
     @discardableResult
@@ -224,28 +219,6 @@ final class FairyModel: ObservableObject {
     func memorySource(_ id: String) async throws -> MemorySource {
         guard let api else { throw URLError(.notConnectedToInternet) }
         return try await api.memorySource(id)
-    }
-
-    func courseChunks(_ id: String) async throws -> [CourseChunk] {
-        guard let api else { throw URLError(.notConnectedToInternet) }
-        return try await api.courseChunks(id)
-    }
-
-    func practices(_ id: String) async throws -> [CoursePractice] {
-        guard let api else { throw URLError(.notConnectedToInternet) }
-        return try await api.practices(id)
-    }
-
-    func addMaterial(title: String, text: String) async -> Bool {
-        await perform { try await $0.addMaterial(title: title, text: text) }
-    }
-
-    func submitPractice(_ course: CourseItem, answer: String, evidence: String) async -> Bool {
-        await perform { try await $0.submitPractice(course, answer: answer, evidence: evidence) }
-    }
-
-    func gradePractice(_ practice: CoursePractice, score: Int, feedback: String) async -> Bool {
-        await perform { try await $0.gradePractice(practice, score: score, feedback: feedback) }
     }
 
     func backupStatus() async -> BackupStatus? {
@@ -306,85 +279,6 @@ final class FairyModel: ObservableObject {
         }
     }
 
-    func installSkill(_ skill: SkillItem) async {
-        await perform {
-            _ = try await $0.installSkill(skill.id)
-        }
-    }
-
-    func enableSkill(_ skill: SkillItem, minutes: Int = 60) async {
-        await perform {
-            try await $0.enableSkill(skill, minutes: minutes)
-        }
-    }
-
-    func disableSkill(_ skill: SkillItem) async {
-        await perform {
-            try await $0.disableSkill(skill.id)
-        }
-    }
-
-    func invokeSkill(
-        _ skill: SkillItem,
-        query: String = "",
-        path: String? = nil,
-        content: String? = nil
-    ) async {
-        guard let api else {
-            lastError = "尚未连接 Fairy 服务。"
-            return
-        }
-        isWorking = true
-        defer { if self.api === api { isWorking = false } }
-        do {
-            let result = try await api.invokeSkill(
-                skill.id,
-                query: query,
-                path: path,
-                content: content
-            )
-            guard self.api === api else { return }
-            skillOutputs[skill.id] = result
-        } catch {
-            guard self.api === api else { return }
-            lastError = error.localizedDescription
-        }
-    }
-
-    func refreshAutonomy() async {
-        await perform {
-            try await $0.refreshAutonomy()
-        }
-    }
-
-    func acceptCandidate(_ candidate: AutonomyCandidate) async {
-        await perform {
-            try await $0.acceptCandidate(candidate)
-        }
-    }
-
-    func dismissCandidate(_ candidate: AutonomyCandidate) async {
-        await perform {
-            try await $0.dismissCandidate(candidate)
-        }
-    }
-
-    func startGoal(_ goal: AutonomyGoal) async {
-        await perform { try await $0.startGoal(goal) }
-    }
-
-    func pauseGoal(_ goal: AutonomyGoal) async {
-        await perform { try await $0.pauseGoal(goal) }
-    }
-
-    func completeGoal(_ goal: AutonomyGoal, summary: String) async {
-        await perform { try await $0.completeGoal(goal, summary: summary) }
-    }
-
-    func cancelGoal(_ goal: AutonomyGoal) async {
-        await perform { try await $0.cancelGoal(goal) }
-    }
-
     func requestNotificationPermission() async {
         guard let notificationCenter else {
             notificationPermission = "当前运行方式不支持系统通知"
@@ -407,12 +301,10 @@ final class FairyModel: ObservableObject {
         }
     }
 
-    #if os(macOS)
     func desktopSpeech(_ text: String) async throws -> Data {
         guard let api else { throw URLError(.notConnectedToInternet) }
         return try await api.speechAudio(text)
     }
-    #endif
 
     func setPetEnabled(_ enabled: Bool) async {
         guard let api else {
@@ -472,7 +364,7 @@ final class FairyModel: ObservableObject {
         guard [.authorized, .provisional].contains(settings.authorizationStatus) else {
             return
         }
-        for approval in approvals where newIDs.contains(approval.id) {
+        for approval in approvals where newIDs.contains(approval.id) && approval.canDecide() {
             guard origin == connectionID else { return }
             let content = UNMutableNotificationContent()
             content.title = "Fairy 有待确认操作"
@@ -525,8 +417,11 @@ struct ContentView: View {
     #if os(macOS)
     @EnvironmentObject private var petController: DesktopPetController
     #endif
+    @Environment(\.colorScheme) private var colorScheme
     @State private var tab = 0
-    @State private var macSection: MacSection? = .conversation
+    #if os(macOS)
+    @Binding var macSection: MacSection?
+    #endif
 
     var body: some View {
         Group {
@@ -552,26 +447,16 @@ struct ContentView: View {
                     .padding(.vertical, 12)
 
                     List(selection: $macSection) {
-                        Section("工作台") {
-                            Label(MacSection.conversation.title, systemImage: MacSection.conversation.symbol)
-                                .tag(MacSection.conversation)
-                            Label(MacSection.tasks.title, systemImage: MacSection.tasks.symbol)
-                                .tag(MacSection.tasks)
-                        }
-                        Section("认知") {
-                            Label(MacSection.memory.title, systemImage: MacSection.memory.symbol)
-                                .tag(MacSection.memory)
-                            Label(MacSection.learning.title, systemImage: MacSection.learning.symbol)
-                                .tag(MacSection.learning)
-                        }
-                        Section("能力") {
-                            Label(MacSection.autonomy.title, systemImage: MacSection.autonomy.symbol)
-                                .tag(MacSection.autonomy)
-                            Label(MacSection.skills.title, systemImage: MacSection.skills.symbol)
-                                .tag(MacSection.skills)
+                        ForEach([MacSection.conversation, .tasks, .files]) { section in
+                            Label(section.title, systemImage: section.symbol)
+                                .badge(section == .tasks ? model.approvals.filter { $0.canDecide() }.count : 0)
+                                .tag(section)
                         }
                     }
                     .listStyle(.sidebar)
+                    ServiceManagementMenu()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                     Divider()
                     Button {
                         macSection = .settings
@@ -600,14 +485,14 @@ struct ContentView: View {
             #else
             TabView(selection: $tab) {
                 ConversationView().tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right") }.tag(0)
-                FileExchangeView().tabItem { Label("互传", systemImage: "arrow.left.arrow.right") }.tag(1)
-                MobileSearchView().tabItem { Label("搜索", systemImage: "magnifyingglass") }.tag(2)
-                SettingsView().tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
+                NavigationStack { RequestInbox() }.tabItem { Label("收件箱", systemImage: "tray") }.tag(1)
+                    .badge(model.approvals.filter { $0.canDecide() }.count)
+                MobileLibraryView().tabItem { Label("资料库", systemImage: "books.vertical") }.tag(2)
             }
             #endif
         }
         .id(model.connectionID)
-        .tint(Color(red: 0.141, green: 0.353, blue: 0.808))
+        .tint(colorScheme == .dark ? Color(red: 0.54, green: 0.85, blue: 0.79) : Color(red: 0.067, green: 0.43, blue: 0.39))
         .overlay {
             if model.isLoading && !model.hasLoaded {
                 FairyLoadingView()
@@ -646,7 +531,7 @@ struct ContentView: View {
 
     #if os(macOS)
     private var macDetail: some View {
-        MacWorkspace(section: macSection ?? .conversation)
+        MacWorkspace(section: macSection ?? .conversation, selectSection: { macSection = $0 })
     }
     #endif
 }
@@ -934,7 +819,7 @@ private struct PetVisualState {
 
 @MainActor
 private func petVisualState(for model: FairyModel) -> PetVisualState {
-    let pending = model.approvals.filter { $0.decision == nil }.count
+    let pending = model.approvals.filter { $0.canDecide() }.count
     if model.isWorking {
         return PetVisualState(title: "正在处理", color: .orange, symbol: "ellipsis")
     }
@@ -955,7 +840,7 @@ private func petVisualState(for model: FairyModel) -> PetVisualState {
     )
 }
 
-private struct FairyPetFigure: View {
+struct FairyPetFigure: View {
     var body: some View {
         Image(nsImage: NSImage(named: "FairyDesktopCharacter") ?? NSApplication.shared.applicationIconImage)
             .resizable()
@@ -1203,7 +1088,11 @@ struct FairyMenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                FairyPetFigure()
+                Group {
+                    if let data = model.portraitData, let image = NSImage(data: data) {
+                        Image(nsImage: image).resizable().scaledToFit()
+                    } else { FairyPetFigure() }
+                }
                     .frame(width: 34, height: 62)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Fairy")
@@ -1214,11 +1103,6 @@ struct FairyMenuBarView: View {
                 }
             }
             Divider()
-            HStack {
-                petMetric("待确认", model.approvals.filter { $0.decision == nil }.count)
-                petMetric("自主候选", model.autonomyCandidates.count)
-                petMetric("技能", model.skills.filter(\.enabled).count)
-            }
             Toggle("在此 Mac 显示桌宠", isOn: $model.showPetOnDevice)
                 .toggleStyle(.switch)
             if !model.petEnabled { Text("请在工作台设置中允许桌宠。").font(.caption) }
@@ -1255,16 +1139,7 @@ struct FairyMenuBarView: View {
         }
     }
 
-    private func petMetric(_ title: String, _ value: Int) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(String(value))
-                .font(.title3.monospacedDigit().weight(.semibold))
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
+
 }
 #endif
 
@@ -1339,856 +1214,22 @@ private struct FairySkeletonCard: View {
 }
 
 enum MacSection: String, CaseIterable, Identifiable {
-    case conversation, memory, learning, tasks, autonomy, skills, settings
-
-    var id: String { rawValue }
-
+    case conversation, tasks, files, settings
+    var id: Self { self }
     var title: String {
         switch self {
         case .conversation: "对话"
-        case .memory: "记忆"
-        case .learning: "学习"
-        case .tasks: "待确认"
-        case .autonomy: "自主"
-        case .skills: "技能"
-        case .settings: "设置"
+        case .tasks: "收件箱"
+        case .files: "文件互传"
+        case .settings: "本机设置"
         }
     }
-
     var symbol: String {
         switch self {
         case .conversation: "bubble.left.and.bubble.right"
-        case .memory: "sparkles"
-        case .learning: "book.pages"
-        case .tasks: "checklist"
-        case .autonomy: "arrow.triangle.branch"
-        case .skills: "puzzlepiece.extension"
+        case .tasks: "tray"
+        case .files: "arrow.left.arrow.right"
         case .settings: "gearshape"
-        }
-    }
-}
-
-private struct TransferDocument: FileDocument {
-    static let readableContentTypes = [UTType.data]
-    var data: Data
-    init(data: Data) { self.data = data }
-    init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
-}
-
-struct FileExchangeView: View {
-    @EnvironmentObject private var model: FairyModel
-    var initialFileID: String? = nil
-    @State private var items: [TransferItem] = []
-    @State private var picked: TransferDocument?
-    @State private var name = ""
-    @State private var selecting = false
-    @State private var exporting = false
-    @State private var output: TransferDocument?
-    @State private var outputName = ""
-    @State private var busy = false
-
-    private func reload() async {
-        do { items = try await model.connectedClient().transfers().reversed() }
-        catch { model.lastError = error.localizedDescription }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("发送文件") {
-                    Button("选择文件") { selecting = true }
-                    if let picked {
-                        Text(name)
-                        Text(ByteCountFormatter.string(fromByteCount: Int64(picked.data.count), countStyle: .file))
-                        Button("确认发送到 Fairy") {
-                            busy = true
-                            Task {
-                                defer { busy = false }
-                                do {
-                                    try await model.connectedClient().sendFile(name: name, data: picked.data)
-                                    self.picked = nil
-                                    await reload()
-                                } catch { model.lastError = error.localizedDescription }
-                            }
-                        }
-                        Button("取消选择") { self.picked = nil }
-                    }
-                }
-                Section("可接收文件") {
-                    if items.isEmpty { Text("暂无已接收的文件").foregroundStyle(.secondary) }
-                    ForEach(items.filter { initialFileID == nil || $0.id == initialFileID }) { item in
-                        Button(item.filename) {
-                            busy = true
-                            Task {
-                                defer { busy = false }
-                                do {
-                                    let bytes = try await model.connectedClient().receiveFile(item)
-                                    let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-                                    guard bytes.count == item.size, digest == item.sha256 else { throw CocoaError(.fileReadCorruptFile) }
-                                    output = TransferDocument(data: bytes)
-                                    outputName = item.filename
-                                    exporting = true
-                                } catch { model.lastError = error.localizedDescription }
-                            }
-                        }
-                    }
-                }
-            }
-            .disabled(busy)
-            .navigationTitle("互传")
-            .refreshable { await reload() }
-            .task(id: model.hasLoaded) { if model.hasLoaded { await reload() } }
-            .toolbar { Button("刷新") { Task { await reload() } } }
-            .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in
-                do {
-                    let url = try result.get()
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    let handle = try FileHandle(forReadingFrom: url)
-                    defer { try? handle.close() }
-                    let data = try handle.read(upToCount: 1048577) ?? Data()
-                    guard !data.isEmpty, data.count <= 1048576 else {
-                        model.lastError = "请选择非空且不超过 1 MiB 的文件。"
-                        return
-                    }
-                    name = url.lastPathComponent
-                    picked = TransferDocument(data: data)
-                } catch { model.lastError = error.localizedDescription }
-            }
-            .fileExporter(isPresented: $exporting, document: output, contentType: .data, defaultFilename: outputName) {
-                if case let .failure(error) = $0 { model.lastError = error.localizedDescription }
-            }
-        }
-    }
-}
-
-#if os(iOS)
-private struct MobileSearchView: View {
-    @EnvironmentObject private var model: FairyModel
-    @State private var query = ""
-    @State private var files: [TransferItem] = []
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("工作区") {
-                    NavigationLink("待确认操作") { TasksView() }
-                    NavigationLink("记忆审阅") { MemoryView() }
-                    NavigationLink("学习中心") { LearningView() }
-                }
-                if !query.isEmpty {
-                    Section("文件") {
-                        ForEach(files.filter { $0.filename.localizedCaseInsensitiveContains(query) }) { file in
-                            NavigationLink(file.filename) { FileExchangeView(initialFileID: file.id) }
-                        }
-                    }
-                    Section("对话") {
-                        ForEach(model.turns.filter { ($0.text + ($0.reply ?? "")).localizedCaseInsensitiveContains(query) }) { turn in
-                            NavigationLink(turn.text) { ScrollView { Text(turn.reply ?? turn.text).padding() } }
-                        }
-                    }
-                    Section("记忆") {
-                        ForEach(model.memories.filter { $0.text.localizedCaseInsensitiveContains(query) }) { memory in
-                            NavigationLink(memory.text) { MemoryDetailView(memory: memory) }
-                        }
-                    }
-                    Section("课程") {
-                        ForEach(model.courses.filter { $0.title.localizedCaseInsensitiveContains(query) }) { course in
-                            NavigationLink(course.title) { CourseDetailView(course: course) }
-                        }
-                    }
-                }
-            }.task(id: model.hasLoaded) { files = (try? await model.connectedClient().transfers()) ?? [] }.searchable(text: $query, prompt: "搜索对话、文件、记忆和课程").navigationTitle("搜索")
-        }
-    }
-}
-#endif
-
-struct ConversationView: View {
-    @EnvironmentObject private var model: FairyModel
-    @State private var draft = ""
-    @State private var speechSynthesizer = AVSpeechSynthesizer()
-
-    var body: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        if model.turns.isEmpty {
-                            ContentUnavailableView(
-                                "和 Fairy 开始对话",
-                                systemImage: "sparkles",
-                                description: Text("所有长期记忆写入都会先经过你的审阅。")
-                            )
-                            .frame(minHeight: 320)
-                        }
-                        ForEach(model.turns) { turn in
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(turn.text)
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .trailing)
-                                Text(turn.reply ?? turn.error ?? "正在处理…")
-                                    .padding(14)
-                                    .background(
-                                        .regularMaterial,
-                                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    )
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .id(turn.id)
-                        }
-                    }
-                    .padding()
-                }
-                .onChange(of: model.turns.count) { _, _ in
-                    if let id = model.turns.last?.id {
-                        withAnimation(.snappy) { proxy.scrollTo(id, anchor: .bottom) }
-                    }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                HStack(alignment: .bottom, spacing: 10) {
-                    TextField("发消息…", text: $draft, axis: .vertical)
-                        .padding(12)
-                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    Button {
-                        let text = draft
-                        draft = ""
-                        Task { await model.send(text) }
-                    } label: {
-                        Group {
-                            if model.isWorking {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "arrow.up")
-                                    .font(.headline)
-                            }
-                        }
-                        .frame(width: 44, height: 44)
-                        .background(.tint, in: Circle())
-                        .foregroundStyle(.white)
-                    }
-                    .disabled(model.isWorking)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial)
-            }
-            .navigationTitle("Fairy")
-            .sensoryFeedback(.success, trigger: model.turns.count)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        guard let reply = model.turns.last(where: { $0.reply != nil })?.reply else {
-                            return
-                        }
-                        speechSynthesizer.stopSpeaking(at: .immediate)
-                        let utterance = AVSpeechUtterance(string: reply)
-                        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
-                        speechSynthesizer.speak(utterance)
-                    } label: {
-                        Image(systemName: "speaker.wave.2")
-                    }
-                    .help("朗读最新回答")
-                    .accessibilityLabel("朗读最新回答")
-                    .disabled(!model.turns.contains(where: { $0.reply != nil }))
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { model.showConnection = true } label: {
-                        Image(systemName: "link")
-                    }
-                    .help("连接设置")
-                }
-            }
-        }
-    }
-}
-
-struct ConnectionView: View {
-    @EnvironmentObject private var model: FairyModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var address = ""
-    @State private var password = ""
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Fairy 服务") {
-                    TextField("服务地址", text: $address)
-                        .textContentType(.URL)
-                    SecureField("密码", text: $password)
-                        .textContentType(.password)
-                }
-                Section {
-                    Button("连接") {
-                        Task { await model.connect(baseURL: address, password: password) }
-                    }
-                    .disabled(password.isEmpty)
-                } footer: {
-                    Text("使用和网页相同的密码，保存在这台设备的钥匙串。")
-                }
-            }
-            .navigationTitle("连接 Fairy")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-            }
-            .onAppear {
-                if address.isEmpty { address = model.savedAddress }
-            }
-        }
-    }
-}
-
-struct MemoryView: View {
-    @EnvironmentObject private var model: FairyModel
-
-    var body: some View {
-        NavigationStack {
-            List(model.memories) { memory in
-                NavigationLink {
-                    MemoryDetailView(memory: memory)
-                } label: {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text(memory.text).font(.body)
-                        Text("版本 \(memory.revision) · \(memory.subject ?? "主体待明确")")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-            .overlay {
-                if model.memories.isEmpty {
-                    ContentUnavailableView("还没有已确认记忆", systemImage: "sparkles")
-                }
-            }
-            .navigationTitle("记忆")
-            .refreshable { await model.refreshAll() }
-        }
-    }
-}
-
-struct MemoryDetailView: View {
-    @EnvironmentObject private var model: FairyModel
-    @Environment(\.dismiss) private var dismiss
-    let memory: MemoryItem
-    @State private var text: String
-    @State private var reason = ""
-
-    init(memory: MemoryItem) {
-        self.memory = memory
-        _text = State(initialValue: memory.text)
-    }
-
-    var body: some View {
-        Form {
-            Section("当前记忆") {
-                TextEditor(text: $text)
-                    .frame(minHeight: 130)
-                TextField("纠正原因", text: $reason, axis: .vertical)
-            }
-            Section("来源") {
-                ForEach(memory.sourceIds, id: \.self) { id in
-                    Text(id).font(.caption.monospaced()).textSelection(.enabled)
-                }
-            }
-            Section {
-                Button("保存纠正") {
-                    Task {
-                        if await model.correctMemory(memory, text: text, reason: reason) {
-                            dismiss()
-                        }
-                    }
-                }
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || reason.isEmpty)
-                Button("遗忘这条记忆", role: .destructive) {
-                    Task {
-                        if await model.forgetMemory(memory) { dismiss() }
-                    }
-                }
-            }
-        }
-        .navigationTitle("审阅记忆")
-    }
-}
-
-struct LearningView: View {
-    @EnvironmentObject private var model: FairyModel
-
-    var body: some View {
-        NavigationStack {
-            List(model.courses) { course in
-                NavigationLink {
-                    CourseDetailView(course: course)
-                } label: {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text(course.title).font(.headline)
-                        Text(course.stage).font(.caption).foregroundStyle(.secondary)
-                        if course.mastered {
-                            Label("已人工确认", systemImage: "checkmark.seal").font(.caption)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-            .overlay {
-                if model.courses.isEmpty {
-                    ContentUnavailableView("还没有学习课程", systemImage: "book.pages")
-                }
-            }
-            .navigationTitle("学习")
-            .refreshable { await model.refreshAll() }
-        }
-    }
-}
-
-struct CourseDetailView: View {
-    @EnvironmentObject private var model: FairyModel
-    let course: CourseItem
-    @State private var evidence = ""
-
-    var body: some View {
-        Form {
-            Section("课程") {
-                LabeledContent("阶段", value: course.stage)
-                LabeledContent("版本", value: String(course.revision))
-                if course.sourceEligible == false {
-                    Label("来源当前不可用", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                }
-            }
-            Section("人工验证") {
-                TextField("逐字原文依据", text: $evidence, axis: .vertical)
-                    .lineLimit(3...8)
-                HStack {
-                    Button("记录为通过") {
-                        Task { _ = await model.assess(course, passed: true, evidence: evidence) }
-                    }
-                    Button("仍需练习") {
-                        Task { _ = await model.assess(course, passed: false, evidence: evidence) }
-                    }
-                }
-                .disabled(evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .navigationTitle(course.title)
-    }
-}
-
-struct AutonomyGoalRow: View {
-    @EnvironmentObject private var model: FairyModel
-    let goal: AutonomyGoal
-    @State private var completionSummary = ""
-    @State private var confirmCancellation = false
-
-    private var reservedMinutes: Int {
-        goal.reservedMinutes ?? goal.estimatedMinutes
-    }
-
-    private var canComplete: Bool {
-        ["active", "paused"].contains(goal.status)
-            && !completionSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(goal.title).font(.headline)
-            Text(goal.reason).font(.callout).foregroundStyle(.secondary)
-            LabeledContent(
-                "账本",
-                value: "预留 \(reservedMinutes) 分钟 · 已执行 \(goal.actualMinutes ?? 0) 分钟"
-            )
-            .font(.caption)
-            if let pauseReason = goal.pauseReason {
-                Text(
-                    pauseReason == "budget_exhausted"
-                        ? "已达到预留预算并自动暂停。"
-                        : "已暂停，预留仍保留。"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-            }
-            if let summary = goal.summary {
-                Text(summary).font(.callout)
-            }
-            HStack {
-                if goal.status == "planned" {
-                    Button("开始执行") {
-                        Task { await model.startGoal(goal) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else if goal.status == "active" {
-                    Button("暂停") {
-                        Task { await model.pauseGoal(goal) }
-                    }
-                    .buttonStyle(.bordered)
-                } else if goal.status == "paused" {
-                    Button("继续执行") {
-                        Task { await model.startGoal(goal) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                if ["planned", "active", "paused"].contains(goal.status) {
-                    Button("取消目标", role: .destructive) {
-                        confirmCancellation = true
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
-            .disabled(model.isWorking)
-            if ["active", "paused"].contains(goal.status) {
-                TextField("完成结果与验证依据", text: $completionSummary, axis: .vertical)
-                    .lineLimit(2...6)
-                Button("完成并结算") {
-                    Task { await model.completeGoal(goal, summary: completionSummary) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canComplete || model.isWorking)
-            }
-        }
-        .padding(.vertical, 4)
-        .confirmationDialog(
-            "取消自主目标？",
-            isPresented: $confirmCancellation,
-            titleVisibility: .visible
-        ) {
-            Button("取消目标并释放预留", role: .destructive) {
-                Task { await model.cancelGoal(goal) }
-            }
-            Button("保留目标", role: .cancel) {}
-        } message: {
-            Text("已执行时间仍会保留在当日账本，剩余预留会释放。")
-        }
-    }
-}
-
-struct TasksView: View {
-    @EnvironmentObject private var model: FairyModel
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("待确认") {
-                    if model.approvals.filter({ $0.decision == nil }).isEmpty {
-                        Text("没有待处理操作").foregroundStyle(.secondary)
-                    }
-                    ForEach(model.approvals.filter { $0.decision == nil }) { approval in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(approval.title).font(.headline)
-                            Text(approval.text).font(.callout).foregroundStyle(.secondary)
-                            HStack {
-                                Button("批准一次") {
-                                    Task { await model.chooseApproval(approval, choice: "allow_once") }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                Button("拒绝", role: .destructive) {
-                                    Task { await model.chooseApproval(approval, choice: "reject") }
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-                Section("执行账本") {
-                    if model.autonomyGoals.isEmpty {
-                        Text("接受自主候选后可启动受预算约束的目标")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(model.autonomyGoals) { goal in
-                        AutonomyGoalRow(goal: goal)
-                    }
-                }
-                Section("自主候选") {
-                    if let budget = model.autonomyBudget {
-                        Text("今日已用 \(budget.usedMinutes) / \(budget.dailyMinutes) 分钟，候选 \(budget.usedItems) / \(budget.dailyItems)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if model.autonomyCandidates.isEmpty {
-                        Text("没有待处理候选").foregroundStyle(.secondary)
-                    }
-                    ForEach(model.autonomyCandidates) { candidate in
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(candidate.title).font(.headline)
-                            Text(candidate.reason).font(.callout).foregroundStyle(.secondary)
-                            Text("\(candidate.estimatedMinutes) 分钟 · \(candidate.origin)")
-                                .font(.caption)
-                            HStack {
-                                Button("接受") {
-                                    Task { await model.acceptCandidate(candidate) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                Button("暂不处理") {
-                                    Task { await model.dismissCandidate(candidate) }
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                    }
-                    Button("刷新候选") {
-                        Task { await model.refreshAutonomy() }
-                    }
-                }
-                Section("技能") {
-                    ForEach(model.skills.prefix(5)) { skill in
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(skill.name).font(.headline)
-                            Text(skill.purpose).font(.callout).foregroundStyle(.secondary)
-                            Text(skill.version + " · " + skill.permissions.joined(separator: "、"))
-                                .font(.caption)
-                            HStack {
-                                if !skill.installed {
-                                    Button("安装") { Task { await model.installSkill(skill) } }
-                                } else if !skill.enabled {
-                                    Button("授权并启用") { Task { await model.enableSkill(skill) } }
-                                } else {
-                                    Button("停用", role: .destructive) {
-                                        Task { await model.disableSkill(skill) }
-                                    }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                }
-            }
-            .navigationTitle("任务")
-            .refreshable { await model.refreshAll() }
-        }
-    }
-}
-
-struct AutonomyView: View {
-    @EnvironmentObject private var model: FairyModel
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let budget = model.autonomyBudget {
-                    Section("预算") {
-                        LabeledContent("状态", value: budget.enabled ? "已启用" : "已暂停")
-                        LabeledContent("分钟", value: "\(budget.usedMinutes) / \(budget.dailyMinutes)")
-                        LabeledContent("候选", value: "\(budget.usedItems) / \(budget.dailyItems)")
-                    }
-                }
-                Section("执行账本") {
-                    if model.autonomyGoals.isEmpty {
-                        Text("接受候选后会在这里生成可启动目标")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(model.autonomyGoals) { goal in
-                        AutonomyGoalRow(goal: goal)
-                    }
-                }
-                Section("候选") {
-                    ForEach(model.autonomyCandidates) { candidate in
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(candidate.title).font(.headline)
-                            Text(candidate.reason).font(.callout)
-                            HStack {
-                                Button("接受") { Task { await model.acceptCandidate(candidate) } }
-                                    .buttonStyle(.borderedProminent)
-                                Button("暂不处理") { Task { await model.dismissCandidate(candidate) } }
-                                    .buttonStyle(.bordered)
-                            }
-                        }
-                    }
-                    Button("刷新候选") { Task { await model.refreshAutonomy() } }
-                }
-            }
-            .navigationTitle("自主")
-            .refreshable { await model.refreshAll() }
-        }
-    }
-}
-
-struct SkillsView: View {
-    @EnvironmentObject private var model: FairyModel
-
-    var body: some View {
-        NavigationStack {
-            List(model.skills) { skill in
-                NavigationLink {
-                    SkillDetailView(skill: skill)
-                } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(skill.name).font(.headline)
-                        Text(skill.purpose).font(.callout).foregroundStyle(.secondary)
-                        Text(skill.version + " · " + skill.permissions.joined(separator: "、"))
-                            .font(.caption)
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-            .navigationTitle("技能")
-            .refreshable { await model.refreshAll() }
-        }
-    }
-}
-
-struct SkillDetailView: View {
-    @EnvironmentObject private var model: FairyModel
-    let skill: SkillItem
-    @State private var query = ""
-    @State private var filePath = ""
-    @State private var fileContent = ""
-    @State private var confirmFileCreate = false
-
-    private var currentSkill: SkillItem {
-        model.skills.first(where: { $0.id == skill.id }) ?? skill
-    }
-
-    var body: some View {
-        Form {
-            Section("说明") {
-                Text(currentSkill.purpose)
-                LabeledContent("版本", value: currentSkill.version)
-                LabeledContent("权限", value: currentSkill.permissions.joined(separator: "、"))
-            }
-            Section("生命周期") {
-                if !currentSkill.installed {
-                    Button("安装") { Task { await model.installSkill(currentSkill) } }
-                } else if !currentSkill.enabled {
-                    Button("授权并启用") { Task { await model.enableSkill(currentSkill) } }
-                } else {
-                    Button("停用并撤销授权", role: .destructive) {
-                        Task { await model.disableSkill(currentSkill) }
-                    }
-                }
-            }
-            if currentSkill.enabled {
-                Section("执行一次") {
-                    if currentSkill.implementation == "mac_create_file" {
-                        TextField("允许目录内的新文件绝对路径", text: $filePath)
-                        TextEditor(text: $fileContent)
-                            .frame(minHeight: 120)
-                            .overlay {
-                                if fileContent.isEmpty {
-                                    Text("写入新文件的文字内容")
-                                        .foregroundStyle(.tertiary)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                        .padding(8)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                        Button("创建受控文件") {
-                            confirmFileCreate = true
-                        }
-                        .disabled(
-                            filePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || fileContent.isEmpty
-                                || model.isWorking
-                        )
-                    } else {
-                        TextField("Bundle ID、检索词或留空", text: $query)
-                        Button("执行") {
-                            Task { await model.invokeSkill(currentSkill, query: query) }
-                        }
-                    }
-                    if let output = model.skillOutputs[currentSkill.id] {
-                        ScrollView {
-                            Text(output)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 280)
-                    }
-                }
-            }
-        }
-        .navigationTitle(skill.name)
-        .confirmationDialog(
-            "创建允许文件？",
-            isPresented: $confirmFileCreate,
-            titleVisibility: .visible
-        ) {
-            Button("创建并校验 SHA-256") {
-                Task {
-                    await model.invokeSkill(
-                        currentSkill,
-                        path: filePath.trimmingCharacters(in: .whitespacesAndNewlines),
-                        content: fileContent
-                    )
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("仅在允许目录中创建新文件，不覆盖已有文件；写入后会回读字节与哈希。")
-        }
-    }
-}
-
-struct SettingsView: View {
-    @EnvironmentObject private var model: FairyModel
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("模型") {
-                    LabeledContent("本地主模型", value: model.modelSummary?.ollamaModel ?? "未配置")
-                    LabeledContent("云副模型", value: model.modelSummary?.cloudReady == true ? "已就绪" : "未启用")
-                    LabeledContent(
-                        "本地语义嵌入",
-                        value: model.semanticSummary?.enabled == true
-                            ? model.semanticSummary?.model ?? "已启用"
-                            : "未启用"
-                    )
-                }
-                Section("后台") {
-                    LabeledContent("Worker", value: model.workerStatus?.status ?? "状态未知")
-                    if let heartbeat = model.workerStatus?.heartbeatAt {
-                        LabeledContent("最后心跳", value: heartbeat)
-                    }
-                }
-                Section("桌宠") {
-                    Toggle(
-                        "显示 Fairy 桌面桌宠",
-                        isOn: Binding(
-                            get: { model.petEnabled },
-                            set: { enabled in
-                                Task { await model.setPetEnabled(enabled) }
-                            }
-                        )
-                    )
-                    .disabled(model.status != "已连接本机 Fairy")
-                    #if os(macOS)
-                    Text("桌宠是置顶、可拖动的原生面板；也可从菜单栏 Fairy 入口控制。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    #else
-                    Text("此偏好会同步到同一所有者连接的 macOS Fairy。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    #endif
-                }
-                Section("通知") {
-                    LabeledContent("本地通知", value: model.notificationPermission)
-                    Button("请求通知权限") {
-                        Task { await model.requestNotificationPermission() }
-                    }
-                    Text("APNs 推送仍需 Apple 签名、推送凭据和真实设备。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section("隐私") {
-                    Text("记忆写入需要人工审阅；云端默认只发送当前问题。")
-                }
-                Section("设备") {
-                    LabeledContent("当前连接", value: model.status)
-                    Button("重新加载") { Task { await model.refreshAll() } }
-                    Button("连接设置") { model.showConnection = true }
-                }
-            }
-            .navigationTitle("设置")
-            .refreshable { await model.refreshAll() }
         }
     }
 }
