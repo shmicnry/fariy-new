@@ -1,10 +1,12 @@
 # Fairy · fariy-new
 
+本轮更新：[回合回执与错题复习报告](docs/implementation/Fairy-小凌设计对照与实现报告-2026-12-02.md)。Web、macOS 和 iPhone 可核对本轮输入、处理、记忆与执行状态。网页学习测验可从固定题错答进入有原文依据的自主复习候选，经主人确认和预算校验后建立目标。
+
 最新设计规范：[Fairy UI 设计语言与交互规范 v1.1](docs/implementation/Fairy-UI设计语言与交互规范-v1.md)，对应本地 Skill：`$fairy-ui-design`。
 
-最新盘点：[功能全景与下一步计划（2026-11-22）](docs/implementation/功能全景与下一步计划-2026-11-22.md)。今日真实 PostgreSQL 全量回归 **211 passed**；OpenAPI 契约已重新导出，85 路径 / 100 操作与代码完全一致。
+2026-11-22 盘点：[功能全景与下一步计划（2026-11-22）](docs/implementation/功能全景与下一步计划-2026-11-22.md)。当时的 PostgreSQL 全量回归 **211 passed**；OpenAPI 契约已重新导出，85 路径 / 100 操作与代码完全一致。
 
-最新阶段：[全双工语音与对比进化](docs/implementation/全双工与对比进化-2026-11-22.md)。借鉴 Realtime-Venus 的「完成≠送达」工作生命周期与打断/附和区分，借鉴 Harness² 的行为对比与经验账本；WebSocket 全双工语音会话、后台委派播报、进化对比标签与经验教训已上线。
+2026-11-22 阶段：[全双工语音与对比进化](docs/implementation/全双工与对比进化-2026-11-22.md)。借鉴 Realtime-Venus 的「完成≠送达」工作生命周期与打断/附和区分，借鉴 Harness² 的行为对比与经验账本；WebSocket 全双工语音会话、后台委派播报、进化对比标签与经验教训已上线。
 
 上一阶段：[模型测验草稿与人工确认](docs/implementation/模型测验草稿与人工确认.md)。本地 Ollama 可生成候选题，但必须由所有者核对、修改和确认后才可执行。
 
