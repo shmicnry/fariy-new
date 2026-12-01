@@ -1,4 +1,4 @@
-import {character, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
+import {character, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
 import {renderCognitionGraph} from './explorers.js';
 import {renderCardTemplates} from './cards.js';
 import {
@@ -31,6 +31,7 @@ let stopEvents = null,
     conversation = null;
 let duplex = null;
 let connected = false;
+let serviceCapabilities = {};
 const access = document.querySelector(".access-screen");
 let eventRefresh = null;
 let conversationRefresh = null;
@@ -41,6 +42,7 @@ let routeLoadingTimer = null;
 let renderedUnread = null;
 const reminderTimers = new Map();
 let reminderSession = 0;
+let approvalDeadlineTimer;
 const names = {
     overview: '运行总览',
     mind: '心智识海',
@@ -88,7 +90,12 @@ const iconPaths = {
     devices: ['M7 4.5h10v15H7zM10 17h4M4 8.5h3M4 12h3M17 8.5h3M17 12h3']
 };
 const $ = id => document.getElementById(id);
-const disposeCharacters = () => $('content').querySelectorAll('.character-stage').forEach(stage => stage.dispose?.());
+let releaseVoicePreview;
+const disposeCharacters = () => {
+    releaseVoicePreview?.();
+    releaseVoicePreview = null;
+    $('content').querySelectorAll('.character-stage').forEach(stage => stage.dispose?.());
+};
 const el = (tag, text, cls) => {
     const e = document.createElement(tag);
     if (text !== undefined) e.textContent = text;
@@ -139,13 +146,14 @@ const beginRouteLoading = route => {
         $('content').append(skeleton);
     }, 180);
 };
-async function apiResponse(path, method = 'GET', body) {
+async function apiResponse(path, method = 'GET', body, signal) {
     const headers = {};
     if (body) {
         headers['Content-Type'] = 'application/json';
         headers['Idempotency-Key'] = crypto.randomUUID()
     }
     const r = await fetch('/v2/' + path, {
+        signal,
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined
@@ -161,8 +169,8 @@ async function apiResponse(path, method = 'GET', body) {
     }
     return r
 }
-async function api(path, method = 'GET', body) {
-    const response = await apiResponse(path, method, body);
+async function api(path, method = 'GET', body, signal) {
+    const response = await apiResponse(path, method, body, signal);
     return response.json()
 }
 const panel = (title, parent = $('content')) => {
@@ -342,9 +350,16 @@ const notificationRoutes = [
     [/^model\.recovered/, '模型请求状态已恢复', ['chat', 'models', 'overview']],
     [/^device\./, '设备连接已更新', ['devices', 'overview']]
 ];
+// Browser preferences are optional. The service session uses its HTTP-only cookie.
+function readPreference(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+}
+function savePreference(key, value) {
+    try { localStorage.setItem(key, value); } catch { /* Private or full storage. */ }
+}
 function loadNotifications() {
     try {
-        const data = JSON.parse(localStorage.getItem(notificationStorageKey) || '[]');
+        const data = JSON.parse(readPreference(notificationStorageKey) || '[]');
         return Array.isArray(data) ? data.filter(item => item && item.id && item.text) : [];
     } catch {
         return [];
@@ -361,7 +376,7 @@ function eventMeta(event) {
 }
 function saveNotifications() {
     notifications = notifications.slice(0, 30);
-    localStorage.setItem(notificationStorageKey, JSON.stringify(notifications));
+    savePreference(notificationStorageKey, JSON.stringify(notifications));
     const badge = $('notificationBadge');
     const unread = notifications.filter(item => !item.read).length;
     badge.textContent = unread > 9 ? '9+' : String(unread);
@@ -504,6 +519,8 @@ function scheduleReminders(cards, session = reminderSession) {
 async function run(fn, trigger) {
     $('error').textContent = '';
     const dialog = trigger?.closest('dialog');
+    const panel = trigger?.closest('article, form, .profile-settings, .panel');
+    panel?.querySelector(':scope > .action-feedback')?.remove();
     const currentRoute = document.querySelector('main').dataset.route;
     dialog?.querySelector('.dialog-action-error')?.remove();
     try {
@@ -518,7 +535,13 @@ async function run(fn, trigger) {
             error.setAttribute('role', 'alert');
             $('dialogBody').prepend(error);
             error.scrollIntoView({block:'nearest'});
-        } else if (!trigger || trigger.isConnected || currentRoute === document.querySelector('main').dataset.route) {
+        } else if (panel?.isConnected && trigger.isConnected) {
+            const feedback = el('p', label, 'action-feedback');
+            feedback.setAttribute('role', 'alert');
+            const block = [...panel.children].find(child => child.contains(trigger));
+            (block || trigger).after(feedback);
+            feedback.scrollIntoView({block: 'nearest'});
+        } else if (!trigger || currentRoute === document.querySelector('main').dataset.route) {
             $('error').textContent = label;
         }
     }
@@ -573,15 +596,23 @@ function records(p, rows) {
     }
 }
 async function render() {
+    clearTimeout(approvalDeadlineTimer);
     const requestedRoute = location.hash.slice(1);
     const route = requestedRoute === 'more' ? 'overview' : requestedRoute || 'overview';
     if (requestedRoute === 'more') history.replaceState(history.state, '', '#overview');
     routeDirty = false;
     pendingUpdates = 0;
     $('syncNotice').hidden = true;
+    const routeChanged = document.querySelector('main').dataset.route !== route;
     document.querySelector('main').dataset.route = route;
     $('title').textContent = names[route] || 'Fairy';
     $('pageGroup').textContent = routeGroups[route] || '工作台';
+    let symbol = document.querySelector('.page-heading > .page-symbol');
+    if (!symbol) {
+        symbol = el('span', undefined, 'page-symbol');
+        $('title').before(symbol);
+    }
+    symbol.replaceChildren(icon(route));
     document.title = (names[route] || '工作台') + ' · Fairy 服务管理后台';
     duplex?.dispose();
     duplex = null;
@@ -594,13 +625,18 @@ async function render() {
     document.querySelectorAll('#nav a, #systemNav a').forEach(a => {
         const selected = a.hash === '#' + route;
         a.classList.toggle('active', selected);
-        if (selected) a.setAttribute('aria-current', 'page');
-        else a.removeAttribute('aria-current');
+        if (selected) {
+            a.setAttribute('aria-current', 'page');
+            const group = a.closest('details.nav-group');
+            if (group && routeChanged) group.open = true;
+        } else a.removeAttribute('aria-current');
     });
     if (!connected) return;
     const ui = {
+        capabilities: serviceCapabilities,
         api,
         apiResponse,
+        icon,
         el,
         view,
         panel: (title, parent = view) => panel(title, parent),
@@ -619,7 +655,14 @@ async function render() {
     try {
         await renderRoute(route, ui);
     } catch (error) {
-        if (view.isConnected) throw error;
+        if (view.isConnected) {
+            view.replaceChildren();
+            const recovery = panel('页面加载失败', view);
+            recovery.classList.add('page-load-error');
+            const reason = el('p', explain(error.message || '暂时无法读取页面数据。'), 'action-feedback');
+            reason.setAttribute('role', 'alert');
+            recovery.append(reason, button('重新加载本页', async () => { await render(); return false; }, 'secondary'));
+        }
     } finally {
         if (view.isConnected) {
             view.setAttribute('aria-busy', 'false');
@@ -664,7 +707,7 @@ async function renderRoute(route, ui) {
         return
     }
     if (route === 'overview') {
-        const controller = await renderOverview(ui, (parent, actor) => renderConversation(ui, {parent, compact: true, actor}));
+        const controller = await renderOverview(ui);
         if (ui.view.isConnected) conversation = controller;
         else controller.dispose();
         return;
@@ -688,8 +731,8 @@ async function renderRoute(route, ui) {
         const groups = el('div', undefined, 'workspace-controls');
         groups.append(searchLabel, selector);
         const addMaterial = button('添加学习材料', () => {
+            selectLearning(1);
             title.focus();
-            p.scrollIntoView({block: 'nearest'});
             return false;
         }, 'secondary');
         groups.append(addMaterial);
@@ -704,11 +747,20 @@ async function renderRoute(route, ui) {
             shelfRows.append(section);
         }
         const courseEmpty = el('p', '没有符合条件的课程。', 'workspace-empty');
-        shelf.append(facts(ui, [
-            ['全部课程', courses.length],
-            ['待评阅与复习', courses.filter(c => ['awaiting_assessment', 'needs_practice'].includes(c.stage)).length],
-            ['已学', courses.filter(c => c.mastered).length],
-        ]), groups, courseEmpty, shelfRows);
+        const courseStage = course => course.mastered ? 'mastered' : ['awaiting_assessment', 'needs_practice'].includes(course.stage) ? 'review' : course.stage === 'queued' ? 'queued' : 'studying';
+        const stages = [...sections].map(([value, {label}]) => ({
+            value, label, count: courses.filter(course => courseStage(course) === value).length
+        }));
+        const courseDesk = el('div', undefined, 'collection-desk');
+        const courseTools = el('div', undefined, 'collection-tools');
+        courseTools.append(distribution(ui, '全部课程', choice, stages), groups);
+        const courseList = el('div', undefined, 'collection-results');
+        const resultTitle = el('h3', '课程目录', 'collection-title');
+        const visibleCount = el('small', '', 'muted');
+        resultTitle.append(visibleCount);
+        courseList.append(resultTitle, courseEmpty, shelfRows);
+        courseDesk.append(courseTools, courseList);
+        shelf.append(courseDesk);
         const applyCourseFilter = () => {
             const keyword = courseSearch.value.trim().toLocaleLowerCase();
             let visible = 0;
@@ -724,6 +776,7 @@ async function renderRoute(route, ui) {
                 visible += count;
             }
             courseEmpty.hidden = visible > 0;
+            visibleCount.textContent = visible + ' 门';
         };
         choice.addEventListener('change', applyCourseFilter);
         courseSearch.addEventListener('input', applyCourseFilter);
@@ -739,12 +792,13 @@ async function renderRoute(route, ui) {
                 title: title.value,
                 text: text.value
             });
+            selectLearning(0);
             await render()
         }));
         const sourceLink = el('a', '添加网页或复核来源', 'button button-secondary');
-        sourceLink.href = '#world';
+        linkSection(sourceLink, 'world', 2);
         p.append(sourceLink);
-        const uploadPanel = panel('学习文件与原文检索');
+        const uploadPanel = panel('上传学习文件');
         const file = el('input');
         file.type = 'file';
         file.accept = '.txt,.md,.pdf,.docx,.png,.jpg,.jpeg,.heic,.tiff';
@@ -761,22 +815,43 @@ async function renderRoute(route, ui) {
                 filename: selected.name,
                 content_base64: btoa(binary)
             });
+            selectLearning(0);
             await render();
         }));
+        const lookup = panel('原文检索');
         const query = el('input');
         query.type = 'search';
-        controlLabel('原文检索关键词', query, uploadPanel, {maxChars: 1000, required: true});
-        const matches = el('div');
-        uploadPanel.append(button('检索原文', async () => {
-            if (!validateFields(query)) return false;
-            const data = await api('learning/search?q=' + encodeURIComponent(query.value));
+        const queryForm = el('div', undefined, 'learning-search-form');
+        lookup.append(queryForm);
+        controlLabel('原文检索关键词', query, queryForm, {maxChars: 1000, required: true});
+        const matches = el('div', undefined, 'learning-search-hits');
+        matches.setAttribute('aria-live', 'polite');
+        let searchRevision = 0;
+        query.addEventListener('input', () => {
+            searchRevision++;
             matches.replaceChildren();
-            for (const item of data.results) matches.append(el('p', item.text), el('small', '原文位置 ' + item.start + '–' + item.end + '；来源 ' + item.source_ids[0]));
-            if (!data.results.length) matches.append(el('p', '没有匹配到有效资料'))
-        }), matches);
+        });
+        const findText = button('检索原文', async () => {
+            if (!validateFields(query)) return false;
+            const revision = searchRevision;
+            const data = await api('learning/search?q=' + encodeURIComponent(query.value));
+            if (revision !== searchRevision) return false;
+            matches.replaceChildren();
+            for (const item of data.results) {
+                const hit = el('article', undefined, 'source-hit');
+                hit.append(el('blockquote', item.text), el('small', '原文位置 ' + item.start + '–' + item.end + ' · 来源 ' + item.source_ids[0], 'muted'));
+                matches.append(hit);
+            }
+            if (!data.results.length) matches.append(el('p', '没有匹配到有效资料。', 'muted'));
+        });
+        queryForm.append(findText);
+        lookup.append(matches);
+        query.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) findText.click();
+        });
         for (const course of courses) {
             const card = el('details', undefined, 'course-card');
-            card.dataset.stage = course.mastered ? 'mastered' : ['awaiting_assessment', 'needs_practice'].includes(course.stage) ? 'review' : course.stage === 'queued' ? 'queued' : 'studying';
+            card.dataset.stage = courseStage(course);
             const label = el('summary', undefined, 'course-summary');
             label.append(recordTitle(ui, course.title), el('span', course.mastered ? '已掌握' : statusName(course.stage), 'workspace-badge'));
             const verified = course.steps_verified;
@@ -794,8 +869,8 @@ async function renderRoute(route, ui) {
             card.append(label, cp);
             sections.get(card.dataset.stage).grid.append(card);
             const courseInfo = el('details', undefined, 'record-disclosure');
-            courseInfo.append(el('summary', '课程来源与修订'), el('p', course.title, 'record-text'), el('pre', JSON.stringify(course, null, 2)));
-            cp.append(facts(ui, [['当前阶段', statusName(course.stage)], ['修订号', course.revision]]), courseInfo);
+            courseInfo.append(el('summary', '课程来源与修订 · 版本 ' + course.revision), el('p', course.title, 'record-text'), el('pre', JSON.stringify(course, null, 2)));
+            cp.append(courseInfo);
             if (course.source_eligible === false) cp.append(el('p', '来源已失效，课程不能继续确认或将学习结论归纳为知识。', 'route-note'));
             if (course.total_chunks) cp.append(el('p', '已读原文片段 ' + course.read_chunks + ' / ' + course.total_chunks, 'muted'));
             const citations = el('div');
@@ -807,8 +882,10 @@ async function renderRoute(route, ui) {
             if (['awaiting_assessment', 'needs_practice'].includes(course.stage)) {
                 const answer = el('textarea');
                 const evidence = el('textarea');
-                controlLabel('练习答案', answer, cp, {rows: 4, maxChars: 8000, required: true});
-                controlLabel('原文依据', evidence, cp, {rows: 3, maxChars: 4000, required: true, help: '逐字摘录支持答案的材料片段。'});
+                const practiceFields = el('div', undefined, 'paired-fields');
+                cp.append(el('h4', '提交练习', 'course-detail-title'), practiceFields);
+                controlLabel('练习答案', answer, practiceFields, {rows: 4, maxChars: 8000, required: true});
+                controlLabel('原文依据', evidence, practiceFields, {rows: 3, maxChars: 4000, required: true, help: '逐字摘录支持答案的材料片段。'});
                 cp.append(button('提交练习', async () => {
                     if (!validateFields(answer, evidence)) return false;
                     await api('learning/courses/' + course.id + '/practice', 'POST', {
@@ -855,6 +932,7 @@ async function renderRoute(route, ui) {
                     }
                 }), evaluation);
                 const proof = el('textarea');
+                cp.append(el('h4', '人工验收', 'course-detail-title'));
                 controlLabel('课程验收依据', proof, cp, {rows: 3, maxChars: 4000, required: true});
                 cp.append(button('记录通过', async () => {
                     if (!validateFields(proof)) return false;
@@ -879,15 +957,25 @@ async function renderRoute(route, ui) {
                 location.hash = 'skills'
             }))
         }
+        const materials = panelPair(ui, p, uploadPanel);
+        const selectLearning = sectionNav(ui, 'learning', [
+            ['课程', shelf], ['学习材料', materials], ['原文检索', lookup]
+        ]);
         applyCourseFilter();
     } else if (route === 'cards') {
-        await renderCardTemplates(ui);
+        const templates = await renderCardTemplates(ui);
         const session = reminderSession;
         const cards = await api('cards');
         scheduleReminders(cards, session);
         const library = panel('卡片列表与预览');
         const filter = el('select');
         filter.setAttribute('aria-label', '筛选卡片类别');
+        const term = el('input');
+        term.type = 'search';
+        term.placeholder = '名称或正文';
+        term.setAttribute('aria-label', '搜索已发送卡片');
+        const searchLabel = el('label', undefined, 'inline-field');
+        searchLabel.append(el('span', '搜索卡片'), term);
         const types = {note: '便笺', todo: '待办', reminder: '提醒', anniversary: '纪念日'};
         filter.append(new Option('全部类别', ''), ...Object.entries(types).map(([type, label]) => new Option(label, type)));
         const filterLabel = el('label', undefined, 'inline-field');
@@ -896,8 +984,12 @@ async function renderRoute(route, ui) {
         const list = el('div', undefined, 'workspace-list');
         const preview = el('article', undefined, 'card-preview');
         layout.append(list, preview);
-        library.append(filterLabel, layout);
+        const catalogTools = el('div', undefined, 'workspace-controls');
+        catalogTools.append(searchLabel, filterLabel);
+        library.append(catalogTools, layout);
+        let selectedCard;
         const select = card => {
+            selectedCard = card;
             preview.replaceChildren(el('h3', '卡片预览'));
             if (!card) {
                 preview.append(el('p', '这个分类暂无卡片。', 'workspace-empty'));
@@ -909,9 +1001,13 @@ async function renderRoute(route, ui) {
             if (card.template) preview.append(el('small', '模板 ' + card.template.title + ' · v' + card.template.revision));
         };
         const drawCards = () => {
-            const shown = cards.filter(card => !filter.value || filter.value === card.subtype);
+            const keyword = term.value.trim().toLocaleLowerCase();
+            const shown = cards.filter(card => (!filter.value || filter.value === card.subtype)
+                && [card.title,card.text].some(value => String(value || '').toLocaleLowerCase().includes(keyword)));
+            const current = shown.includes(selectedCard) ? selectedCard : shown[0];
             list.replaceChildren();
-            if (!shown.length) list.append(el('p', '暂无卡片。', 'workspace-empty'));
+            if (!shown.length) list.append(el('p', '没有匹配的卡片。', 'workspace-empty'));
+            preview.hidden = !shown.length;
             for (const card of shown) {
                 const row = el('button', undefined, 'button button-secondary card-select');
                 row.type = 'button';
@@ -921,11 +1017,12 @@ async function renderRoute(route, ui) {
                     for (const entry of list.querySelectorAll('button')) entry.setAttribute('aria-pressed', String(entry === row));
                     select(card);
                 });
-                row.setAttribute('aria-pressed', String(card === shown[0]));
+                row.setAttribute('aria-pressed', String(card === current));
                 list.append(row);
             }
-            select(shown[0]);
+            select(current);
         };
+        term.addEventListener('input', drawCards);
         filter.addEventListener('change', drawCards);
         drawCards();
         const p = panel('创建卡片');
@@ -958,36 +1055,52 @@ async function renderRoute(route, ui) {
             });
             await render()
         }));
+        sectionNav(ui, 'cards', [
+            ['模板维护', templates], ['已发送卡片', library, cards.length], ['创建卡片', p]
+        ]);
     } else if (route === 'approvals') {
         const approvals = await api('approvals');
         const canDecide = approval => !approval.decision && Date.parse(approval.expires_at) > Date.now();
-        const review = panel('确认请求');
-        if (!approvals.length) review.append(el('p', '暂无确认请求。', 'workspace-empty'));
-        const ordered = [...approvals].sort((a, b) => Number(canDecide(b)) - Number(canDecide(a)));
-        for (const a of ordered) {
-            const cp = el('article', undefined, 'approval-record memory-row');
-            const state = a.decision === 'allow_once' ? '已批准' : a.decision === 'reject' ? '已拒绝' : canDecide(a) ? '待确认' : '已过期';
+        const review = panel('待处理请求');
+        const history = panel('已处理与过期请求');
+        const pendingEmpty = el('p', '暂无待处理请求。', 'workspace-empty');
+        const historyEmpty = el('p', '暂无已处理或过期请求。', 'workspace-empty');
+        review.append(pendingEmpty);
+        history.append(historyEmpty);
+        const pendingRows = new Map();
+        const ordered = [...approvals].sort((a, b) => {
+            if (canDecide(a) && canDecide(b)) return Date.parse(a.expires_at) - Date.parse(b.expires_at);
+            if (canDecide(a) !== canDecide(b)) return canDecide(a) ? -1 : 1;
+            return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+        });
+        for (const item of ordered) {
+            const pending = canDecide(item);
+            const row = el('article', undefined, 'approval-record memory-row');
+            const state = item.decision === 'allow_once' ? '已批准' : item.decision === 'reject' ? '已拒绝' : pending ? '待确认' : '已过期';
             const head = el('div', undefined, 'record-head');
             const badge = el('span', state, 'workspace-badge');
-            badge.dataset.tone = canDecide(a) ? 'warning' : a.decision === 'allow_once' ? 'success' : 'neutral';
-            head.append(el('h3', a.title), badge);
-            cp.append(head, el('p', a.text, 'record-text'));
-            if (a.expires_at) cp.append(el('p', '截止时间 ' + new Date(a.expires_at).toLocaleString(), 'muted'));
-            const actions = el('div', undefined, 'button-row');
-            if (canDecide(a))
-                for (const [label, choice] of [
-                        ['批准一次', 'allow_once'],
-                        ['拒绝请求', 'reject']
-                    ]) actions.append(button(label, async () => {
-                    await api('approvals/' + a.id + '/choices', 'POST', {
-                        revision: a.revision,
-                        action_digest: a.digest,
-                        choice
-                    });
-                    await render()
-                }))
-            cp.append(actions);
-            review.append(cp);
+            badge.dataset.tone = pending ? 'warning' : item.decision === 'allow_once' ? 'success' : 'neutral';
+            head.append(el('h3', item.title), badge);
+            row.append(head, el('p', item.text, 'record-text'));
+            if (item.expires_at) row.append(el('p', '截止时间 ' + new Date(item.expires_at).toLocaleString(), 'muted'));
+            if (pending) {
+                const actions = el('div', undefined, 'button-row');
+                for (const [label, choice] of [['批准一次', 'allow_once'], ['拒绝请求', 'reject']]) {
+                    actions.append(button(label, async () => {
+                        if (!canDecide(item)) {
+                            updateDeadlines();
+                            return false;
+                        }
+                        await api('approvals/' + item.id + '/choices', 'POST', {
+                            revision: item.revision, action_digest: item.digest, choice
+                        });
+                        await render();
+                    }));
+                }
+                row.append(actions);
+                pendingRows.set(item, {row, badge, actions});
+            }
+            (pending ? review : history).append(row);
         }
         const p = panel('申请保存站内笔记');
         const title = el('input');
@@ -1000,7 +1113,38 @@ async function renderRoute(route, ui) {
             await render();
         }));
         p.append(el('p', '批准范围仅限保存这条站内笔记。', 'muted'));
-        records(panel('已执行的站内笔记'), await api('notes'))
+        const notes = panel('已执行的站内笔记');
+        records(notes, await api('notes'));
+        const notebook = panelPair(ui, foldPanel(ui, p), notes);
+        notebook.classList.add('task-sequence');
+        sectionNav(ui, 'approvals', [
+            ['待处理', review, pendingRows.size], ['处理记录', history, approvals.length - pendingRows.size], ['站内笔记', notebook]
+        ]);
+        function updateDeadlines() {
+            if (!ui.view.isConnected) return;
+            clearTimeout(approvalDeadlineTimer);
+            let next = Infinity;
+            for (const [item, entry] of pendingRows) {
+                if (canDecide(item)) {
+                    next = Math.min(next, Date.parse(item.expires_at));
+                } else {
+                    entry.badge.textContent = '已过期';
+                    entry.badge.dataset.tone = 'neutral';
+                    entry.actions.remove();
+                    historyEmpty.after(entry.row);
+                    pendingRows.delete(item);
+                }
+            }
+            pendingEmpty.hidden = pendingRows.size > 0;
+            historyEmpty.hidden = approvals.length > pendingRows.size;
+            const counts = ui.view.querySelectorAll('.section-nav .section-count');
+            if (counts.length >= 2) {
+                counts[0].textContent = String(pendingRows.size);
+                counts[1].textContent = String(approvals.length - pendingRows.size);
+            }
+            if (Number.isFinite(next)) approvalDeadlineTimer = setTimeout(updateDeadlines, Math.max(1, Math.min(2147483647, next - Date.now())));
+        }
+        updateDeadlines();
     } else if (route === 'pet') {
         const configs = await api('config');
         const conf = configs[0] || {
@@ -1012,20 +1156,22 @@ async function renderRoute(route, ui) {
         const gallery = panel('Fairy 形象与状态');
         const configuration = el('div', undefined, 'fairy-profile');
         const profile = el('div', undefined, 'overview-summary');
-        profile.append(facts(ui, [
+        const readings = facts(ui, [
             ['当前状态', mood.label],
             ['待确认', mood.signals.pending_approvals],
             ['进行中目标', mood.signals.active_goals],
             ['剩余预算', mood.signals.remaining_minutes + ' 分钟'],
-        ]));
-        for (const reason of mood.reasons) profile.append(el('p', reason, 'muted'));
+        ]);
+        const preview = el('div', undefined, 'fairy-preview');
+        const identity = el('div', undefined, 'pet-identity');
+        identity.append(character(ui, mood, true), preview);
+        preview.append(readings);
+        for (const reason of mood.reasons) preview.append(el('p', reason, 'muted'));
         const voiceLink = el('a', '进入语音对话', 'button button-secondary');
         voiceLink.href = '#duplex';
-        profile.append(voiceLink);
-        configuration.append(character(ui, mood), profile);
+        preview.append(voiceLink);
+        configuration.append(identity, profile);
         gallery.append(configuration);
-        const tabs = el('div', undefined, 'button-row profile-tabs');
-        tabs.setAttribute('aria-label', 'Fairy 配置分区');
         const p = el('section', undefined, 'profile-settings');
         p.append(el('h3', '桌宠显示设置'));
         const check = el('input');
@@ -1094,52 +1240,86 @@ async function renderRoute(route, ui) {
         p.append(el('p', '保存后将同步显示偏好。桌宠悬浮窗口由 macOS 客户端管理。', 'muted'));
         const sound = el('section', undefined, 'profile-settings');
         sound.append(el('h3', '声音与试听'), facts(ui, [
-            ['语音合成', voice?.local_tts ? '本机可用' : '本机不可用'],
+            ['语音合成', voice?.local_tts ? (voice.tts_name || '本机可用') : '本机不可用'],
             ['语音识别', voice?.local_asr ? '本机可用' : '尚未配置'],
         ]));
         if (voice?.local_tts) {
             const audio = el('audio');
             audio.controls = true;
             audio.hidden = true;
-            sound.append(button('生成试听', async () => {
-                const response = await apiResponse('voice/speak', 'POST', {text: '你好，我是 Fairy。'});
-                const blob = await response.blob();
-                if (!audio.isConnected) return false;
-                if (audio.src.startsWith('blob:')) URL.revokeObjectURL(audio.src);
-                audio.src = URL.createObjectURL(blob);
-                audio.addEventListener('loadeddata', () => URL.revokeObjectURL(audio.src), {once: true});
-                audio.hidden = false;
+            const player = el('div', undefined, 'voice-preview-player');
+            const feedback = el('p', '', 'muted voice-preview-status');
+            feedback.setAttribute('role', 'status');
+            audio.setAttribute('aria-label', 'Fairy 声音试听');
+            let objectUrl = '';
+            const release = () => {
+                audio.pause();
+                if (objectUrl) {
+                    audio.removeAttribute('src');
+                    audio.load();
+                    URL.revokeObjectURL(objectUrl);
+                    objectUrl = '';
+                }
+            };
+            releaseVoicePreview = release;
+            audio.addEventListener('playing', () => { feedback.textContent = '正在播放试听。'; });
+            audio.addEventListener('pause', () => {
+                if (!audio.ended && objectUrl && audio.currentTime > 0) feedback.textContent = '试听已暂停。';
+            });
+            audio.addEventListener('ended', () => { feedback.textContent = '试听结束，可再次播放。'; });
+            audio.addEventListener('error', () => { feedback.textContent = '浏览器无法读取这段音频，请重新生成。'; });
+            player.append(button('生成试听', async () => {
+                feedback.textContent = '正在生成试听…';
+                try {
+                    const response = await apiResponse('voice/speak', 'POST', {text: '你好，我是 Fairy。'});
+                    const blob = await response.blob();
+                    if (!sound.isConnected) return false;
+                    if (sound.hidden) {
+                        feedback.textContent = '';
+                        return false;
+                    }
+                    if (!blob.size) throw Error('语音服务返回了空音频。');
+                    release();
+                    objectUrl = URL.createObjectURL(blob);
+                    audio.src = objectUrl;
+                    audio.hidden = false;
+                    try {
+                        await audio.play();
+                    } catch (error) {
+                        if (error.name !== 'NotAllowedError') throw error;
+                        feedback.textContent = '试听已就绪，点击播放器中的播放键。';
+                    }
+                } catch (error) {
+                    feedback.textContent = '试听失败：' + error.message;
+                }
+                return false;
             }, 'secondary'), audio);
+            sound.append(player, feedback);
         }
         const wardrobe = el('section', undefined, 'profile-settings');
         wardrobe.append(el('h3', '原有装扮'), el('p', '当前衣装随形象模型显示。', 'muted'));
         const accessories = el('section', undefined, 'profile-settings');
         accessories.append(el('h3', '配饰'), el('p', '当前没有独立配置的配饰。', 'workspace-empty'));
         const groups = [['形象',p], ['声音',sound], ['衣橱',wardrobe], ['配饰',accessories]];
-        groups.forEach(([title, section], index) => {
-            const trigger = el('button', title, 'flow-choice');
-            trigger.type = 'button';
-            trigger.setAttribute('aria-pressed', String(index === 0));
-            section.hidden = index !== 0;
-            trigger.addEventListener('click', () => {
-                groups.forEach(([, content], groupIndex) => {
-                    content.hidden = groupIndex !== index;
-                    tabs.children[groupIndex].setAttribute('aria-pressed', String(groupIndex === index));
-                });
-            });
-            tabs.append(trigger);
-        });
-        profile.append(tabs, ...groups.map(([, section]) => section));
+        profile.append(...groups.map(([, section]) => section));
+        sectionNav(ui, 'pet', groups);
+        const tabs = p.previousElementSibling;
+        tabs.classList.add('profile-tabs');
+        tabs.setAttribute('aria-label', 'Fairy 配置分区');
+        const stopHiddenAudio = () => { if (sound.hidden) sound.querySelector('audio')?.pause(); };
+        tabs.addEventListener('click', stopHiddenAudio);
+        tabs.addEventListener('keydown', stopHiddenAudio);
     } else {
         panel(names[route] || route).append(el('p', '该模块已有设计契约，运行能力尚未实现。不会执行 Mac 动作、自动发布代码或模拟成功。'))
     }
 }
 
 for (const [title, routes] of [...navGroups, systemNavGroup]) {
-    const group = el('div', undefined, 'nav-group');
-    group.setAttribute('role', 'group');
+    const collapsible = title !== systemNavGroup[0];
+    const group = el(collapsible ? 'details' : 'div', undefined, 'nav-group');
+    if (collapsible) group.open = true;
     group.setAttribute('aria-label', title);
-    group.append(el('p', title, 'nav-group-title'));
+    group.append(el(collapsible ? 'summary' : 'p', title, 'nav-group-title'));
     const target = title === systemNavGroup[0] ? $('systemNav') : $('nav');
     for (const id of routes) {
         const a = el('a');
@@ -1149,41 +1329,121 @@ for (const [title, routes] of [...navGroups, systemNavGroup]) {
     }
     target.append(group);
 }
-function showPageFinder() {
+function pageTargets() {
+    const targets = [];
+    const seen = new Set();
+    const selector = [
+        '.section-nav > button', '.profile-tabs > button', '.flow-modes > button', '.graph-modes > button',
+        '.panel h2', 'summary', '.workspace-controls input[type="search"]'
+    ].join(',');
+    for (const node of $('content').querySelectorAll(selector)) {
+        const closed = node.closest('details:not([open])');
+        if (closed && node !== closed.querySelector(':scope > summary')) continue;
+        if (!node.getClientRects().length || (node.closest('summary') && node.tagName !== 'SUMMARY')) continue;
+        const label = node.getAttribute('aria-label') || [...node.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent).join('').trim() || node.textContent.trim();
+        if (label && !seen.has(label)) {
+            seen.add(label);
+            targets.push({label, node});
+        }
+    }
+    return targets;
+}
+
+function showPageFinder(local = false) {
     const body = el('div', undefined, 'workspace-finder');
     const input = el('input');
     input.type = 'search';
-    input.placeholder = '运行总览、学习中心…';
-    controlLabel('页面名称', input, body);
-    const results = el('div', undefined, 'workspace-list');
+    input.placeholder = local ? '查找分区、表单或记录' : '运行总览、学习中心…';
+    controlLabel(local ? '本页内容' : '页面名称', input, body);
+    const results = el('nav', undefined, 'finder-groups');
+    results.setAttribute('aria-label', '页面列表');
+    const scopes = el('div', undefined, 'finder-scopes');
+    scopes.setAttribute('role','group');
+    scopes.setAttribute('aria-label','查找范围');
+    const updateScope = next => {
+        local = next;
+        [...scopes.children].forEach((item,i) => item.setAttribute('aria-pressed',String(Boolean(i) === local)));
+        input.placeholder = local ? '查找本页内容' : '输入页面名称';
+        const label = local ? '本页内容' : '页面名称';
+        input.closest('label').querySelector('.field-label').textContent = label;
+        input.setAttribute('aria-label', label);
+        results.classList.toggle('page-targets',local);
+        draw();
+        input.focus();
+    };
+    for (const [i, label] of ['所有页面','本页目录'].entries()) {
+        const scope = el('button', label, 'flow-choice');
+        scope.type = 'button';
+        scope.onclick = () => updateScope(Boolean(i));
+        scopes.append(scope);
+    }
+    body.prepend(scopes);
     body.append(results);
     const draw = () => {
         const term = input.value.trim().toLocaleLowerCase();
+        if (local) {
+            results.replaceChildren();
+            results.classList.add('page-targets');
+            for (const {node, label} of pageTargets().filter(item => item.label.toLocaleLowerCase().includes(term))) {
+                const jump = el('button', label, 'finder-result');
+                jump.type = 'button';
+                jump.onclick = () => {
+                    closeDialog();
+                    if (!node.isConnected) return;
+                    if (node.tagName === 'BUTTON') node.click();
+                    if (node.tagName === 'SUMMARY') node.parentElement.open = true;
+                    if (node.tagName === 'H2') node.tabIndex = -1;
+                    node.focus({preventScroll:true});
+                    node.scrollIntoView({block:'center'});
+                };
+                results.append(jump);
+            }
+            if (!results.childElementCount) results.append(el('p', '本页没有匹配的内容。', 'workspace-empty'));
+            return;
+        }
         const matches = Object.entries(routeGroups).filter(([route, group]) =>
             [route, group, names[route]].some(value => value.toLocaleLowerCase().includes(term))
         );
         results.replaceChildren();
         if (!matches.length) results.append(el('p', '没有匹配的页面。', 'workspace-empty'));
+        const groups = new Map();
         for (const [route, group] of matches) {
+            if (!groups.has(group)) {
+                const section = el('section', undefined, 'finder-group');
+                section.append(el('h3', group));
+                groups.set(group, section);
+                results.append(section);
+            }
             const destination = el('a', undefined, 'finder-result');
             destination.href = '#' + route;
             if (route === document.querySelector('main').dataset.route) destination.setAttribute('aria-current', 'page');
-            destination.append(icon(route), el('strong', names[route]), el('small', group));
+            destination.append(icon(route), el('strong', names[route]));
             destination.onclick = closeDialog;
-            results.append(destination);
+            groups.get(group).append(destination);
         }
     };
     input.addEventListener('input', draw);
-    input.addEventListener('keydown', event => {
-        if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
-            results.querySelector('a')?.click();
+    body.addEventListener('keydown', event => {
+        if (event.isComposing || event.keyCode === 229) return;
+        const links = [...results.querySelectorAll('.finder-result')];
+        if (event.target === input && event.key === 'Enter') {
+            event.preventDefault();
+            links[0]?.click();
+        } else if (links.length && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+            event.preventDefault();
+            const index = links.indexOf(document.activeElement);
+            if (event.key === 'ArrowDown') links[(index + 1) % links.length].focus();
+            else if (index === 0) input.focus();
+            else links[index < 0 ? links.length - 1 : index - 1].focus();
         }
     });
-    draw();
-    openDialog('页面导航', body);
+    openDialog('工作台导航', body);
+    updateScope(local);
     input.focus();
 }
-$('pageFinder').onclick = showPageFinder;
+const finderShortcut = $('finderShortcut');
+if (finderShortcut) finderShortcut.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+$('pageFinder').onclick = () => showPageFinder();
 document.addEventListener('keydown', event => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k'
         && connected && !$('detailDialog').open) {
@@ -1194,34 +1454,38 @@ document.addEventListener('keydown', event => {
 window.addEventListener('hashchange', () => run(render));
 async function startSession() {
     const session = reminderSession;
-    await api('capabilities');
+    $('accessError').textContent = '正在读取后台状态…';
+    const signal = AbortSignal.timeout(10000);
+    const [capabilities, head] = await Promise.all([
+        api('capabilities', 'GET', undefined, signal),
+        api('events/head', 'GET', undefined, signal)
+    ]);
     if (session !== reminderSession) return;
+    serviceCapabilities = capabilities;
     connected = true;
     $('status').textContent = '已连接本机服务';
     access.hidden = true;
     document.body.classList.add('connected');
     document.body.classList.remove('offline');
     if (stopEvents) stopEvents();
-    const head = await api('events/head');
-    if (!connected || session !== reminderSession) return;
-    const storedCursor = Number(localStorage.getItem(eventCursorKey) || '0');
+    const storedCursor = Number(readPreference(eventCursorKey) || '0');
     const initialCursor = Number.isFinite(storedCursor) && storedCursor > 0
         ? storedCursor
         : head.seq || 0;
-    localStorage.setItem(eventCursorKey, String(initialCursor));
+    savePreference(eventCursorKey, String(initialCursor));
     stopEvents = watchEvents(event => {
         if (!connected || session !== reminderSession) return;
         if (event.type === 'session.expired') {
             run(() => returnToLogin('登录已过期，请重新登录。'));
             return;
         }
-        localStorage.setItem(eventCursorKey, String(event.seq || initialCursor));
+        savePreference(eventCursorKey, String(event.seq || initialCursor));
         if (event.type === 'card.reminder_due' && event.payload?.id) {
             event.id = `reminder:${event.payload.id}:${event.payload.remind_at}`;
         }
         const meta = eventMeta(event);
         if (meta?.notify) addNotification(event, meta);
-        if (conversation?.onEvent(event)) {
+        if (conversation?.onEvent?.(event)) {
             const controller = conversation;
             clearTimeout(conversationRefresh);
             conversationRefresh = setTimeout(() => {
@@ -1261,12 +1525,30 @@ async function startSession() {
 }
 
 async function sessionStatus() {
-    const response = await fetch('/auth/session', {cache: 'no-store'});
+    const response = await fetch('/auth/session', {cache: 'no-store', signal: AbortSignal.timeout(10000)});
     if (!response.ok) throw Error('无法读取登录状态，请重新加载页面。');
     return response.json();
 }
 
+const accessRetry = $('accessRetry');
+if (accessRetry) accessRetry.onclick = event => {
+    event.preventDefault();
+    location.reload();
+};
+
+function showAccessFailure(error) {
+    const timeout = error.name === 'TimeoutError' || error.name === 'AbortError';
+    const message = timeout ? '本机服务在 10 秒内未响应，请重新连接。' : '无法完成连接，请重新连接本机服务。';
+    if (connected) {
+        $('error').textContent = message;
+    } else {
+        $('accessError').textContent = message;
+        if (accessRetry) accessRetry.hidden = false;
+    }
+}
+
 function showLogin(session, message = '') {
+    if (accessRetry) accessRetry.hidden = true;
     access.hidden = false;
     $('accessError').textContent = session.setup_required
         ? '请先在这台 Mac 上运行 Fairy 服务安装程序设置密码。'
@@ -1275,6 +1557,7 @@ function showLogin(session, message = '') {
 }
 
 async function returnToLogin(message = '') {
+    clearTimeout(approvalDeadlineTimer);
     ++reminderSession;
     for (const timer of reminderTimers.values()) clearTimeout(timer);
     reminderTimers.clear();
@@ -1293,8 +1576,14 @@ async function returnToLogin(message = '') {
     $('content').replaceChildren();
     document.body.classList.remove('connected', 'offline');
     access.hidden = false;
-    showLogin(await sessionStatus(), message);
-    if (!$('login').hidden) $('password').focus();
+    $('login').hidden = true;
+    $('accessError').textContent = '正在检查本机服务…';
+    try {
+        showLogin(await sessionStatus(), message);
+        if (!$('login').hidden) $('password').focus();
+    } catch (error) {
+        showAccessFailure(error);
+    }
 }
 
 $('login').onsubmit = async event => {
@@ -1313,7 +1602,11 @@ $('login').onsubmit = async event => {
             throw Error(messages[response.status] || '登录失败，请检查本机服务。');
         }
         $('login').reset();
-        await startSession();
+        try {
+            await startSession();
+        } catch (error) {
+            showAccessFailure(error);
+        }
     } catch (error) {
         $('password').value = '';
         $('accessError').textContent = error.message;
@@ -1329,12 +1622,14 @@ $('logout').onclick = () => run(async () => {
 });
 
 (async () => {
+    $('accessError').textContent = '正在检查本机服务…';
+    if (accessRetry) accessRetry.hidden = true;
     try {
         const session = await sessionStatus();
         if (session.authenticated) await startSession();
         else showLogin(session);
-    } catch {
-        $('accessError').textContent = '本机服务暂不可用，请重新加载页面。';
+    } catch (error) {
+        showAccessFailure(error);
     }
 })();
 saveNotifications();
@@ -1378,7 +1673,7 @@ let sidebarWidth = Math.min(
     sidebarMaximum,
     Math.max(
         sidebarMinimum,
-        Number(localStorage.getItem('fairy.sidebar-width') || defaultSidebarWidth)
+        Number(readPreference('fairy.sidebar-width') || defaultSidebarWidth)
     )
 );
 const setSidebarWidth = (value, persist = false) => {
@@ -1387,7 +1682,7 @@ const setSidebarWidth = (value, persist = false) => {
     sidebarResizer.setAttribute('aria-valuemin', String(sidebarMinimum));
     sidebarResizer.setAttribute('aria-valuemax', String(sidebarMaximum));
     sidebarResizer.setAttribute('aria-valuenow', String(sidebarWidth));
-    if (persist) localStorage.setItem('fairy.sidebar-width', String(sidebarWidth));
+    if (persist) savePreference('fairy.sidebar-width', String(sidebarWidth));
 };
 setSidebarWidth(sidebarWidth);
 sidebarResizer.addEventListener('pointerdown', event => {

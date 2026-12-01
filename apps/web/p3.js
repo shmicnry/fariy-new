@@ -1,10 +1,14 @@
-import {facts} from './workspace.js';
+import {distribution, facts, sectionNav, panelPair} from './workspace.js';
 
 export async function renderSkills(ui) {
     const {el, api, panel, button, controlLabel, validateFields, confirmButton} = ui;
     const acquired = panel('习得知识');
     const learned = await api('skills');
-    if (!learned.length) acquired.append(el('p', '还没有完成验证的习得知识。', 'muted'));
+    if (!learned.length) {
+        const courses = el('a', '前往学习中心', 'button button-secondary');
+        courses.href = '#learning';
+        acquired.append(el('p', '还没有完成验证的习得知识。', 'muted'), courses);
+    }
     for (const skill of learned) {
         const row = el('article', undefined, 'memory-row');
         row.append(el('h3', skill.title), el('p', skill.summary || '已获得有来源的知识条目', 'muted'), el('small', '知识型条目 · 无执行权限'));
@@ -17,7 +21,7 @@ export async function renderSkills(ui) {
     const search = el('input');
     search.type = 'search';
     search.setAttribute('aria-label', '搜索技能');
-    search.placeholder = '输入技能名称';
+    search.placeholder = '输入名称、用途或权限';
     const searchLabel = el('label', undefined, 'inline-field');
     searchLabel.append(el('span', '搜索技能'), search);
     const stateFilter = el('select');
@@ -28,42 +32,59 @@ export async function renderSkills(ui) {
     filters.append(searchLabel, stateLabel);
     const grid = el('div', undefined, 'skill-library');
     const empty = el('p', '没有匹配的技能。', 'workspace-empty');
-    registry.append(facts(ui, [
-        ['全部技能', skills.length],
-        ['已安装', skills.filter(s => s.installed).length],
-        ['已启用', skills.filter(s => s.enabled).length],
-    ]), filters);
-    const lifecycle = el('div', undefined, 'lifecycle-legend');
-    for (const [index, label] of ['安装', '授权', '启用', '执行'].entries()) {
-        const step = el('span', label);
-        step.dataset.step = String(index + 1);
-        lifecycle.append(step);
-    }
-    registry.append(lifecycle, empty, grid);
+    const skillState = skill => !skill.installed ? '未安装' : !skill.enabled ? '待授权' : '已启用';
+    const states = [...stateFilter.options].slice(1).map(({value}) => ({
+        label: value, value, count: skills.filter(skill => skillState(skill) === value).length
+    }));
+    const desk = el('div', undefined, 'collection-desk');
+    const tools = el('div', undefined, 'collection-tools');
+    tools.append(distribution(ui, '全部技能', stateFilter, states), filters);
+    const cards = el('div', undefined, 'collection-results');
+    const heading = el('h3', '技能目录', 'collection-title');
+    const visibleCount = el('small', '', 'muted');
+    heading.append(visibleCount);
+    cards.append(heading, empty, grid);
+    desk.append(tools, cards);
+    registry.append(desk);
     const apply = () => {
         const term = search.value.trim().toLocaleLowerCase();
         for (const row of grid.children) row.hidden = !row.dataset.skillName.includes(term) || (stateFilter.value !== '' && row.dataset.state !== stateFilter.value);
-        empty.hidden = [...grid.children].some(row => !row.hidden);
+        const count = [...grid.children].filter(row => !row.hidden).length;
+        visibleCount.textContent = count + ' 项';
+        empty.hidden = count > 0;
     };
     search.addEventListener('input', apply);
     stateFilter.addEventListener('change', apply);
+    const permissionNames = {
+        'mac.open_app': '启动允许的应用', 'mac.read_status': '读取本机状态',
+        'mac.write_file': '在允许目录创建文件', 'mac.read_ax': '读取应用界面结构',
+        'learning.read': '读取学习资料', 'world.read': '读取世界主张', 'autonomy.read': '读取学习候选'
+    };
     for (const skill of skills) {
         const row = el('article', undefined, 'memory-row skill-card');
         const stage = !skill.installed ? 1 : !skill.enabled ? 2 : 4;
-        const state = !skill.installed ? '未安装' : !skill.enabled ? '待授权' : '已启用';
-        row.append(
-            el('h3', skill.name),
-            el('p', skill.purpose),
-            el('span', state, 'tag skill-state'),
-            el('small', skill.version + ' · ' + skill.permissions.join('、'), 'skill-meta')
-        );
+        const state = skillState(skill);
+        const head = el('div', undefined, 'skill-heading');
+        const symbol = el('span', undefined, 'skill-symbol');
+        const implementation = skill.implementation || '';
+        symbol.append(ui.icon(implementation.startsWith('mac_') ? 'mac' : implementation.includes('search') ? 'world' : 'skills'));
+        head.append(symbol, el('h3', skill.name), el('span', state, 'tag skill-state'));
+        row.append(head, el('p', skill.purpose, 'skill-purpose'));
         const version = el('details', undefined, 'record-disclosure skill-version');
-        version.append(el('summary', '版本与权限'), el('p', '当前版本 ' + skill.version),
-            el('p', '登记修订 ' + (skill.revision ?? '—'), 'muted'), el('p', '权限范围 · ' + skill.permissions.join('、'), 'muted'));
+        const permissionList = el('ul', undefined, 'skill-permissions');
+        for (const permission of skill.permissions) {
+            const item = el('li');
+            if (permissionNames[permission]) item.append(el('span', permissionNames[permission]));
+            item.append(el('code', permission));
+            permissionList.append(item);
+        }
+        version.append(el('summary', '版本 ' + skill.version + ' · ' + skill.permissions.length + ' 项权限'),
+            el('p', '登记修订 ' + (skill.revision ?? '—'), 'muted'), permissionList);
         row.append(version);
+        const accessText = skill.permissions.map(id => permissionNames[id] || id).join('、');
         row.dataset.stage = String(stage);
         row.dataset.state = state;
-        row.dataset.skillName = (skill.name + ' ' + skill.purpose).toLocaleLowerCase();
+        row.dataset.skillName = [skill.name, skill.purpose, ...skill.permissions, ...skill.permissions.map(id => permissionNames[id] || '')].join(' ').toLocaleLowerCase();
         if (!skill.installed) {
             row.append(button('安装并检查', async () => {
                 await api('skills/registry/' + skill.id + '/install', 'POST', {});
@@ -75,7 +96,7 @@ export async function renderSkills(ui) {
             expiry.min = 1;
             expiry.max = 1440;
             expiry.value = 60;
-            row.append(el('p', '已安装，尚未授权。', 'route-note'));
+            row.append(el('p', '本次授权范围：' + accessText, 'route-note'));
             controlLabel('授权时长（分钟）', expiry, row, {required: true, help: '授权到期后自动失效。'});
             row.append(
                 button('确认授权并启用', async () => {
@@ -152,9 +173,22 @@ export async function renderSkills(ui) {
                 output
             );
         }
+        const actions = el('div', undefined, 'action-strip');
+        const buttons = row.querySelectorAll(':scope > button');
+        if (buttons.length) {
+            buttons[0].before(actions);
+            actions.append(...buttons);
+        }
+        if (skill.installed) {
+            const settings = el('details', undefined, 'skill-settings');
+            settings.append(el('summary', skill.enabled ? '执行与管理' : '设置授权'));
+            while (version.nextSibling) settings.append(version.nextSibling);
+            row.append(settings);
+        }
         grid.append(row);
     }
     apply();
+    sectionNav(ui, 'skills', [['可执行技能', registry, skills.length], ['习得知识', acquired, learned.length]]);
 }
 
 export async function renderMac(ui) {
@@ -164,6 +198,9 @@ export async function renderMac(ui) {
     const statusPanel = panel('本机权限检查');
     const checkedAt = el('p', '', 'muted');
     const permissions = el('div');
+    const boundaries = el('div', undefined, 'permission-boundaries');
+    const boundaryDetails = el('details', undefined, 'record-disclosure');
+    boundaryDetails.append(el('summary', '执行边界与桥接版本'), boundaries);
     const task = el('select');
     task.append(new Option('读取窗口结构', 'inspect'), new Option('打开允许的应用', 'open'), new Option('保存新文件', 'file'));
     const capability = el('p', '', 'route-note');
@@ -183,30 +220,25 @@ export async function renderMac(ui) {
         permissions.replaceChildren(facts(ui, [
             ['设备', state.platform + ' ' + (state.macos_version || '')],
             ['只读桥接', state.helper_version ? '已连接' : '未探测'],
-            ['系统辅助功能', permission(state.accessibility_permission)],
-            ['系统屏幕录制', permission(state.screen_recording_permission)],
+            ['系统辅助功能', permission(state.accessibility_permission), state.accessibility_permission === true ? 'success' : 'neutral'],
+            ['系统屏幕录制', permission(state.screen_recording_permission), state.screen_recording_permission === true ? 'success' : 'neutral'],
             ['应用启动', state.execute_action_available ? '允许列表已配置' : '未启用'],
             ['创建文件', state.file_create_action_available ? '允许目录已配置' : '未启用'],
         ]));
+        boundaries.replaceChildren(
+            el('p', state.arbitrary_shell || state.input_injection || state.screen_capture ? '高风险执行面已开启' : '任意 shell、输入注入和屏幕采集均未启用', 'route-note'),
+            el('p', state.file_create_action_available ? '允许目录内已启用新文件创建，已有文件不会被覆盖。' : '允许目录内尚未启用文件创建。', 'muted'),
+            el('p', state.helper_version ? '本机桥版本 ' + state.helper_version : '尚未探测到本机桥。', 'muted')
+        );
+        boundaryDetails.open ||= Boolean(state.arbitrary_shell || state.input_injection || state.screen_capture);
         drawCapability();
     };
     showPermissions(status);
-    statusPanel.append(checkedAt, permissions, button('重新检测本机权限', async () => showPermissions(await api('mac/status')), 'secondary'));
+    const scanBar = el('div', undefined, 'permission-scan');
+    scanBar.append(checkedAt, button('重新检测本机权限', async () => showPermissions(await api('mac/status')), 'secondary'));
+    statusPanel.append(scanBar, permissions);
     controlLabel('查看操作所需权限', task, statusPanel);
-    statusPanel.append(capability);
-    statusPanel.append(
-        el('p', status.arbitrary_shell || status.input_injection || status.screen_capture ? '高风险执行面已开启' : '任意 shell、输入注入和屏幕采集均未启用', 'route-note'),
-        el(
-            'p',
-            status.file_create_action_available
-                ? '允许目录内已启用“创建新文件”，不会覆盖已有文件。'
-                : '允许目录内尚未启用文件创建。',
-            'muted'
-        )
-    );
-    if (status.helper_version) {
-        statusPanel.append(el('p', '只读权限 helper ' + status.helper_version + ' 已连接', 'muted'));
-    }
+    statusPanel.append(capability, boundaryDetails);
     const apps = await api('mac/apps');
     const appPanel = panel('应用目录');
     appPanel.append(el('p', '读取应用名称和路径；启动需要单独的技能授权和确认。', 'muted'));
@@ -217,10 +249,26 @@ export async function renderMac(ui) {
         el('span', apps.applications.length + ' 个应用', 'disclosure-meta')
     );
     appDetails.append(appSummary);
-    for (const app of apps.applications.slice(0, 30)) {
-        appDetails.append(el('p', app.name + (app.allowed ? ' · 已列入允许范围' : '')));
-    }
-    if (!apps.applications.length) appDetails.append(el('p', '没有读取到应用目录。', 'muted'));
+    if (apps.applications.length) {
+        const find = el('input');
+        find.type = 'search';
+        controlLabel('查找本机应用', find, appDetails);
+        const entries = el('ul', undefined, 'permission-app-list');
+        const drawApps = () => {
+            const term = find.value.trim().toLocaleLowerCase();
+            entries.replaceChildren();
+            for (const app of apps.applications.filter(app => app.name.toLocaleLowerCase().includes(term))) {
+                const item = el('li');
+                item.append(el('span', app.name));
+                if (app.allowed) item.append(el('small', '已列入允许范围', 'workspace-badge'));
+                entries.append(item);
+            }
+            if (!entries.children.length) entries.append(el('li', '没有匹配的应用。', 'muted'));
+        };
+        find.addEventListener('input', drawApps);
+        appDetails.append(entries);
+        drawApps();
+    } else appDetails.append(el('p', '没有读取到应用目录。', 'muted'));
     appPanel.append(appDetails);
 
     const filePanel = panel('允许目录浏览');
@@ -237,6 +285,7 @@ export async function renderMac(ui) {
         }
     }), fileOutput);
 
+    const resources = panelPair(ui, appPanel, filePanel);
     const configs = await api('config');
     const config = configs[0] || {
         revision: 0, daily_minutes: 45, pet_enabled: false,
@@ -258,15 +307,20 @@ export async function renderMac(ui) {
     fileWrite.checked = Boolean(config.mac_file_write);
     fileWrite.setAttribute('aria-label', '允许在允许目录中创建新文件');
     const lines = input => input.value.split('\n').map(value => value.trim()).filter(Boolean);
-    controlLabel('应用允许列表', appInput, scope, {rows: 3, help: '每行填一个应用名称或 Bundle ID，最多 16 项。'});
-    controlLabel('目录允许列表', pathConfig, scope, {rows: 3, help: '每行填一个目录绝对路径，最多 16 项。'});
+    const scopes = el('div', undefined, 'scope-columns');
+    const applications = el('div');
+    const directories = el('div');
+    scopes.append(applications, directories);
+    scope.append(scopes);
+    controlLabel('应用允许列表', appInput, applications, {rows: 3, help: '每行填一个应用名称或 Bundle ID，最多 16 项。'});
+    controlLabel('目录允许列表', pathConfig, directories, {rows: 3, help: '每行填一个目录绝对路径，最多 16 项。'});
     const executeLabel = el('label', undefined, 'check');
     executeLabel.append(execute, el('span', '允许技能启动允许列表中的应用'));
     const fileWriteLabel = el('label', undefined, 'check');
     fileWriteLabel.append(fileWrite, el('span', '允许技能在允许目录中创建新文件'));
+    applications.append(executeLabel);
+    directories.append(fileWriteLabel);
     scope.append(
-        executeLabel,
-        fileWriteLabel,
         el('p', '文件操作只能创建新文件，不覆盖已有文件；写入后回读字节与 SHA-256。任意 shell、输入注入和屏幕捕获仍保持关闭。', 'muted'),
         button('保存设备范围', async () => {
         await api('config', 'PUT', {
@@ -293,4 +347,7 @@ export async function renderMac(ui) {
         await ui.refresh();
         })
     );
+    sectionNav(ui, 'mac', [
+        ['权限检测', statusPanel], ['授权范围', scope], ['资源浏览', resources]
+    ]);
 }

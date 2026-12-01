@@ -1,0 +1,312 @@
+/* The operational views keep the selected object beside its evidence or actions. */
+.workspace-view .flow-modes, .workspace-view .graph-modes {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--surface-muted);
+}
+.workspace-view .flow-modes { margin: 0 0 14px; }
+.workspace-view :is(.flow-modes,.graph-modes) .flow-choice {
+    margin: 0;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-secondary);
+}
+.workspace-view :is(.flow-modes,.graph-modes) .flow-choice[aria-pressed="true"] {
+    color: var(--accent);
+    background: var(--surface-raised);
+    border-color: var(--line);
+    box-shadow: 0 1px 3px #12244418;
+}
+.flow-console[data-mode="activity"] { grid-template-columns: minmax(0,1fr); }
+.flow-work {
+    display: grid;
+    grid-template-columns: minmax(0,1.1fr) minmax(0,1fr);
+    align-items: start;
+    gap: var(--workspace-gap);
+}
+.flow-content, .source-desk, .node-directory { min-width: 0; }
+.flow-work > .explorer-inspector { margin: 0; }
+.flow-work .flow-event-list { max-height: 50vh; }
+.flow-work .flow-steps {
+    display: grid;
+    grid-template-columns: minmax(0,1fr);
+    list-style: decimal inside;
+}
+.flow-work .flow-steps li { padding: 3px 0; }
+.flow-work .flow-steps li::after { display: none; }
+.flow-work .flow-steps li button { max-width: calc(100% - 3ch); }
+.node-directory {
+    display: grid;
+    align-content: start;
+    gap: 12px;
+    max-height: min(66vh, 40rem);
+    overflow: auto;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+}
+.node-directory section {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: start;
+    gap: 5px;
+}
+.node-directory h3 { width: 100%; margin: 0 0 3px; font-size: 14px; }
+.source-desk { display: grid; gap: var(--workspace-gap); }
+.source-desk > .panel { margin: 0; }
+.model-save-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 14px;
+    border-inline-start: 3px solid var(--accent);
+    background: var(--surface-raised);
+    border-radius: var(--radius-sm);
+}
+.model-save-actions > * { margin: 0; }
+main[data-route="approvals"] .approval-record .button-row:empty { display: none; }
+main[data-route="cards"] .card-select[aria-pressed="true"] { border-color: var(--accent); }
+@container workspace (max-width: 760px) {
+    .flow-work { grid-template-columns: minmax(0,1fr); }
+    .flow-console { grid-template-columns: minmax(0,1fr); }
+    .flow-catalog { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .flow-work .flow-event-list { max-height: 16rem; }
+    .node-directory { max-height: 19rem; }
+}
+
+/* Each step follows the previous one's actual height, including live search results. */
+.source-desk { grid-template-columns: minmax(0,1fr); }
+.source-desk .source-entry, .source-desk .source-search {
+    display: grid;
+    grid-template-columns: minmax(0,.8fr) minmax(0,1.2fr) auto;
+    align-items: start;
+    gap: 8px 16px;
+}
+.source-desk .source-search { grid-template-columns: minmax(0,1fr) auto; }
+.source-search > h2, .source-search > .workspace-list { grid-column: 1 / -1; margin: 0; }
+.source-search > .workspace-list:empty { display: none; }
+.source-desk :is(.source-entry,.source-search) > .field { width: 100%; margin: 0; }
+.source-desk :is(.source-entry,.source-search) > button { margin: 24px 0 0; }
+.source-desk .source-schedule > summary { cursor: pointer; color: var(--ink); }
+.source-schedule > summary > strong { margin-inline: 6px 12px; }
+.source-schedule > summary > span { font-size: 13px; }
+.source-schedule[open] .field-grid { margin-inline: 0; }
+@container workspace (max-width: 680px) {
+    .source-desk .source-entry, .source-desk .source-search { grid-template-columns: minmax(0,1fr); }
+    .source-desk :is(.source-entry,.source-search) > button { margin: 0; justify-self: start; }
+}
+
+.workspace-view .panel-pair.task-sequence,
+main[data-route="mac"] .workspace-view .panel-pair,
+main[data-route="devices"] .workspace-view .panel-pair {
+    grid-template-columns: minmax(0,1fr);
+}
+.workspace-view .task-disclosure { padding: 0; }
+.task-disclosure > summary { padding: 12px 16px; cursor: pointer; color: var(--accent); }
+.task-disclosure > summary h2 { display: inline; font-size: 16px; margin: 0; }
+.task-disclosure > .panel { border: 0; margin: 0; padding: 4px 16px 16px; box-shadow: none; }
+@container workspace (min-width: 700px) {
+    .task-sequence .task-disclosure[open] > .panel, .template-editor {
+        display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 10px 16px;
+    }
+    .task-sequence .task-disclosure .field, .workspace-view .template-editor .field { width: 100%; max-width: none; margin: 0; }
+    .task-disclosure > .panel > :is(button,p,details), .template-editor > :is(h3,.check) { grid-column: 1 / -1; justify-self: start; }
+    .template-editor > button { width: fit-content; margin: 0; }
+    .template-editor .field:has(textarea), .task-disclosure .field:has(textarea) { grid-column: 1 / -1; }
+}
+.template-studio, .workspace-view .card-workspace,
+main[data-route="world"] .explorer-layout, .flow-console .flow-work { grid-template-columns: minmax(0,1fr); }
+.template-list, .card-workspace > .workspace-list {
+    display: flex; flex-wrap: wrap; align-items: start; gap: 6px;
+}
+.template-list .flow-choice, .card-workspace > .workspace-list button { width: auto; margin: 0; }
+.template-editor h3 { margin-bottom: 0; }
+.template-preview .card-preview-fields { max-width: 48rem; }
+.flow-event-list { grid-template-columns: repeat(auto-fit,minmax(min(100%,12rem),1fr)); max-height: 15rem; }
+.flow-work .flow-steps { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+@container workspace (min-width: 700px) {
+    main[data-route="world"] .explorer-inspector { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px 12px; }
+    main[data-route="world"] .explorer-inspector > :is(h3,blockquote) { grid-column: 1 / -1; margin: 0; }
+    main[data-route="world"] .explorer-inspector > button { justify-self: start; }
+}
+.template-editor > .action-strip { grid-column: 1 / -1; }
+
+/* Event labels and timestamps share a baseline; only the selected receipt is accented. */
+.flow-console .flow-event-list {
+    display: block;
+    max-height: 15rem;
+    overflow-y: auto;
+    padding: 2px;
+    border-block: 1px solid var(--line);
+}
+.workspace-view .flow-event-list > .flow-choice {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: 8px 16px; width: 100%; min-height: 36px; margin: 0; padding: 8px 10px;
+    border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+    background: transparent; color: var(--ink); text-align: start; box-shadow: none;
+}
+.workspace-view .flow-event-list > .flow-choice:last-child { border-bottom-color: transparent; }
+.workspace-view .flow-event-list > .flow-choice[aria-pressed="true"] {
+    color: var(--accent); background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent);
+}
+.flow-event-list .flow-choice small { flex: none; font-variant-numeric: tabular-nums; }
+.flow-work .flow-content > input[type="search"] { width: min(100%,32rem); margin-bottom: 7px; }
+
+/* Templates can be selected by name; the edited result reads as one card. */
+.template-list { align-items: stretch; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.workspace-view .template-list > .flow-choice {
+    min-height: 40px; padding: 6px 10px; background: transparent;
+    border: 1px solid transparent; color: var(--ink-secondary); box-shadow: none;
+}
+.workspace-view .template-list > .flow-choice:first-child { align-self: center; border-color: var(--line-strong); }
+.workspace-view .template-list > .flow-choice[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.workspace-view .template-preview { gap: 6px; padding: 14px 16px; border: 1px solid var(--line-strong); border-inline-start: 3px solid var(--accent); }
+.template-preview > strong { font-size: 18px; line-height: 1.35; overflow-wrap: anywhere; }
+.template-preview .card-preview-fields { grid-template-columns: minmax(76px, .32fr) minmax(0,1fr); }
+main[data-route="approvals"] .approval-record .record-head {
+    padding: 0; background: transparent; justify-content: flex-start; align-items: baseline; gap: 10px;
+}
+main[data-route="approvals"] .approval-record > .muted { font-size: 12px; font-variant-numeric: tabular-nums; }
+
+/* Route assignments and system permissions are read across their labels. */
+main[data-route="models"] .model-save-actions {
+    justify-content: flex-end; border: 0; border-bottom: 1px solid var(--line);
+    border-radius: 0; padding: 5px 0 9px; background: transparent;
+}
+main[data-route="models"] .model-save-actions > p { margin-inline-end: auto; font-size: 13px; }
+main[data-route="models"] .route-grid { width: 100%; max-width: none; gap: 8px; }
+main[data-route="models"] .route-head { border-bottom: 1px solid var(--line); padding-bottom: 5px; color: var(--muted); }
+main[data-route="models"] .route-grid select { min-width: 0; }
+main[data-route="mac"] .workspace-facts:has(.workspace-fact[data-tone]) {
+    grid-template-columns: repeat(3,minmax(0,1fr)); padding: 0; gap: 0;
+}
+main[data-route="mac"] .workspace-facts:has(.workspace-fact[data-tone]) > .workspace-fact {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+    gap: 3px 8px; padding: 10px 12px; border-radius: 0; border-bottom: 1px solid var(--line); background: transparent;
+}
+main[data-route="mac"] .workspace-fact[data-tone] strong, main[data-route="mac"] .workspace-fact strong { font-size: 15px; }
+main[data-route="evolution"] .experiment-authoring { padding: 0; background: transparent; }
+main[data-route="evolution"] .experiment-authoring > summary { padding: 8px 0; }
+main[data-route="evolution"] .code-field {
+    padding: 12px; background: var(--surface-muted); color: var(--ink); line-height: 1.55;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; tab-size: 2;
+}
+main[data-route="evolution"] .evolution-card > small { font-variant-numeric: tabular-nums; }
+main[data-route="devices"] .workspace-list > a[download] {
+    display: block; padding: 9px 2px; color: var(--accent); border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+}
+@container workspace (min-width: 740px) {
+    main[data-route="devices"] .panel:has(> .field input[type="file"]) {
+        display: grid; grid-template-columns: minmax(0,1fr) auto;
+        align-items: start; gap: 6px 16px;
+    }
+    main[data-route="devices"] .panel:has(> .field input[type="file"]) > :is(h2,p,code) { grid-column: 1 / -1; margin-block: 0; }
+    main[data-route="devices"] .panel:has(> .field input[type="file"]) > .field { width: 100%; margin: 0; }
+    main[data-route="devices"] .panel:has(> .field input[type="file"]) > button { margin: 24px 0 0; }
+}
+@container workspace (max-width: 680px) {
+    main[data-route="mac"] .workspace-facts:has(.workspace-fact[data-tone]) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .workspace-view .flow-event-list > .flow-choice { min-height: 44px; flex-wrap: wrap; gap: 1px 12px; }
+}
+
+/* The design view follows the declared edges. Event history remains a separate log. */
+.workspace-view .flow-console[data-mode="design"] {
+    grid-template-columns: minmax(9rem,.24fr) minmax(0,1fr);
+    gap: 12px;
+}
+.flow-console[data-mode="design"] .flow-work {
+    display: grid; grid-template-columns: minmax(0,1fr) minmax(10rem,.50fr);
+    gap: 12px; align-items: start;
+}
+.flow-console[data-mode="design"] .flow-catalog { padding: 10px; background: var(--surface-muted); border: 0; }
+.flow-catalog > h3 { margin: 2px 6px 8px; font-size: 13px; color: var(--ink-secondary); }
+.flow-console[data-mode="design"] .flow-catalog .flow-choice { border-color: transparent; background: transparent; }
+.flow-console[data-mode="design"] .flow-catalog .flow-choice[aria-pressed="true"] {
+    background: var(--accent-soft); color: var(--accent); box-shadow: inset 3px 0 var(--accent);
+}
+.flow-console[data-mode="design"] .flow-content {
+    padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px;
+    background-color: var(--surface);
+    background-image: radial-gradient(color-mix(in srgb,var(--ink) 12%,transparent) .8px, transparent .8px);
+    background-size: 14px 14px;
+}
+.flow-diagram-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.flow-diagram-heading h3 { margin: 0; font-size: 16px; }
+.flow-diagram-heading small { flex: none; font-variant-numeric: tabular-nums; }
+.flow-console[data-mode="design"] .flow-steps {
+    display: flex; flex-direction: column; align-items: center; gap: 18px;
+    margin: 14px 0 2px; padding: 0; list-style: none;
+}
+.flow-console[data-mode="design"] .flow-steps li {
+    position: relative; width: min(100%, 15rem); padding: 0; border: 0; background: transparent;
+}
+.flow-console[data-mode="design"] .flow-steps li:not(:last-child)::after {
+    display: block; position: absolute; content: ''; left: 50%; right: auto; top: 100%;
+    width: 1px; height: 14px; background: var(--line-strong); transform: none;
+}
+.flow-console[data-mode="design"] .flow-steps li + li::before {
+    position: absolute; content: ''; left: calc(50% - 3px); top: -6px;
+    border: 3px solid transparent; border-top-color: var(--ink-secondary);
+}
+.flow-console[data-mode="design"] .flow-steps .flow-choice {
+    width: 100%; max-width: none; display: flex; justify-content: start; align-items: center; gap: 9px;
+    padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface-raised);
+}
+.flow-node-number {
+    flex: none; display: inline-grid; width: 22px; height: 22px; place-items: center;
+    border-radius: 100%; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-secondary); background: var(--surface-muted);
+}
+.flow-console[data-mode="design"] .flow-steps .flow-choice[aria-pressed="true"] {
+    color: var(--accent); background: var(--accent-soft); border-color: var(--accent); box-shadow: none;
+}
+.flow-steps .flow-choice[aria-pressed="true"] .flow-node-number { color: var(--surface-raised); background: var(--accent); }
+.flow-console[data-mode="design"] .explorer-inspector { padding: 13px; }
+.flow-console[data-mode="design"] .explorer-inspector h3 { margin: 4px 0 13px; }
+.flow-relations { display: grid; gap: 2px; margin: 0; }
+.flow-relations dt { color: var(--ink-secondary); font-size: 12px; }
+.flow-relations dd { margin: 0 0 5px; }
+.workspace-view .flow-relations .flow-neighbor {
+    margin: 0; padding: 4px 0; color: var(--accent); background: none; border: 0; box-shadow: none;
+    white-space: normal; text-align: start;
+}
+@container workspace (max-width: 820px) {
+    .workspace-view .flow-console[data-mode="design"] { grid-template-columns: minmax(0,1fr); }
+    .flow-console[data-mode="design"] .flow-catalog { grid-template-columns: repeat(auto-fit,minmax(min(100%,8rem),1fr)); }
+    .flow-catalog > h3 { grid-column: 1/-1; }
+}
+@container workspace (max-width: 500px) {
+    .flow-console[data-mode="design"] .flow-work { grid-template-columns: minmax(0,1fr); }
+    .flow-console[data-mode="design"] .flow-steps { gap: 13px; }
+    .flow-console[data-mode="design"] .flow-steps li:not(:last-child)::after { height: 10px; }
+    .workspace-view .flow-relations .flow-neighbor { min-height: 44px; }
+    .flow-relations { grid-template-columns: max-content minmax(0,1fr); align-items:center; column-gap:12px; }
+}
+
+/* Read a trace through its events and a claim through its supporting quotation. */
+.flow-content .event-filters { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:7px; }
+.flow-content .event-filters input { flex:1 1 13rem; min-width:0; }
+.workspace-view .event-filters button { margin:0; }
+.inspection-primary { display:grid; gap:4px; padding-bottom:10px; color:var(--ink); }
+.inspection-primary strong, .claim-statement strong { overflow-wrap:anywhere; }
+.claim-statement { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; }
+.claim-statement span { font-size:12px; color:var(--accent); }
+main[data-route="world"] .explorer-inspector > blockquote.source-excerpt,
+.explorer-inspector .source-excerpt {
+    margin:.4rem 0; padding:8px 11px; border-inline-start:2px solid var(--line-strong);
+    color:var(--ink); background:var(--surface-raised); white-space:pre-wrap; max-height:22rem; overflow:auto;
+}
+.workspace-view .model-call { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 14px; padding:9px 0; border-bottom:1px solid var(--line); }
+.model-call > div { flex:1 1 10rem; min-width:0; display:grid; }
+.model-call > p { flex:1 1 100%; margin:0; color:var(--ink-secondary); }
+.model-call .call-status { color:var(--ink-secondary); }
+.workspace-view .download-file { display:flex; align-items:baseline; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid var(--line); }
+.download-file strong { overflow-wrap:anywhere; }
+.download-file small { flex:none; }
+main[data-route="cards"] .card-workspace { grid-template-columns:minmax(0,1fr); }

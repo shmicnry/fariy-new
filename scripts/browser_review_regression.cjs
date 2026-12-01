@@ -16,6 +16,7 @@ const epoch = Date.UTC(2030, 0, 1);
     try {
         const page = await browser.newPage({permissions:['microphone'], serviceWorkers:'block'});
         let loggedIn = true;
+        let unavailableTransfers = false;
         const errors = [];
         page.on('pageerror', error => errors.push(error.message));
         await page.addInitScript(initial => {
@@ -48,6 +49,9 @@ const epoch = Date.UTC(2030, 0, 1);
                 return route.fulfill({path:path.join(web, name)});
             }
             if (pathname === '/v2/stream') return route.fulfill({contentType:'text/event-stream', body:': heartbeat\n\n'});
+            if (pathname === '/v2/devices' && unavailableTransfers) {
+                return route.fulfill({status:503,json:{detail:'service_unavailable'}});
+            }
             if (pathname === '/auth/logout') loggedIn = false;
             const stubs = {
                 '/auth/session':{authenticated:loggedIn,setup_required:false}, '/auth/logout':{},
@@ -89,7 +93,22 @@ const epoch = Date.UTC(2030, 0, 1);
         assert.equal(await page.evaluate(()=>window.reminderCount()),0);
         await page.evaluate(()=>window.advanceDays(121));
         assert.equal((await notices()).length,1);
+        loggedIn = true;
+        unavailableTransfers = true;
+        await page.addInitScript(() => Object.defineProperty(window, 'localStorage', {
+            get() { throw new DOMException('Disabled for this test', 'SecurityError'); }
+        }));
+        await page.goto(base + '/?retry=1#devices');
+        await page.getByRole('heading',{name:'页面加载失败'}).waitFor();
+        unavailableTransfers = false;
+        await page.getByRole('button',{name:'重新加载本页'}).click();
+        await page.locator('#pageFinder').click();
+        await page.getByRole('button',{name:'本页目录'}).click();
+        await page.getByLabel('本页内容').fill('发送文件');
+        await page.getByLabel('本页内容').press('Enter');
+        assert.ok(await page.getByRole('heading',{name:'发送文件'}).evaluate(e=>e===document.activeElement));
+        assert.equal(await page.locator('.page-load-error').count(),0);
         assert.deepEqual(errors,[]);
-        console.log('Passed audio acknowledgements, long reminders and logout timer cleanup.');
+        console.log('Passed audio acknowledgements, long reminders, logout cleanup, storage denial, page retry and keyboard jump.');
     } finally { await browser.close(); }
 })().catch(err=>{console.error(err);process.exitCode=1;});

@@ -1,3 +1,5 @@
+import {linkSection} from './workspace.js';
+
 export const cardTypes = {note: '便笺', todo: '待办', reminder: '提醒', anniversary: '纪念日', approval: '事项确认'};
 
 export function renderCardPreview(ui, card, target, bodyText) {
@@ -34,6 +36,7 @@ export async function renderCardTemplates(ui) {
     grid.append(list, edit, preview);
     p.append(grid);
     let selected;
+    const drafts = new Map();
     const passive = (text, listener) => {
         const b = el('button', text, 'flow-choice');
         b.type = 'button';
@@ -42,6 +45,8 @@ export async function renderCardTemplates(ui) {
     };
     function draw(t) {
         selected = t;
+        const key = t?.id ?? null;
+        const remembered = drafts.get(key);
         list.replaceChildren(passive('新建卡片模板', () => draw(null)));
         if (!templates.length) list.append(el('p', '暂无已保存模板。', 'workspace-empty'));
         for (const template of templates) {
@@ -53,28 +58,33 @@ export async function renderCardTemplates(ui) {
 
         edit.replaceChildren(el('h3', t ? '编辑卡片模板' : '新建卡片模板'));
         const title = controlLabel('模板名称', el('input'), edit, {required: true, maxChars: 160});
-        title.value = t?.title || '';
+        title.value = remembered?.title ?? t?.title ?? '';
         title.dispatchEvent(new Event('input'));
         const type = el('select');
         type.append(...Object.entries(cardTypes).map(([id,name]) => new Option(name, id)));
-        type.value = t?.subtype || 'note';
+        type.value = remembered?.subtype ?? t?.subtype ?? 'note';
         controlLabel('模板类别', type, edit);
         const fields = el('textarea');
-        fields.value = (t?.field_labels || ['内容']).join('\n');
+        fields.value = remembered?.fields ?? (t?.field_labels || ['内容']).join('\n');
         controlLabel('展示字段', fields, edit, {required: true, rows: 3, help: '每行一个字段，最多 6 个，每项最多 60 字。'});
         const enabled = el('input');
         enabled.type = 'checkbox';
-        enabled.checked = t?.enabled ?? true;
+        enabled.checked = remembered?.enabled ?? t?.enabled ?? true;
         const availability = el('label', undefined, 'check');
         availability.append(enabled, el('span', '可在对话中调用'));
         edit.append(availability);
         const draft = () => ({title: title.value.trim(), subtype: type.value,
             field_labels: fields.value.split('\n').map(text => text.trim()).filter(Boolean), enabled: enabled.checked});
         const drawPreview = () => renderCardPreview(ui, draft(), preview);
-        for (const control of [title,type,fields]) control.addEventListener('input', drawPreview);
+        for (const control of [title, type, fields, enabled]) control.addEventListener('input', () => {
+            drafts.set(key, {title: title.value, subtype: type.value, fields: fields.value, enabled: enabled.checked});
+            drawPreview();
+        });
         drawPreview();
 
-        edit.append(button('保存模板', async () => {
+        const actions = el('div', undefined, 'action-strip');
+        edit.append(actions);
+        actions.append(button('保存模板', async () => {
             if (!validateFields(title, fields)) return false;
             const data = draft();
             if (data.field_labels.length > 6 || new Set(data.field_labels).size !== data.field_labels.length
@@ -84,20 +94,29 @@ export async function renderCardTemplates(ui) {
                 fields.setCustomValidity('');
                 return false;
             }
-            const saved = t ? await api('card-templates/' + encodeURIComponent(t.id), 'PUT', {...data, revision:t.revision})
-                : await api('card-templates', 'POST', data);
+            let saved;
+            grid.inert = true;
+            try {
+                saved = t ? await api('card-templates/' + encodeURIComponent(t.id), 'PUT', {...data, revision:t.revision})
+                    : await api('card-templates', 'POST', data);
+            } finally {
+                grid.inert = false;
+            }
+            drafts.delete(key);
             const index = templates.findIndex(item => item.id === saved.id);
             if (index < 0) templates.push(saved);
             else templates[index] = saved;
             draw(saved);
         }));
-        if (t) edit.append(confirmButton('删除模板', '删除卡片模板', '此模板将从对话选择器移除，已创建的卡片保留。', async () => {
+        if (t) actions.append(confirmButton('删除模板', '删除卡片模板', '此模板将从对话选择器移除，已创建的卡片保留。', async () => {
             await api('card-templates/' + encodeURIComponent(t.id) + '?revision=' + t.revision, 'DELETE');
             templates.splice(templates.findIndex(item => item.id === t.id), 1);
+            drafts.delete(key);
             draw(templates[0]);
         }));
     }
     draw(templates[0]);
+    return p;
 }
 
 export async function mountCardComposer(ui, parent, text, progress) {
@@ -109,7 +128,7 @@ export async function mountCardComposer(ui, parent, text, progress) {
     parent.append(box);
     if (!templates.length) {
         const link = el('a', '在卡片管理启用模板');
-        link.href = '#cards';
+        linkSection(link, 'cards', 0);
         box.append(link);
         return;
     }
@@ -135,12 +154,12 @@ export async function mountCardComposer(ui, parent, text, progress) {
             if (current.subtype === 'approval') {
                 await api('approvals', 'POST', {title: current.title, text: content,
                     template_id:current.id, template_revision:current.revision});
-                review.href = '#approvals';
+                linkSection(review, 'approvals', 0);
                 status.textContent = '事项确认已送交待确认队列。';
             } else {
                 await api('cards', 'POST', {title: current.title, text:content, subtype:current.subtype,
                     template_id:current.id, template_revision:current.revision});
-                review.href = '#cards';
+                linkSection(review, 'cards', 1);
                 status.textContent = '卡片已保存。';
             }
             review.hidden = false;

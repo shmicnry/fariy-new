@@ -1,4 +1,4 @@
-import {character, trackMouth} from './workspace.js';
+import {panelPair, character, trackMouth} from './workspace.js';
 import {explain} from './p1.js';
 
 const workStateLabels = {
@@ -42,7 +42,8 @@ export async function renderDuplex(ui) {
     const stale = () => disposed || (location.hash.slice(1) || 'overview') !== 'duplex';
 
     const stagePanel = panel('全双工对话');
-    stagePanel.append(el('p', '直接开口和 Fairy 说话：她边听边想，回应时你随时可以插话打断；短促的附和（比如「嗯」「对」）不会打断她。', 'muted'));
+    const statusRow = el('div', undefined, 'duplex-capabilities');
+    stagePanel.append(statusRow);
     const stage = el('div', undefined, 'duplex-stage');
     stage.dataset.state = 'disconnected';
     const actor = character(ui, {label:'全双工对话'});
@@ -114,17 +115,26 @@ export async function renderDuplex(ui) {
         openDialog('委派后台任务', body, {variant: 'modal', dismissOnBackdrop: false});
         textarea.focus();
     };
-    controls.append(connectBtn, interruptBtn, delegateBtn);
+    controls.append(connectBtn, interruptBtn);
     stagePanel.append(controls);
 
     const transcriptPanel = panel('对话记录');
+    const sessionLog = el('div', undefined, 'duplex-log');
+    transcriptPanel.before(sessionLog);
+    sessionLog.append(transcriptPanel);
+    panelPair(ui, stagePanel, sessionLog).classList.add('duplex-room');
     const scroll = el('div', undefined, 'conversation-scroll duplex-scroll');
+    scroll.tabIndex = 0;
+    scroll.setAttribute('aria-label', '对话记录');
+    const emptyTranscript = el('p', '开始对话后，在这里查看转写和回答。', 'workspace-empty');
+    scroll.append(emptyTranscript);
     transcriptPanel.append(scroll);
     const addBubble = (role, text, tag) => {
         const article = el('article', undefined, 'conversation');
         const p = el('p', text, role === 'user' ? 'user-message' : 'assistant-message');
         article.append(p);
         if (tag) article.append(el('small', tag, 'route-note'));
+        emptyTranscript.remove();
         scroll.append(article);
         scroll.scrollTop = scroll.scrollHeight;
         return p
@@ -146,7 +156,16 @@ export async function renderDuplex(ui) {
         input.focus();
         return false;
     };
-    const sendButton = button('发送', () => sendText());
+    const sendButton = el('button', '发送', 'button button-primary');
+    sendButton.type = 'button';
+    sendButton.onclick = sendText;
+    const syncSessionControls = () => {
+        sendButton.disabled = !connected || !input.value.trim();
+        interruptBtn.disabled = !connected;
+        delegateBtn.disabled = !connected;
+    };
+    input.addEventListener('input', syncSessionControls);
+    syncSessionControls();
     input.addEventListener('keydown', event => {
         if (event.key === 'Enter' && !event.repeat && !event.isComposing && event.keyCode !== 229) {
             event.preventDefault();
@@ -156,10 +175,10 @@ export async function renderDuplex(ui) {
     composer.append(sendButton);
     transcriptPanel.append(composer);
 
-    const worksPanel = panel('后台任务');
-    worksPanel.append(el('p', '委派的任务在后台运行。「已完成」只表示算出了结果，真正播报完并收到播放确认后才会标记「已送达」。', 'muted'));
-    const statusRow = el('div', undefined, 'row');
-    worksPanel.append(statusRow);
+    const worksPanel = panel('后台任务', sessionLog);
+    const worksActions = el('div', undefined, 'duplex-work-actions');
+    worksActions.append(delegateBtn, el('p', '已完成的结果会在空闲时播报，播放回执决定送达状态。', 'muted'));
+    worksPanel.append(worksActions);
     const worksList = el('div', undefined, 'duplex-works');
     worksPanel.append(worksList);
     const renderWorks = () => {
@@ -192,14 +211,13 @@ export async function renderDuplex(ui) {
             works.clear();
             for (const work of list) works.set(work.id, work);
             renderWorks();
-        } catch { /* 保留上一次快照 */ }
+        } catch {
+            if (!worksSnapshot) worksList.replaceChildren(el('p', '暂时无法读取后台任务。', 'route-note'));
+        }
     };
     try {
         const status = await api('duplex/status');
         statusRow.append(
-            el('span', '全双工', 'tag'),
-            el('span', '支持打断', 'tag'),
-            el('span', '附和忽略', 'tag'),
             el('span', status.voice?.local_asr ? '本地识别可用' : '本地识别未配置', 'tag'),
             el('span', status.voice?.local_tts ? '本地合成可用' : '本地合成不可用', 'tag')
         );
@@ -292,6 +310,7 @@ export async function renderDuplex(ui) {
             case 'ready':
                 connected = true;
                 ready = true;
+                syncSessionControls();
                 setOrb(msg.state || 'idle');
                 connectBtn.disabled = false;
                 connectBtn.textContent = '结束对话';
@@ -448,6 +467,7 @@ export async function renderDuplex(ui) {
     function teardown(reason, tone = 'success') {
         connected = false;
         ready = false;
+        syncSessionControls();
         clearInterval(worksTimer);
         worksTimer = null;
         stopMic();

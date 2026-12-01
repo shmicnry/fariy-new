@@ -1,3 +1,5 @@
+import {panelPair, sectionNav} from './workspace.js';
+
 const evolutionSample = {
     name: '回答约束实验',
     baseline: 'baseline',
@@ -127,8 +129,9 @@ export async function renderAutonomy(ui) {
             await ui.refresh();
         })
     );
-    for (const candidate of await api('autonomy/candidates')) {
-        if (candidate.status !== 'proposed') continue;
+    const candidates = (await api('autonomy/candidates')).filter(candidate => candidate.status === 'proposed');
+    if (!candidates.length) queue.append(el('p', '暂无待处理候选。', 'workspace-empty'));
+    for (const candidate of candidates) {
         const row = el('article', undefined, 'memory-row autonomy-card');
         row.append(
             el('h3', candidate.title),
@@ -245,6 +248,8 @@ export async function renderAutonomy(ui) {
 
     const lab = panel('隔离进化实验');
     autonomy.before(lab);
+    const goalWorkspace = panelPair(ui, goalsPanel, queue);
+    goalWorkspace.classList.add('task-sequence');
     lab.append(el('p', '固定用例由所有者提供，候选输出只在记录中比较。评分器不可被候选修改，实验通过也不会自动部署运行版本。', 'muted'));
     const currentRelease = await api('evolution/release');
     lab.append(el('p', currentRelease
@@ -257,11 +262,16 @@ export async function renderAutonomy(ui) {
         superseded: '已被新发布替代',
         rolled_back: '已回退',
     };
+    const experiments = (await api('evolution/experiments')).reverse();
+    const authoring = el('details', undefined, 'record-disclosure experiment-authoring');
+    authoring.append(el('summary', '编辑评测用例'));
+    authoring.open = !experiments.length;
+    lab.append(authoring);
     const experimentInput = el('textarea');
     experimentInput.value = JSON.stringify(evolutionSample, null, 2);
     experimentInput.classList.add('code-field');
-    controlLabel('评测用例与候选输出（JSON）', experimentInput, lab, {rows: 9, help: '编辑示例 JSON 后可运行隔离评测。'});
-    lab.append(button('运行隔离评测', async () => {
+    controlLabel('评测用例与候选输出（JSON）', experimentInput, authoring, {rows: 9, help: '编辑示例 JSON 后可运行隔离评测。'});
+    authoring.append(button('运行隔离评测', async () => {
         let body;
         try {
             body = JSON.parse(experimentInput.value);
@@ -271,25 +281,40 @@ export async function renderAutonomy(ui) {
         await api('evolution/experiments', 'POST', body);
         await ui.refresh();
     }));
-    for (const experiment of (await api('evolution/experiments')).reverse()) {
+    for (const experiment of experiments) {
         const row = el('article', undefined, 'memory-row evolution-card');
-        row.append(
-            el('h3', experiment.name),
-            el('p', '基准 ' + experiment.baseline + '：' + experiment.baseline_score.toFixed(2)),
-            el('p', '推荐 ' + experiment.winner + '：' + experiment.winner_score.toFixed(2)),
-            el('small', (releaseStatusLabels[experiment.status] || experiment.status) + ' · ' + experiment.recommendation + ' · 运行版本未改变'),
-        );
-        const contrastRow = el('div', undefined, 'contrast-row');
-        for (const [name, contrast] of Object.entries(experiment.contrasts || {})) {
-            const gained = (contrast.gained || []).length;
-            const regressed = (contrast.regressed || []).length;
-            contrastRow.append(el('span', name + ' · 新增通过 ' + gained, 'tag'));
-            if (regressed) {
-                contrastRow.append(el('span', name + ' · 回退 ' + regressed, 'tag tag-warning'));
-            }
+        const head = el('div', undefined, 'record-head');
+        head.append(el('h3', experiment.name), el('span', releaseStatusLabels[experiment.status] || experiment.status, 'workspace-badge'));
+        const scores = el('dl', undefined, 'experiment-scores');
+        for (const [label, value] of [
+            ['基准 · ' + experiment.baseline, experiment.baseline_score],
+            ['推荐 · ' + experiment.winner, experiment.winner_score],
+        ]) {
+            const item = el('div');
+            item.append(el('dt', label), el('dd', value.toFixed(2)));
+            scores.append(item);
         }
-        if (contrastRow.children.length) {
-            row.append(contrastRow);
+        const recommendation = {review_candidate:'待复核候选', keep_baseline:'保留基准'}[experiment.recommendation] || experiment.recommendation;
+        row.append(head, scores, el('small', recommendation + ' · 运行版本未改变', 'muted'));
+        const comparisons = Object.entries(experiment.contrasts || {});
+        if (comparisons.length) {
+            const table = el('table', undefined, 'experiment-contrasts');
+            table.append(el('caption', '候选对照'));
+            const tr = table.createTHead().insertRow();
+            for (const name of ['候选', '新增通过', '回退']) {
+                const th = el('th', name);
+                th.scope = 'col';
+                tr.append(th);
+            }
+            const body = table.createTBody();
+            for (const [name, contrast] of comparisons) {
+                const line = body.insertRow();
+                const th = el('th', name);
+                th.scope = 'row';
+                const regressed = (contrast.regressed || []).length;
+                line.append(th, el('td', String((contrast.gained || []).length)), el('td', String(regressed), regressed ? 'regressed' : ''));
+            }
+            row.append(table);
         }
         if (experiment.compose_suggestion) {
             const suggestion = experiment.compose_suggestion;
@@ -353,4 +378,7 @@ export async function renderAutonomy(ui) {
         }
         lessons.append(row);
     }
+    sectionNav(ui, 'evolution', [
+        ['实验评测', lab, experiments.length], ['执行与候选', goalWorkspace], ['运行预算', autonomy], ['经验账本', lessons, lessonRows.length]
+    ]);
 }

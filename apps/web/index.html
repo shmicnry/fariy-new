@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="page-type" content="software">
   <meta name="site-kind" content="software">
-  <meta name="theme-color" content="#245ace">
+  <meta name="theme-color" content="#116e64">
   <meta name="color-scheme" content="light dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -16,6 +16,10 @@
   <link rel="stylesheet" href="/assets/style.css">
   <link rel="stylesheet" href="/assets/workspace.css">
   <link rel="stylesheet" href="/assets/console.css">
+  <link rel="stylesheet" href="/assets/admin-pages.css">
+  <link rel="stylesheet" href="/assets/companion-pages.css">
+  <link rel="stylesheet" href="/assets/activity-chart.css">
+  <link rel="stylesheet" href="/assets/cognition-pages.css">
   <title>Fairy 服务管理后台</title>
 </head>
 <body>
@@ -27,7 +31,7 @@
         <span class="access-context">服务管理后台</span>
       </div>
       <div class="access-form">
-        <h1 id="accessTitle">登录</h1>
+        <h1 id="accessTitle">登录 Fairy</h1>
         <form id="login" hidden>
           <label>
             <span>密码</span>
@@ -35,14 +39,15 @@
           </label>
           <button id="signIn" class="button button-primary">登录</button>
         </form>
-        <p id="accessError" role="status">正在检查本机服务…</p>
+        <p id="accessError" role="status">正在载入登录页面。若页面没有打开，请重新连接。</p>
+        <a id="accessRetry" href="/?reconnect=1">重新连接</a>
       </div>
     </div>
   </section>
   <aside class="sidebar">
     <div class="sidebar-identity">
       <img class="sidebar-brand" src="/assets/fairy-icon.svg" width="38" height="38" alt="">
-      <div><h1>Fairy</h1><p>服务管理后台</p></div>
+      <div><strong class="brand-name">Fairy</strong><p>服务管理后台</p></div>
     </div>
     <div class="sidebar-scroll">
       <nav id="nav" aria-label="Fairy 管理导航"></nav>
@@ -60,15 +65,15 @@
     tabindex="0"
   ></div>
   <main>
-    <header>
-      <div class="page-heading">
-        <p id="pageGroup" class="page-group">概览与运行</p>
-        <h1 id="title">运行总览</h1>
-        <p id="status">未连接</p>
-      </div>
+    <header class="workspace-header">
+      <nav class="workspace-path" aria-label="页面位置">
+        <a href="#overview">Fairy 工作台</a>
+        <span aria-hidden="true">/</span>
+        <span id="pageGroup" class="page-group">概览与运行</span>
+      </nav>
       <div class="header-actions">
         <button id="pageFinder" class="button button-secondary" type="button" aria-haspopup="dialog">
-          <span class="finder-title">查找页面</span>
+          <span class="finder-title">查找页面</span><kbd id="finderShortcut" aria-hidden="true"></kbd>
           <span class="finder-compact-title">页面菜单</span>
         </button>
         <button id="notificationButton" class="icon-button notification-button" type="button" aria-label="打开通知中心" title="通知中心">
@@ -77,13 +82,17 @@
         </button>
         <button id="logout" class="button button-secondary" type="button">退出登录</button>
       </div>
+      <div class="page-heading">
+        <h1 id="title">运行总览</h1>
+        <p id="status">未连接</p>
+      </div>
     </header>
     <section id="syncNotice" class="sync-notice" hidden role="status">
       <span id="syncNoticeText">当前页面有新的后台更新。</span>
       <button id="syncRefresh" class="button button-secondary" type="button">刷新页面</button>
     </section>
-    <section id="content" aria-live="polite"></section>
     <p id="error" role="alert"></p>
+    <section id="content" aria-live="polite"></section>
   </main>
   <dialog id="detailDialog" class="detail-dialog" aria-labelledby="dialogTitle">
     <div class="dialog-surface continuous-surface">

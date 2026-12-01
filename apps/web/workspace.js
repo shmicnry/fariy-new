@@ -1,3 +1,5 @@
+import {createActivityChart} from './activity-chart.js';
+
 const designs = [
     ['公开文档阅读', ['登记来源', '检查可访问性', '提取原文', '分段阅读', '等待评阅']],
     ['练习与测验', ['选用题目', '校验训练来源', '提交答案', '评阅证据', '记录结论']],
@@ -14,6 +16,80 @@ function link(ui, title, route, variant = 'secondary') {
     return a;
 }
 
+// Preserve the selected task across data refreshes without rebuilding its forms on tab changes.
+const selectedSections = new Map();
+
+export function linkSection(anchor, route, index) {
+    anchor.href = '#' + route;
+    anchor.onclick = event => {
+        if (!event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+            selectedSections.set(route, index);
+        }
+    };
+}
+
+export function sectionNav(ui, key, sections, initial = 0) {
+    const nav = ui.el('div', undefined, 'section-nav');
+    nav.setAttribute('role', 'group');
+    nav.setAttribute('aria-label', '切换工作区');
+    const select = index => {
+        selectedSections.set(key, index);
+        const entry = history.state?.fairySection;
+        if (ui.view.isConnected && (entry?.key !== key || entry.index !== index)) {
+            try {
+                history.replaceState({...history.state, fairySection: {key, index}}, '');
+            } catch { /* The section still works in restricted embedded previews. */ }
+        }
+        sections.forEach(([, content], i) => {
+            content.hidden = i !== index;
+            nav.children[i].setAttribute('aria-pressed', String(i === index));
+        });
+    };
+    sections.forEach(([label, content, count], index) => {
+        const button = ui.el('button', label);
+        button.type = 'button';
+        content.id = key + '-section-' + index;
+        button.setAttribute('aria-controls', content.id);
+        if (count != null) button.append(ui.el('span', String(count), 'section-count'));
+        button.addEventListener('click', () => select(index));
+        nav.append(button);
+    });
+    nav.addEventListener('keydown', event => {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        const index = [...nav.children].indexOf(event.target);
+        if (index < 0) return;
+        const last = sections.length - 1;
+        const next = {ArrowLeft: (index + last) % sections.length,
+            ArrowRight: (index + 1) % sections.length, Home: 0, End: last}[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        select(next);
+        nav.children[next].focus();
+    });
+    sections[0][1].before(nav);
+    const saved = history.state?.fairySection;
+    const remembered = saved?.key === key && Number.isInteger(saved.index) && sections[saved.index]
+        ? saved.index : selectedSections.get(key);
+    select(remembered ?? initial);
+    return select;
+}
+
+export function foldPanel(ui, panel) {
+    const disclosure = ui.el('details', undefined, 'panel task-disclosure');
+    const summary = ui.el('summary');
+    panel.before(disclosure);
+    summary.append(panel.querySelector(':scope > h2'));
+    disclosure.append(summary, panel);
+    return disclosure;
+}
+
+export function panelPair(ui, first, second) {
+    const pair = ui.el('div', undefined, 'panel-pair');
+    first.before(pair);
+    pair.append(first, second);
+    return pair;
+}
+
 export function fact(ui, label, value, tone) {
     const block = ui.el('div', undefined, 'workspace-fact');
     if (tone) block.dataset.tone = tone;
@@ -27,6 +103,42 @@ export function facts(ui, entries) {
     return row;
 }
 
+// The ring summarizes the whole collection. Its legend shares the list's state filter.
+export function distribution(ui, title, select, states) {
+    const box = ui.el('section', undefined, 'distribution');
+    box.setAttribute('aria-label', title);
+    const total = states.reduce((sum, state) => sum + state.count, 0);
+    const ring = ui.el('div', undefined, 'distribution-ring');
+    const center = ui.el('div');
+    center.append(ui.el('strong', String(total)), ui.el('small', title));
+    ring.append(center);
+    let end = 0;
+    const stops = states.map(({count}, index) => {
+        const start = end;
+        end += total ? count / total * 100 : 0;
+        return 'var(--series-' + index + ') ' + start + '% ' + end + '%';
+    });
+    if (total) ring.style.backgroundImage = 'conic-gradient(' + stops.join(',') + ')';
+    const legend = ui.el('div', undefined, 'distribution-legend');
+    const all = select.options[0].value;
+    states.forEach(({label, value, count}, index) => {
+        const item = ui.el('button');
+        item.type = 'button';
+        item.style.setProperty('--series-color', 'var(--series-' + index + ')');
+        item.append(ui.el('span', label), ui.el('strong', String(count)));
+        const sync = () => item.setAttribute('aria-pressed', String(select.value === value));
+        select.addEventListener('change', sync);
+        sync();
+        item.onclick = () => {
+            select.value = select.value === value ? all : value;
+            select.dispatchEvent(new Event('change', {bubbles:true}));
+        };
+        legend.append(item);
+    });
+    box.append(ring, legend);
+    return box;
+}
+
 export function recordTitle(ui, title) {
     const file = title.match(/^(.*)(\.(?:txt|md|pdf|docx|png|jpe?g|heic|tiff))$/i);
     const stem = file && Array.from(file[1]);
@@ -37,7 +149,7 @@ export function recordTitle(ui, title) {
     return heading;
 }
 
-export function character(ui, mood) {
+export function character(ui, mood, preferPortrait = false) {
     const stage = ui.el('div', undefined, 'character-stage');
     const figure = ui.el('button', undefined, 'character-figure');
     figure.type = 'button';
@@ -63,13 +175,31 @@ export function character(ui, mood) {
     figure.append(body);
     const profile = ui.el('div', undefined, 'character-profile');
     profile.append(ui.el('strong', 'Fairy'), ui.el('span', mood?.label || '状态暂不可用', 'workspace-badge'));
-    const feedback = ui.el('p', '待命', 'character-greeting');
+    const feedback = ui.el('p', '', 'character-greeting');
     feedback.setAttribute('role', 'status');
+    if (ui.capabilities?.identity_portrait) {
+        const photo = ui.el('img', undefined, 'identity-photo');
+        photo.src = '/v2/identity/portrait';
+        photo.alt = 'Fairy 原肖像';
+        photo.draggable = false;
+        body.append(photo);
+        const toggle = ui.el('button', undefined, 'button button-secondary');
+        toggle.type = 'button';
+        let showPhoto = preferPortrait;
+        const draw = () => {
+            stage.classList.toggle('portrait-view', showPhoto);
+            toggle.textContent = showPhoto ? '切换全身形象' : '查看原肖像';
+        };
+        toggle.onclick = () => { showPhoto = !showPhoto; draw(); };
+        photo.addEventListener('error', () => { showPhoto = false; draw(); toggle.remove(); });
+        profile.append(toggle);
+        draw();
+    }
     stage.append(profile, figure, feedback);
 
     const reduced = matchMedia('(prefers-reduced-motion: reduce)');
     const states = {
-        idle: '待命', listening: '正在听你说', transcribing: '正在转写',
+        idle: '', listening: '正在听你说', transcribing: '正在转写',
         thinking: '正在思考', speaking: '正在说话',
     };
     let state = 'idle';
@@ -243,34 +373,42 @@ function details(ui, heading, entries, json) {
     ui.openDialog(heading, body, {variant: 'drawer'});
 }
 
-export async function renderOverview(ui, mountConversation) {
+export async function renderOverview(ui) {
     const {api, el, panel} = ui;
     const [capability, backup] = await Promise.allSettled([
         api('capabilities'), api('maintenance/backup/status'),
     ]);
-    const p = panel('Fairy 与运行状态');
+    const p = panel('当前工作');
+    const heading = p.querySelector('h2');
     p.classList.add('overview-stage');
     const layout = el('div', undefined, 'overview-console');
     const summary = el('div', undefined, 'overview-summary');
     const actor = character(ui);
     const current = el('section', undefined, 'overview-current');
-    const connection = el('div');
-    summary.append(current, connection);
+    const connection = el('div', undefined, 'overview-readings');
+    summary.append(heading, current);
     const actions = el('div', undefined, 'button-row');
-    actions.append(link(ui, '完整对话记录', 'chat'), link(ui, '全双工对话', 'duplex'), link(ui, '查看任务与预算', 'evolution'));
+    const talk = link(ui, '文字对话', 'chat', 'primary');
+    const approvals = link(ui, '待确认事项', 'approvals', 'primary');
+    approvals.hidden = true;
+    actions.append(approvals, talk, link(ui, '语音对话', 'duplex'), link(ui, '任务与预算', 'evolution'));
     summary.append(actions);
     const apiDetail = el('details', undefined, 'record-disclosure');
     const endpoint = (location.origin === 'null' ? '' : location.origin) + '/v2/turns';
     apiDetail.append(el('summary', '服务及对话接口'), el('code', 'POST ' + endpoint));
     if (navigator.clipboard?.writeText) apiDetail.append(ui.button('复制接口地址', () => navigator.clipboard.writeText(endpoint), 'secondary'));
-    summary.append(apiDetail);
+    apiDetail.classList.add('overview-endpoint');
     const left = el('div', undefined, 'overview-character-column');
-    const right = el('div', undefined, 'overview-conversation-column');
     left.append(actor, summary);
-    layout.append(left, right);
-    p.append(layout);
-
-    const queue = panel('任务活动');
+    layout.classList.add('overview-brief');
+    layout.append(left, connection);
+    p.append(layout, apiDetail);
+    const activity = el('div', undefined, 'overview-activity');
+    const chart = createActivityChart(ui);
+    chart.element.classList.add('panel');
+    ui.view.append(activity);
+    const queue = panel('任务活动', activity);
+    activity.prepend(chart.element);
     const filters = el('div', undefined, 'button-row activity-filters');
     const list = el('div', undefined, 'workspace-list');
     const updated = el('p', '', 'muted');
@@ -282,7 +420,7 @@ export async function renderOverview(ui, mountConversation) {
     ];
     let selection;
     let jobs = null;
-    let goals = [];
+    let goals = null;
     let mood;
     let courses = new Map();
     let worker;
@@ -292,20 +430,36 @@ export async function renderOverview(ui, mountConversation) {
     const filterButtons = categories.map(([id, title]) => {
         const button = el('button', title, 'flow-choice');
         button.type = 'button';
-        button.onclick = () => { selection = id; draw(); };
+        button.onclick = () => { selection = id; visibleLimit = 8; draw(); };
         filters.append(button);
         return button;
     });
     filters.append(ui.button('刷新任务', refreshActivity, 'secondary'));
-    queue.append(filters, updated, list);
+    let visibleLimit = 8;
+    const more = el('button', '', 'button button-secondary');
+    more.type = 'button';
+    more.hidden = true;
+    more.onclick = () => { visibleLimit += 8; draw(); };
+    queue.append(filters, updated, list, more);
     function draw() {
-        const grouped = [...(jobs || []).map(record => ({record, goal:false})), ...goals.map(record => ({record, goal:true}))];
+        const grouped = [...(jobs || []).map(record => ({record, goal:false})), ...(goals || []).map(record => ({record, goal:true}))];
         const working = grouped.filter(item => categories[0][2](item.record.status));
         if (!selection) selection = working.length ? 'working' : grouped.some(item => categories[1][2](item.record.status)) ? 'waiting' : 'done';
-        current.replaceChildren(el('h3', '当前工作'));
-        if (mood?.reasons?.length) current.append(el('p', mood.reasons.join('。'), 'overview-reason'));
-        for (const {record} of working.slice(0, 3)) current.append(el('strong', jobName(record)));
-        if (mood?.signals?.pending_approvals) current.append(link(ui, '处理待确认事项', 'approvals'));
+        const lead = working[0];
+        const name = lead ? jobName(lead.record)
+            : jobs && goals ? 'Fairy 正在待命' : '暂时无法确认当前任务';
+        const title = el('h3', name);
+        current.replaceChildren(title);
+        if (lead) {
+            const other = working.length > 1 ? ' · 另有 ' + (working.length - 1) + ' 项进行中' : '';
+            current.append(el('p', (lead.goal ? '自主目标' : '后台任务') + ' · 执行中' + other, 'overview-reason'));
+        } else if (mood?.reasons?.length) {
+            current.append(el('p', mood.reasons.join('。'), 'overview-reason'));
+        }
+        const pending = mood?.signals?.pending_approvals || 0;
+        approvals.hidden = !pending;
+        approvals.textContent = '待确认事项 · ' + pending;
+        talk.className = 'button button-' + (pending ? 'secondary' : 'primary');
         actor.querySelector('.character-profile .workspace-badge').textContent = mood?.label || '状态暂不可用';
         connection.replaceChildren(facts(ui, [
             ['本机对话', capability.status === 'rejected' ? '暂不可用' : capability.value.text_model ? '模型已配置' : '待配置'],
@@ -322,8 +476,11 @@ export async function renderOverview(ui, mountConversation) {
         const focused = list.contains(document.activeElement);
         list.replaceChildren();
         const matching = visible[categories.findIndex(([id]) => id === selection)];
+        const remaining = Math.max(0, matching.length - visibleLimit);
+        more.hidden = remaining === 0;
+        more.textContent = '再显示 ' + Math.min(8, remaining) + ' 项';
         if (!matching.length) list.append(el('p', '这一分类暂无任务。', 'workspace-empty'));
-        for (const {record, goal} of matching.sort((a,b) => String(b.record.created_at || '').localeCompare(String(a.record.created_at || ''))).slice(0, 8)) {
+        for (const {record, goal} of matching.sort((a,b) => String(b.record.created_at || '').localeCompare(String(a.record.created_at || ''))).slice(0, visibleLimit)) {
             const row = el('div', undefined, 'workspace-record activity-row');
             const name = el('div', undefined, 'activity-name');
             name.append(el('strong', jobName(record)), el('small', goal ? '自主目标' : '后台队列', 'muted'));
@@ -353,6 +510,7 @@ export async function renderOverview(ui, mountConversation) {
         ]);
         if (!queue.isConnected || stampRequest !== request) return false;
         if (newJobs.status === 'fulfilled') jobs = newJobs.value;
+        chart.update(jobs, {stale: newJobs.status === 'rejected'});
         if (newGoals.status === 'fulfilled') goals = newGoals.value;
         if (newMood.status === 'fulfilled') mood = newMood.value;
         if (newCourses.status === 'fulfilled') courses = new Map(newCourses.value.map(course => [course.id, course]));
@@ -365,9 +523,7 @@ export async function renderOverview(ui, mountConversation) {
         return false;
     }
     await refreshActivity();
-    const controller = await mountConversation(right, actor);
     return {
-        ...controller,
         onOverviewEvent(event, meta) {
             if (!meta?.routes.includes('overview') && event.type !== 'learning.chunk_read') return false;
             clearTimeout(refreshTimer);
@@ -376,7 +532,6 @@ export async function renderOverview(ui, mountConversation) {
         },
         dispose() {
             clearTimeout(refreshTimer);
-            controller.dispose();
         },
     };
 }
@@ -392,9 +547,13 @@ export async function renderFlows(ui) {
     const display = el('div');
     const inspector = el('aside', undefined, 'explorer-inspector');
     inspector.setAttribute('aria-live', 'polite');
-    work.append(controls, display, inspector);
+    controls.classList.add('flow-modes');
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', '流程视图');
+    display.classList.add('flow-content');
+    work.append(display, inspector);
     grid.append(catalog, work);
-    p.append(grid);
+    p.append(controls, grid);
 
     const select = (text, handler, css = 'flow-choice') => {
         const node = el('button', text, css);
@@ -403,29 +562,58 @@ export async function renderFlows(ui) {
         return node;
     };
     let picked = 0;
-    let mode = 'activity';
+    let mode = 'design';
     const runButton = select('运行轨迹', () => setMode('activity'));
     const designButton = select('设计图', () => setMode('design'));
-    controls.append(runButton, designButton);
+    controls.append(designButton, runButton);
     const routes = designs.map(([name], index) => select(name, () => {
         picked = index;
         setMode('design');
     }));
-    catalog.append(...routes);
+    catalog.append(el('h3', '流程目录'), ...routes);
 
-    const stepDescriptions = ['输入与前置条件', '检查与准备', '主要处理', '结果确认', '收尾'];
+    const selectedSteps = new Map();
     function drawDesign() {
         const [title, steps] = designs[picked];
         const list = el('ol', undefined, 'flow-steps');
-        display.replaceChildren(el('h3', title), list);
-        for (const [index, step] of steps.entries()) {
+        list.setAttribute('aria-label', title + '的步骤');
+        const heading = el('div', undefined, 'flow-diagram-heading');
+        heading.append(el('h3', title), el('small', steps.length + ' 步', 'muted'));
+        display.replaceChildren(heading, list);
+        const nodes = [];
+        const chooseStep = (index, moveFocus = false) => {
+            selectedSteps.set(picked, index);
+            nodes.forEach((node, i) => node.setAttribute('aria-pressed', String(i === index)));
+            const neighbors = el('dl', undefined, 'flow-relations');
+            for (const [name, adjacent] of [['上一步', index - 1], ['下一步', index + 1]]) {
+                if (adjacent < 0 || adjacent >= steps.length) continue;
+                const value = el('dd');
+                value.append(select(steps[adjacent], () => chooseStep(adjacent, true), 'flow-neighbor'));
+                neighbors.append(el('dt', name), value);
+            }
+            inspector.replaceChildren(el('small', '设计节点 · ' + (index + 1) + ' / ' + steps.length, 'muted'),
+                el('h3', steps[index]), neighbors);
+            if (moveFocus) nodes[index].focus();
+        };
+        steps.forEach((step, index) => {
             const item = el('li');
-            item.append(select(step, () => {
-                inspector.replaceChildren(el('h3', step), el('p', '第 ' + (index + 1) + ' 步 · ' + stepDescriptions[index]), el('p', '流程设计定义', 'muted'));
-            }));
+            const node = select(step, () => chooseStep(index));
+            const number = el('span', String(index + 1), 'flow-node-number');
+            number.setAttribute('aria-hidden', 'true');
+            node.prepend(number);
+            node.addEventListener('keydown', event => {
+                if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+                const next = {ArrowDown: Math.min(index + 1, steps.length - 1),
+                    ArrowUp: Math.max(index - 1, 0), Home: 0, End: steps.length - 1}[event.key];
+                if (next === undefined) return;
+                event.preventDefault();
+                chooseStep(next, true);
+            });
+            nodes.push(node);
+            item.append(node);
             list.append(item);
-        }
-        inspector.replaceChildren(el('h3', '设计节点'), el('p', '选择步骤查看它在流程中的位置。', 'muted'));
+        });
+        chooseStep(selectedSteps.get(picked) ?? 0);
     }
 
     const tail = await api('events/head').catch(() => null);
@@ -435,7 +623,18 @@ export async function renderFlows(ui) {
     search.placeholder = '事件类型、序号或轨迹 ID';
     search.setAttribute('aria-label', '搜索运行事件');
     const list = el('div', undefined, 'flow-event-list');
+    const traceOf = event => event.trace_id || event.payload?.trace_id;
+    let trace = '';
+    let activeSeq;
+    const resetTrace = select('清除轨迹筛选', () => {
+        trace = '';
+        drawRuns();
+        search.focus();
+    });
+    const filterBar = el('div', undefined, 'event-filters');
+    filterBar.append(search, resetTrace);
     const showEvent = event => {
+        activeSeq = event.seq;
         const {payload = {}} = event;
         for (const entry of list.children) entry.setAttribute('aria-pressed', String(entry.dataset.seq === String(event.seq)));
         inspector.replaceChildren(el('h3', eventLabel(event)), facts(ui, [
@@ -443,6 +642,16 @@ export async function renderFlows(ui) {
             ['发生时间', stamp(event.created_at)],
             ['轨迹 ID', event.trace_id || payload.trace_id || '当前事件未关联轨迹'],
         ]));
+        const eventTrace = traceOf(event);
+        if (eventTrace && !trace) {
+            const relatedCount = events.filter(item => traceOf(item) === eventTrace).length;
+            if (relatedCount > 1) inspector.append(select('查看同轨迹事件 · ' + relatedCount, () => {
+                trace = eventTrace;
+                search.value = '';
+                drawRuns();
+                resetTrace.focus();
+            }));
+        }
         const duration = payload.duration_ms ?? payload.elapsed_ms;
         if (Number.isFinite(duration)) inspector.append(el('p', '耗时 ' + duration + ' ms', 'muted'));
         if (payload.error) inspector.append(el('p', '错误 · ' + String(payload.error), 'route-note'));
@@ -452,8 +661,9 @@ export async function renderFlows(ui) {
     };
     const drawRuns = () => {
         const term = search.value.trim().toLocaleLowerCase();
-        const match = events.filter(event => [event.type,event.seq,event.trace_id || event.payload?.trace_id]
-            .some(value => String(value ?? '').toLocaleLowerCase().includes(term)));
+        resetTrace.hidden = !trace;
+        const match = events.filter(event => (!trace || traceOf(event) === trace)
+            && [event.type,event.seq,traceOf(event)].some(value => String(value ?? '').toLocaleLowerCase().includes(term)));
         list.replaceChildren();
         for (const event of match) {
             const row = select(eventLabel(event), () => showEvent(event), 'flow-choice');
@@ -461,18 +671,20 @@ export async function renderFlows(ui) {
             row.append(el('small', '#' + event.seq + ' · ' + stamp(event.created_at), 'muted'));
             list.append(row);
         }
-        if (match.length) showEvent(match[0]);
+        if (match.length) showEvent(match.find(item => item.seq === activeSeq) || match[0]);
         else inspector.replaceChildren(el('h3', '运行详情'), el('p', tail === null ? '无法读取运行事件。' : term ? '没有匹配的事件。' : '暂无运行事件。', 'muted'));
     };
     search.addEventListener('input', drawRuns);
     function setMode(next) {
         mode = next;
+        grid.dataset.mode = mode;
+        catalog.hidden = mode !== 'design';
         designButton.setAttribute('aria-pressed', String(mode === 'design'));
         runButton.setAttribute('aria-pressed', String(mode === 'activity'));
         routes.forEach((route, index) => route.setAttribute('aria-pressed', String(mode === 'design' && index === picked)));
         if (mode === 'design') drawDesign();
         else {
-            display.replaceChildren(search, list);
+            display.replaceChildren(filterBar, list);
             drawRuns();
         }
     }

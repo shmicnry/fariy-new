@@ -1,0 +1,238 @@
+.collection-desk { display: grid; gap: clamp(14px,2vw,24px); align-items: start; }
+.collection-tools, .collection-results { min-width: 0; }
+.collection-results .collection-title {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+    margin: 0 0 12px; padding-bottom: 9px; border-bottom: 1px solid var(--line);
+    color: var(--ink); font-size: 16px;
+}
+.collection-title small { font-size: 12px; font-variant-numeric: tabular-nums; font-weight: 500; }
+.collection-desk .course-detail-title { margin: 18px 0 6px; font-size: 14px; color: var(--ink-secondary); }
+.collection-desk .course-section h3 { margin-block: 8px; font-size: 13px; }
+.collection-desk .course-section + .course-section { margin-top: 16px; }
+.skill-permissions { padding-inline-start: 20px; margin: 4px 0 8px; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.memory-detail .memory-body h3 { line-height: 1.6; margin-top: 12px; font-size: clamp(16px,1.45vw,21px); }
+.memory-catalog button small { display: block; margin-top: 3px; font-size: 11px; }
+.memory-evidence { margin-block: 14px; padding: 12px 15px; border-inline-start: 3px solid var(--series-0); background: var(--surface-muted); }
+.memory-evidence h4 { margin: 0 0 7px; font-size: 13px; color: var(--ink-secondary); }
+.memory-meta, .memory-hit, .exam-sequence-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.memory-meta { justify-content: start; }
+.memory-hit, .exam-sequence-item { padding: 9px 0; border-bottom: 1px solid var(--line); }
+.memory-hit p { flex: 1 1 16rem; margin: 0; }
+.exam-sequence:empty { display: none; }
+.exam-sequence { padding: 12px 16px; margin-block: 14px; border-radius: 10px; background: var(--surface-muted); }
+.exam-sequence h3 { margin: 0; font-size: 14px; }
+.exam-sequence-item:last-child { border-bottom: 0; }
+.exam-sequence-item > div { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.exam-sequence-item small { display: block; }
+.exam-generator { padding: 12px 14px; background: var(--surface-muted); border-radius: 10px; }
+.exam-generator > summary { cursor: pointer; font-weight: 650; color: var(--ink); }
+.exam-generator + h3 { margin-top: 18px; }
+.exam-draft-review blockquote { border-inline-start: 3px solid var(--series-0); padding-inline-start: 12px; color: var(--ink-secondary); }
+.workspace-view .exam-result {
+    display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 6px 12px;
+    border-bottom: 1px solid var(--line); padding-block: 12px;
+}
+.exam-result h3 { margin: 0; font-size: 15px; }
+.exam-result > strong { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.exam-result > :is(progress, .route-note, button) { grid-column: 1 / -1; justify-self: start; }
+@container workspace (min-width: 770px) {
+    .collection-desk { grid-template-columns: minmax(176px,.26fr) minmax(0,1fr); }
+    .workspace-view .collection-tools {
+        padding: 14px; border-radius: 12px; background: var(--surface-muted);
+    }
+    .workspace-view .collection-tools .distribution {
+        display: grid; justify-items: center; gap: 12px; padding: 0 0 11px; margin: 0 0 13px;
+        border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent;
+    }
+    .collection-tools .distribution-legend { width: 100%; grid-auto-flow: row; grid-template-columns: 1fr; gap: 2px; }
+    .workspace-view .collection-tools .distribution-legend button {
+        display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 32px; padding: 4px 7px;
+    }
+    .collection-tools .distribution-legend strong { font-size: 15px; }
+    .collection-tools .workspace-controls { display: grid; grid-template-columns: minmax(0,1fr); gap: 9px; margin: 0; }
+    .workspace-view .collection-tools .workspace-controls > * { width: 100%; max-width: none; }
+    .workspace-view .collection-tools .workspace-controls > button { margin: 0; }
+}
+@container workspace (max-width: 500px) {
+    .collection-desk { gap: 7px; }
+    .workspace-view .exam-result { grid-template-columns: minmax(0,1fr); }
+    .exam-generator { padding: 10px; }
+    .memory-evidence { padding-inline: 10px; }
+}
+.exam-bank-desk { display: grid; align-items: start; gap: 18px; }
+.exam-bank-content { min-width: 0; }
+.exam-activity { padding: 14px; background: var(--surface-muted); border-radius: 12px; }
+.exam-activity h3 { margin: 0 0 7px; font-size: 14px; }
+.exam-activity > section + section { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; }
+.exam-activity p, .exam-brief { margin: 6px 0 9px; overflow-wrap: anywhere; }
+.exam-brief small { display: block; }
+@container workspace (min-width: 770px) {
+    .exam-bank-desk { grid-template-columns: minmax(0,1fr) minmax(185px,.35fr); }
+}
+/* A toolbar precedes variable-length collections so a short filter never reserves a tall column. */
+@container workspace (min-width:770px) {
+    .workspace-view .collection-desk { grid-template-columns: minmax(0,1fr); gap: 12px; }
+    .workspace-view .collection-tools {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; padding: 10px 14px;
+    }
+    .workspace-view .collection-tools .distribution {
+        flex: 1 1 21rem; display: flex; flex-wrap: nowrap; gap: 8px; padding: 0; margin: 0; border: 0;
+    }
+    .collection-tools .distribution-ring { width: 60px; }
+    .collection-tools .distribution-ring strong { font-size: 18px; }
+    .collection-tools .distribution-ring small { font-size: 10px; }
+    .collection-tools .distribution-legend { grid-auto-flow: column; grid-template-columns: none; flex-basis: auto; }
+    .workspace-view .collection-tools .distribution-legend button { flex-direction: column; align-items: start; justify-content: center; padding: 5px; }
+    .collection-tools .workspace-controls { display: flex; flex: 1 1 21rem; flex-wrap: wrap; gap: 8px; align-items: end; }
+    .workspace-view .collection-tools .workspace-controls > .inline-field { flex: 1 1 8rem; width: auto; }
+    .workspace-view .collection-tools .workspace-controls > button { width: auto; }
+}
+.workspace-view .skill-library { grid-template-columns: minmax(0,1fr); gap: 7px; }
+@container workspace (min-width:720px) {
+    .workspace-view .skill-library .skill-card {
+        display: grid; grid-template-columns: minmax(0,1fr) minmax(10rem,.45fr) 9rem;
+        align-items: center; gap: 4px 18px; padding: 12px 16px;
+    }
+    .skill-library .skill-heading { grid-area: 1 / 1; justify-content: flex-start; }
+    .skill-library .skill-heading h3 { flex: initial; }
+    .skill-library .skill-purpose { grid-area: 2 / 1; padding-left: 42px; }
+    .skill-library .skill-version { grid-area: 1 / 2 / span 2; }
+    .skill-library .skill-card > :is(.action-strip,.skill-settings) { grid-area: 1 / 3 / span 2; margin: 0; padding: 0; border: 0; }
+    .skill-library .skill-settings[open], .skill-library .skill-version[open] { grid-row: auto; grid-column: 1 / -1; }
+    .skill-library .skill-card > .skill-settings[open] { grid-row: auto; grid-column: 1 / -1; }
+}
+.memory-desk { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; gap: 0; }
+.workspace-view .memory-desk .memory-catalog { border: 0; border-radius: 0; }
+.memory-detail { min-width: 0; padding: 12px 16px; }
+.memory-detail .memory-body h3 { margin: 6px 0 8px; }
+.memory-detail .memory-evidence { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 8px 0; padding: 8px 12px; }
+.memory-evidence h4 { margin: 0; }
+.memory-evidence blockquote { width: 100%; margin: 4px 0; }
+.memory-detail .review-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+.workspace-view .memory-detail .review-controls .field { flex: 1 1 12rem; margin: 0; }
+
+.workspace-view .exam-bank-desk { grid-template-columns: minmax(0,1fr); }
+.exam-activity { display: flex; flex-wrap: wrap; gap: 12px 22px; }
+.exam-activity > section { flex: 1 1 14rem; min-width: 0; }
+.exam-activity > section + section { margin: 0; padding: 0; border: 0; }
+
+/* The selected object leads each reading surface. Metadata and secondary commands share the text baseline. */
+main[data-route="mind"] .workspace-view .cognition-node {
+    background: #1d3430;
+    border-color: #56776d;
+    color: #d7e6df;
+    font-weight: 500;
+}
+main[data-route="mind"] .workspace-view .cognition-node:hover { border-color: #b0cdc0; color: white; }
+main[data-route="mind"] .workspace-view .cognition-node[aria-pressed="true"] {
+    background: #d9f5e9;
+    border-color: white;
+    color: #122f25;
+    font-weight: 650;
+}
+main[data-route="mind"] .explorer-inspector .inspection-entry:first-of-type p {
+    margin-block: 4px 6px;
+    font-size: 17px;
+    font-weight: 600;
+    line-height: 1.5;
+}
+main[data-route="world"] .world-relations {
+    border: 0;
+    border-block: 1px solid var(--line);
+    border-radius: 0;
+    padding: 12px 0;
+}
+main[data-route="world"] .world-anchor {
+    border: 0; background: var(--surface-muted); color: var(--ink); padding-block: 14px;
+}
+main[data-route="world"] .world-anchor > span { color: var(--muted); }
+main[data-route="world"] .explorer-inspector .inspection-entry p { font-weight: 550; }
+main[data-route="memories"] .workspace-view .memory-detail {
+    padding: clamp(14px,2vw,24px);
+    background: var(--surface-raised);
+    border-inline-start: 1px solid var(--line);
+}
+main[data-route="memories"] .memory-body h3 {
+    max-width: 48em; margin-block: 8px 14px; font-size: clamp(17px,1.5vw,22px); font-weight: 600;
+}
+main[data-route="memories"] .memory-detail .memory-evidence {
+    border: 0; border-block: 1px solid var(--line);
+    border-radius: 0; background: transparent; padding: 10px 0;
+}
+main[data-route="memories"] .memory-evidence blockquote {
+    background: var(--surface-muted); border-inline-start: 2px solid var(--line-strong);
+    padding: 9px 12px; line-height: 1.65;
+}
+main:is([data-route="learning"],[data-route="skills"]) .collection-results .collection-title {
+    padding: 0 0 10px; margin-bottom: 0; font-size: 17px; font-weight: 650;
+}
+main[data-route="learning"] .course-section > h3 { margin: 15px 0 4px; font-size: 13px; color: var(--ink-secondary); }
+main[data-route="learning"] .course-grid,
+main[data-route="skills"] .workspace-view .skill-library { gap: 0; }
+main[data-route="learning"] .workspace-view .course-card,
+main[data-route="skills"] .workspace-view .skill-library .skill-card {
+    border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+    background: var(--surface-raised); box-shadow: none;
+}
+main[data-route="learning"] .course-summary {
+    padding: 12px 6px; background: transparent;
+}
+main[data-route="learning"] .course-summary:hover,
+main[data-route="learning"] .course-card[open] > summary { background: var(--surface-muted); }
+main[data-route="learning"] .course-summary > strong { color: var(--ink); font-size: 15px; }
+main[data-route="skills"] .workspace-view .skill-library .skill-card { padding-inline: 6px; }
+main[data-route="skills"] .skill-symbol {
+    background: var(--surface-muted); color: var(--ink-secondary); box-shadow: none;
+}
+main[data-route="skills"] .skill-version > summary,
+main[data-route="skills"] .skill-settings > summary { color: var(--ink-secondary); }
+main[data-route="skills"] .skill-version[open] > summary,
+main[data-route="skills"] .skill-settings[open] > summary { color: var(--accent); }
+main[data-route="skills"] .skill-card[data-stage="1"] > .action-strip > button {
+    color: var(--ink); background: var(--surface-raised); border: 1px solid var(--line-strong); box-shadow: none;
+}
+main[data-route="skills"] .skill-card[data-stage="1"] > .action-strip > button:hover {
+    background: var(--accent-soft); color: var(--accent);
+}
+main[data-route="assessments"] .exam-activity {
+    background: transparent; border-top: 1px solid var(--line); border-radius: 0;
+    padding: 12px 0 0;
+}
+main[data-route="assessments"] .exam-activity h3 { font-size: 13px; color: var(--ink-secondary); }
+main[data-route="assessments"] .exam-editor fieldset {
+    background: var(--surface-raised); border-radius: 7px;
+}
+main[data-route="assessments"] .exam-editor legend { color: var(--ink); }
+@container workspace (max-width: 680px) {
+    main[data-route="memories"] .workspace-view .memory-detail {
+        border-inline-start: 0; border-top: 1px solid var(--line);
+    }
+}
+
+main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
+.memory-evidence .evidence-source { width: 100%; min-width: 0; }
+.evidence-source > summary { cursor: pointer; padding-block: 6px; font-size: 13px; color: var(--ink-secondary); }
+.evidence-source[open] > summary { color: var(--accent); }
+.memory-evidence .evidence-content { min-width: 0; overflow-wrap: anywhere; }
+.memory-evidence .evidence-content blockquote { width: auto; margin: 0; white-space: pre-wrap; }
+.evidence-content > small { display: block; font-size: 12px; margin-top: 4px; }
+.learning-search-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.workspace-view .learning-search-form > .field { flex: 1 1 18rem; width: auto; margin: 0; }
+.workspace-view .learning-search-form > button { margin: 0; }
+.source-hit { padding-block: 12px; border-bottom: 1px solid var(--line); }
+.source-hit blockquote { white-space: pre-wrap; margin: 0 0 5px; }
+.skill-permissions li { padding-block: 3px; }
+.skill-permissions code { margin-inline-start: 6px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.draft-questions { display: grid; gap: 12px; margin-block: 10px; }
+.draft-questions > fieldset { min-width: 0; border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
+.draft-questions legend { padding-inline: 4px; font-weight: 600; color: var(--ink); }
+.workspace-view .draft-questions .field { width: 100%; max-width: none; margin: 0 0 8px; }
+.draft-choices { display: grid; gap: 8px; }
+.draft-choice { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: end; gap: 8px; }
+.draft-choice label { min-width: 0; display: grid; font-size: 12px; color: var(--ink-secondary); }
+.draft-choice textarea { width: 100%; min-height: 36px; resize: vertical; }
+.draft-choice input[type="radio"] { align-self: center; accent-color: var(--accent); }
+.workspace-view .draft-choice button { margin: 0; }
+.draft-questions .action-strip { margin-block: 6px 0; }
+
+.collection-tools .distribution-ring strong, .skill-heading h3, .memory-body h3, .exam-bank-row h3 { color: var(--ink); }

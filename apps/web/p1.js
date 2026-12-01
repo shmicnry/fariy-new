@@ -1,5 +1,5 @@
 import {mountCardComposer} from './cards.js';
-import {trackMouth} from './workspace.js';
+import {linkSection, sectionNav, foldPanel, panelPair} from './workspace.js';
 
 // Model settings, reviewed memory and conversation use the same authenticated API.
 const errors = {
@@ -85,22 +85,12 @@ function check(ui, parent, title, value) {
     parent.append(label);
     return input;
 }
-async function source(ui, id, parent) {
-    const existing = parent.querySelector('[data-source="' + id + '"]');
-    if (existing) {
-        existing.remove();
-        return
-    }
-    const r = await ui.api('sources/' + encodeURIComponent(id));
-    const box = ui.el('blockquote', undefined, 'source');
-    box.dataset.source = id;
-    box.append(ui.el('p', r.text), ui.el('small', '原始记录时间：' + new Date(r.created_at).toLocaleString()));
-    parent.append(box);
-}
-
 export async function renderModels(ui) {
-    const cfg = await ui.api('models/config');
-    const semantic = await ui.api('semantic/status').catch(() => null);
+    const [cfg, semantic, budget] = await Promise.all([
+        ui.api('models/config'), ui.api('semantic/status').catch(() => null), ui.api('models/budget')
+    ]);
+    const status = ui.el('p', '配置版本 ' + cfg.revision, 'muted');
+    const markChanged = () => { status.textContent = '修改待保存 · 配置版本 ' + cfg.revision; };
     const routes = ui.panel('任务路由');
     const routeGrid = ui.el('div', undefined, 'route-grid');
     routeGrid.append(ui.el('span', '任务', 'route-head'), ui.el('span', '本地模型', 'route-head'), ui.el('span', '云模型', 'route-head'));
@@ -182,11 +172,12 @@ export async function renderModels(ui) {
             localCards.splice(localCards.indexOf(card), 1);
             box.remove();
             refreshRouteOptions();
+            markChanged();
         }));
         localList.append(box);
         localCards.push(card);
     };
-    const addLocalBtn = ui.button('添加本地模型', () => { addLocalCard({}); refreshRouteOptions(); });
+    const addLocalBtn = ui.button('添加本地模型', () => { addLocalCard({}); refreshRouteOptions(); markChanged(); });
     local.append(localList, addLocalBtn);
     const cloud = ui.panel('云副模型');
     const enabled = check(ui, cloud, '允许本地能力不足或故障时调用云副模型', cfg.cloud_enabled);
@@ -237,7 +228,6 @@ export async function renderModels(ui) {
     );
     costLimit.min = 0;
     costLimit.step = '0.01';
-    const budget = await ui.api('models/budget');
     const usedAmount = budget.used_microcents / 100_000;
     const limitAmount = budget.daily_cost_limit_cents / 100;
     cloud.append(ui.el(
@@ -284,11 +274,12 @@ export async function renderModels(ui) {
             cloudCards.splice(cloudCards.indexOf(card), 1);
             box.remove();
             refreshRouteOptions();
+            markChanged();
         }));
         cloudList.append(box);
         cloudCards.push(card);
     };
-    const addCloudBtn = ui.button('添加云模型', () => { addCloudCard({}); refreshRouteOptions(); });
+    const addCloudBtn = ui.button('添加云模型', () => { addCloudCard({}); refreshRouteOptions(); markChanged(); });
     cloud.append(cloudList, addCloudBtn);
     for (const p of cfg.local_profiles || []) addLocalCard(p);
     for (const p of cfg.cloud_profiles || []) addCloudCard(p);
@@ -304,10 +295,21 @@ export async function renderModels(ui) {
     };
     for (const [value, title] of Object.entries(labels)) selected.push([value, check(ui, triggers, title, cfg.fallback_on.includes(value))]);
     triggers.append(ui.el('p', '需要你补充信息或明确拒绝的回答不会自动转交云端。路由依据不是正确率证明，你也可以逐轮选择处理方式。', 'muted'));
-    const status = ui.el('p', '配置版本 ' + cfg.revision, 'muted');
-    triggers.append(ui.button('保存模型与路由', async () => {
+    for (const part of [routes, local, cloud, triggers]) {
+        part.addEventListener('input', markChanged);
+        part.addEventListener('change', markChanged);
+    }
+    const save = ui.button('保存模型与路由', async () => {
         const profiles = [...localCards, ...cloudCards].flatMap(card => Object.values(card.refs).filter(input => input.type !== 'checkbox' && input.type !== 'password'));
-        if (!ui.validateFields(url, name, ctx, timeout, base, model, quota, inputPrice, outputPrice, costLimit, ...profiles)) return false;
+        const controls = [url, name, ctx, timeout, base, model, quota, inputPrice, outputPrice, costLimit, ...profiles];
+        if (!ui.validateFields(...controls)) {
+            const first = controls.find(input => input.getAttribute('aria-invalid') === 'true');
+            if (first) {
+                showModelSection(local.contains(first) ? 1 : 2);
+                first.focus();
+            }
+            return false;
+        }
         const payload = {
             revision: cfg.revision
         };
@@ -358,7 +360,14 @@ export async function renderModels(ui) {
         });
         payload.task_routes = {};
         for (const [task, ctl] of Object.entries(routeControls)) payload.task_routes[task] = { local: ctl.local.value || 'default', cloud: ctl.cloud.value || 'default' };
-        const saved = await ui.api('models/config', 'PUT', payload);
+        let saved;
+        const editingPanels = [routes, local, cloud, triggers];
+        editingPanels.forEach(part => { part.inert = true; });
+        try {
+            saved = await ui.api('models/config', 'PUT', payload);
+        } finally {
+            editingPanels.forEach(part => { part.inert = false; });
+        }
         key.value = '';
         Object.assign(cfg, saved);
         clear.checked = false;
@@ -376,23 +385,31 @@ export async function renderModels(ui) {
             }
         }
         refreshRouteOptions();
-    }), status);
+    });
     const journal = ui.panel('最近的模型调用');
     const rows = await ui.api('models/invocations?limit=10');
-    for (const r of rows.reverse()) journal.append(ui.el(
-        'p',
-        (r.phase === 'local' ? '本机' : '云端')
-            + ' · '
-            + r.model
-            + ' · '
-            + r.status
-            + (r.cost_microcents !== undefined
-                ? ' · ' + (r.cost_microcents / 100_000).toFixed(6) + ' ' + (r.cloud_currency || '')
-                : '')
-            + (r.reason ? ' · ' + r.reason : '')
-    ));
+    for (const record of rows.reverse()) {
+        const row = ui.el('article', undefined, 'model-call');
+        const detail = ui.el('div');
+        detail.append(ui.el('strong', record.model), ui.el('small',
+            (record.phase === 'local' ? '本机' : '云端') + (record.created_at ? ' · ' + new Date(record.created_at).toLocaleString() : ''), 'muted'));
+        row.append(detail, ui.el('span', ui.statusName(record.status), 'call-status'));
+        if (record.cost_microcents != null) row.append(ui.el('small',
+            (record.cost_microcents / 100_000).toFixed(6) + ' ' + (record.cloud_currency || ''), 'muted'));
+        if (record.reason) row.append(ui.el('p', record.reason));
+        journal.append(row);
+    }
     if (!rows.length) journal.append(ui.el('p', '还没有发出模型请求。', 'muted'));
+    const routing = panelPair(ui, routes, triggers);
     const retrieval = ui.panel('本地语义检索');
+    const logs = panelPair(ui, journal, retrieval);
+    const showModelSection = sectionNav(ui, 'models', [
+        ['任务分配', routing], ['本地模型', local], ['云端模型', cloud], ['调用记录', logs]
+    ]);
+    const actions = ui.el('div', undefined, 'model-save-actions');
+    status.setAttribute('role', 'status');
+    actions.append(status, save);
+    routing.before(actions);
     retrieval.append(
         ui.el(
             'p',
@@ -404,21 +421,102 @@ export async function renderModels(ui) {
     );
 }
 
+let selectedMemoryId = null;
+
 export async function renderMemories(ui) {
-    const pending = (await ui.api('memory/proposals')).filter(p => p.status === 'pending');
-    const review = ui.panel('待审阅记忆');
-    review.append(ui.el('p', '确认后才进入长期记忆。请核对原文与含义；提案有出处不代表理解一定正确。', 'muted'));
-    if (!pending.length) review.append(ui.el('p', '暂时没有待审阅提案。你可以在对话中说“请记住……”。', 'muted'));
+    const [proposals, memories] = await Promise.all([ui.api('memory/proposals'), ui.api('memories')]);
+    const pending = proposals.filter(p => p.status === 'pending');
+    const library = ui.panel('记忆记录');
+    const desk = ui.el('div', undefined, 'memory-desk');
+    const catalog = ui.el('div', undefined, 'memory-catalog');
+    const detail = ui.el('div', undefined, 'memory-detail');
+    const subjects = [
+        ['owner', '我（用户）'], ['assistant', 'Fairy（助手）'],
+        ['other', '其他人物'], ['unspecified', '主体尚未明确']
+    ];
+    const evidence = (row, item) => {
+        const block = ui.el('section', undefined, 'memory-evidence');
+        const ids = item.source_ids || [];
+        block.append(ui.el('h4', '原文依据'));
+        if (!ids.length) block.append(ui.el('p', '暂无关联来源', 'muted'));
+        for (const [index, id] of ids.entries()) {
+            const source = ui.el('details', undefined, 'evidence-source');
+            const summary = ui.el('summary', ids.length === 1 ? '原始记录' : '原始记录 ' + (index + 1));
+            const content = ui.el('div', undefined, 'evidence-content');
+            content.setAttribute('aria-live', 'polite');
+            source.append(summary, content);
+            let state = 'idle';
+            const read = async () => {
+                if (state === 'loading' || state === 'ready') return;
+                state = 'loading';
+                content.setAttribute('aria-busy', 'true');
+                content.replaceChildren(ui.el('p', '正在读取原文…', 'muted'));
+                try {
+                    const record = await ui.api('sources/' + encodeURIComponent(id));
+                    const quote = ui.el('blockquote', record.text, 'source');
+                    quote.dataset.source = id;
+                    content.replaceChildren(quote);
+                    if (record.created_at) content.append(ui.el('small', '记录于 ' + new Date(record.created_at).toLocaleString(), 'muted'));
+                    state = 'ready';
+                } catch {
+                    state = 'error';
+                    const retry = ui.button('重新读取原文', async () => { await read(); return false; }, 'secondary');
+                    content.replaceChildren(ui.el('p', '这条原文暂时无法读取。', 'muted'), retry);
+                } finally {
+                    content.setAttribute('aria-busy', 'false');
+                }
+            };
+            source.addEventListener('toggle', () => { if (source.open && state === 'idle') read(); });
+            block.append(source);
+        }
+        row.append(block);
+    };
+    const entries = new Map();
+    const group = (name, count) => {
+        const section = ui.el('section');
+        section.append(ui.el('h3', name + ' · ' + count));
+        catalog.append(section);
+        if (!count) section.append(ui.el('p', '暂无记录', 'muted'));
+        return section;
+    };
+    const select = id => {
+        const current = entries.get(id);
+        if (!current) return;
+        entries.get(selectedMemoryId)?.button.setAttribute('aria-pressed', 'false');
+        selectedMemoryId = id;
+        current.button.setAttribute('aria-pressed', 'true');
+        detail.replaceChildren(current.row);
+        if (current.autoOpen) {
+            current.autoOpen.open = true;
+            current.autoOpen = null;
+        }
+    };
+    const entry = (section, item, row) => {
+        const button = ui.el('button');
+        button.type = 'button';
+        button.title = item.text;
+        button.append(ui.el('span', item.text), ui.el('small', (item.source_ids || []).length + ' 条来源', 'muted'));
+        button.setAttribute('aria-pressed', 'false');
+        button.setAttribute('aria-controls', 'memory-detail');
+        button.addEventListener('click', () => select(item.id));
+        entries.set(item.id, {button, row, autoOpen: section === review ? row.querySelector('.evidence-source') : null});
+        section.append(button);
+    };
+    detail.id = 'memory-detail';
+    desk.append(catalog, detail);
+    const review = group('待审阅', pending.length);
     for (const p of pending) {
         const row = ui.el('article', undefined, 'memory-row');
-        row.append(ui.el('h3', p.text));
-        const subject = choice(ui, row, '这条信息描述谁', [
-            ['owner', '我（用户）'],
-            ['assistant', 'Fairy（助手）'],
-            ['other', '其他人物'],
-            ['unspecified', '主体尚未明确']
-        ], p.subject || 'unspecified');
-        row.append(ui.button('查看原文', () => source(ui, p.source_ids[0], row)), ui.button('确认记住', async () => {
+        const body = ui.el('div', undefined, 'memory-body');
+        body.append(ui.el('small', '待审阅提案', 'workspace-badge'), ui.el('h3', p.text));
+        const controls = ui.el('div', undefined, 'review-controls');
+        const actions = ui.el('div', undefined, 'action-strip');
+        row.append(body);
+        evidence(row, p);
+        row.append(controls);
+        const subject = choice(ui, controls, '这条信息描述谁', subjects, p.subject || 'unspecified');
+        controls.append(actions);
+        actions.append(ui.button('确认记住', async () => {
             await ui.api('memory/proposals/' + p.id + '/review', 'POST', {
                 revision: p.revision,
                 decision: 'approve',
@@ -432,35 +530,36 @@ export async function renderMemories(ui) {
             });
             await ui.refresh()
         }));
-        review.append(row)
+        entry(review, p, row);
     }
-    const list = ui.panel('已确认记忆');
-    const memories = await ui.api('memories');
-    if (!memories.length) list.append(ui.el('p', '还没有已确认记忆。待审阅的内容不会在这里显示。', 'muted'));
+    const list = group('已确认', memories.length);
     for (const m of memories) {
         const row = ui.el('article', undefined, 'memory-row');
         row.dataset.memoryId = m.id;
-        row.append(ui.el('h3', m.text), ui.el('p', '版本 ' + m.revision, 'muted'));
-        for (const id of m.source_ids) row.append(ui.button('查看当前来源', () => source(ui, id, row)));
+        const actions = ui.el('div', undefined, 'action-strip');
+        const body = ui.el('div', undefined, 'memory-body');
+        const meta = ui.el('div', undefined, 'memory-meta');
+        meta.append(ui.el('small', '已确认 · 版本 ' + m.revision, 'workspace-badge'),
+            ui.el('small', subjects.find(([id]) => id === m.subject)?.[1] || '主体尚未明确', 'muted'));
+        body.append(meta, ui.el('h3', m.text));
+        row.append(body);
+        evidence(row, m);
+        row.append(actions);
         const history = ui.el('div');
-        row.append(ui.button('查看版本记录', async () => {
+        actions.append(ui.button('查看版本记录', async () => {
             history.replaceChildren();
             for (const v of await ui.api('memories/' + m.id + '/history')) {
                 const h = ui.el('div', undefined, 'version');
                 h.append(ui.el('strong', '版本 ' + v.memory_revision + (v.valid_to ? '（已被纠正）' : '（当前）')), ui.el('p', v.text), ui.el('small', v.change_reason==='initial_review'?'初次确认':v.change_reason||'初次确认'));
                 history.append(h)
             }
-        }), history);
-        row.append(ui.button('纠正记忆', () => {
+        }));
+        row.append(history);
+        actions.append(ui.button('纠正记忆', () => {
             const editor = ui.el('div');
             const text = field(ui, editor, '更正后的记忆', m.text, 'textarea', {rows: 5, maxChars: 16000, required: true});
             const reason = field(ui, editor, '更正理由', '', 'textarea', {rows: 2, maxChars: 1000, required: true});
-            const subject = choice(ui, editor, '纠正后的主体', [
-                ['owner', '我（用户）'],
-                ['assistant', 'Fairy（助手）'],
-                ['other', '其他人物'],
-                ['unspecified', '主体尚未明确']
-            ], m.subject || 'unspecified');
+            const subject = choice(ui, editor, '纠正后的主体', subjects, m.subject || 'unspecified');
             editor.append(ui.button('保存纠正', async () => {
                 if (!ui.validateFields(text, reason)) return false;
                 await ui.api('memories/' + m.id, 'PATCH', {
@@ -477,7 +576,7 @@ export async function renderMemories(ui) {
                 dismissOnBackdrop: false
             });
         }));
-        row.append(ui.confirmButton(
+        actions.append(ui.confirmButton(
             '遗忘这条记忆',
             '遗忘记忆',
             '清除当前记忆及其版本记录，并阻止相关旧来源进入后续回答。原始材料仍可单独查看。',
@@ -486,39 +585,61 @@ export async function renderMemories(ui) {
                 await ui.refresh()
             }
         ));
-        list.append(row)
+        entry(list, m, row);
+    }
+    if (entries.size) {
+        library.append(desk);
+        select(entries.has(selectedMemoryId) ? selectedMemoryId : entries.keys().next().value);
+    } else {
+        const chat = ui.el('a', '前往对话', 'button button-secondary');
+        chat.href = '#chat';
+        library.append(ui.el('p', '还没有记忆。可以在对话中说“请记住……”，再回到这里审阅。', 'muted'), chat);
     }
     const search = ui.panel('检索当前记忆');
     const q = field(ui, search, '记忆检索关键词', '', 'search', {maxChars: 1000});
-    const result = ui.el('div');
-    search.append(ui.button('查询记忆', async () => {
+    const result = ui.el('div', undefined, 'memory-search-results');
+    const lookup = ui.button('查询记忆', async () => {
         if (!ui.validateFields(q)) return false;
         const data = await ui.api('memories?q=' + encodeURIComponent(q.value));
         result.replaceChildren();
-        if (!data.results.length) result.append(ui.el('p', '没有匹配到当前有效记忆。', 'muted'));
-        for (const r of data.results) result.append(ui.el('p', r.text))
-    }), result);
+        const matches = Array.isArray(data) ? data : data.results;
+        if (!matches.length) result.append(ui.el('p', '没有匹配到当前有效记忆。', 'muted'));
+        for (const item of matches) {
+            const hit = ui.el('article', undefined, 'memory-hit');
+            hit.append(ui.el('p', item.text));
+            if (entries.has(item.id)) hit.append(ui.button('查看记忆', () => {
+                switchSection(0);
+                select(item.id);
+                entries.get(item.id).button.focus();
+                return false;
+            }));
+            result.append(hit);
+        }
+    });
+    q.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.isComposing) lookup.click();
+    });
+    search.append(lookup, result);
+    const switchSection = sectionNav(ui, 'memory', [
+        ['记忆记录', library, entries.size], ['检索记忆', search]
+    ]);
 }
 
 let conversationDraft = '';
 export function clearConversationDraft() { conversationDraft = ''; }
 
-export async function renderConversation(ui, {parent, compact = false, actor} = {}) {
+export async function renderConversation(ui) {
     const cfg = await ui.api('models/config');
-    const p = ui.panel('与 Fairy 对话', parent);
-    if (compact) p.classList.add('overview-composer');
-    p.append(ui.el('p', '本地主模型：' + (cfg.ollama_model || '尚未选择') + ' · 云副模型' + (cfg.cloud_ready ? '已启用' : '未启用'), 'muted'));
-    const routingOptions = compact ? ui.el('details', undefined, 'record-disclosure composer-routing') : p;
-    if (compact) {
-        routingOptions.append(ui.el('summary', '模型路由'));
-        p.append(routingOptions);
-    }
-    const routing = choice(ui, routingOptions, '本轮模型路由', [
+    const p = ui.panel('与 Fairy 对话');
+    const tools = ui.panel('本轮工具');
+    const modelInfo = ui.el('p', '本地主模型：' + (cfg.ollama_model || '尚未选择') + ' · 云副模型' + (cfg.cloud_ready ? '已启用' : '未启用'), 'muted');
+    tools.append(modelInfo);
+    const routing = choice(ui, tools, '本轮模型路由', [
         ['auto', '本机优先，必要时请副模型协助'],
         ['local_only', '仅在本机处理'],
         ['cloud_assist', '先由本机处理，再请副模型协助']
     ], 'auto');
-    const text = field(ui, p, '消息', conversationDraft, 'textarea', {rows: compact ? 2 : 3, maxChars: 16000, required: true});
+    const text = field(ui, p, '消息', conversationDraft, 'textarea', {rows: 3, maxChars: 16000, required: true});
     text.placeholder = '给 Fairy 发消息';
     text.addEventListener('input', () => { conversationDraft = text.value; });
     const voice = await ui.api('voice/status').catch(() => ({
@@ -563,17 +684,12 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
     let voicePhase = 'idle';
     let preparingSpeech = false;
     let speechTicket = 0;
-    let stopMouth;
-    let mouthReset;
     let inFlight = false;
     let latestTurns = [];
     let pendingPreview = null;
     let readSequence = 0;
 
     const syncInteraction = () => {
-        const state = voicePhase !== 'idle' && voicePhase !== 'requesting' ? voicePhase
-            : inFlight || latestTurns.some(turn => turn.status === 'pending') ? 'thinking' : 'idle';
-        actor?.updateInteraction(state);
         voiceInput.textContent = voicePhase === 'listening' ? localAsr ? '停止本地录音' : '停止听写'
             : voicePhase === 'requesting' ? '正在申请麦克风…'
             : voicePhase === 'transcribing' ? '正在转写…'
@@ -595,13 +711,10 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
     const stopAudio = () => {
         ++speechTicket;
         preparingSpeech = false;
-        stopMouth?.();
-        stopMouth = null;
-        clearTimeout(mouthReset);
-        actor?.updateMouth(0);
         if (localAudio) {
             localAudio.onplaying = localAudio.onended = localAudio.onerror = null;
             localAudio.pause();
+            localAudio.remove();
             localAudio = null;
         }
         if (localAudioUrl) URL.revokeObjectURL(localAudioUrl);
@@ -744,20 +857,6 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
         else startBrowserRecognition();
     };
 
-    async function followAudio(audio, blob) {
-        const Context = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-        if (!actor || !Context || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-        try {
-            const context = new Context(1, 1, 22050);
-            const data = await context.decodeAudioData(await blob.arrayBuffer());
-            if (disposed || localAudio !== audio || audio.ended) return;
-            stopMouth?.();
-            stopMouth = trackMouth(actor, data, () => !disposed && localAudio === audio && !audio.ended && !audio.paused ? audio.currentTime : null);
-        } catch {
-            // The reading state remains available if waveform decoding is unsupported.
-        }
-    }
-
     speakReply.onclick = async () => {
         if (preparingSpeech || voicePhase === 'speaking') {
             stopAudio();
@@ -791,11 +890,20 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
                 localAudio = audio;
                 audio.onplaying = () => {
                     playing('正在本地朗读最新回答。');
-                    followAudio(audio, blob);
                 };
                 audio.onended = () => finish('本地朗读完成。');
                 audio.onerror = () => finish('未能播放本机语音。');
-                await audio.play();
+                try {
+                    await audio.play();
+                } catch (error) {
+                    if (ticket !== speechTicket || disposed) return;
+                    if (error.name !== 'NotAllowedError') throw error;
+                    audio.controls = true;
+                    audio.className = 'reply-player';
+                    audio.setAttribute('aria-label', '播放最新回答');
+                    speechStatus.after(audio);
+                    showSpeech('语音已生成，请点击播放键朗读。');
+                }
             } catch {
                 finish('本机朗读失败，请重试。');
             }
@@ -807,11 +915,6 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
             browserSpeech = utterance;
             utterance.lang = 'zh-CN';
             utterance.onstart = () => playing('正在通过浏览器朗读最新回答。');
-            utterance.onboundary = () => {
-                actor?.updateMouth(.5);
-                clearTimeout(mouthReset);
-                mouthReset = setTimeout(() => actor?.updateMouth(0), 105);
-            };
             utterance.onend = () => finish('朗读完成。');
             utterance.onerror = () => finish('浏览器朗读失败。');
             speechSynthesis.speak(utterance);
@@ -875,12 +978,14 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
             send.click();
         }
     });
-    const history = ui.panel(compact ? '最近对话' : '对话记录', parent);
+    const history = ui.panel('对话记录');
     history.classList.add('conversation-panel');
-    if (compact) {
-        history.classList.add('overview-history');
-        p.before(history);
-    }
+    const timeline = ui.el('div', undefined, 'chat-timeline');
+    p.before(timeline);
+    timeline.append(history, p);
+    panelPair(ui, timeline, foldPanel(ui, tools)).classList.add('chat-workbench', 'task-sequence');
+    p.classList.add('chat-composer');
+    p.querySelector(':scope > h2').classList.add('visually-hidden');
     const toolbar = ui.el('div', undefined, 'conversation-toolbar');
     const jumpLatest = ui.el('button', '跳到最新', 'button button-secondary');
     jumpLatest.type = 'button';
@@ -890,18 +995,30 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
     output.tabIndex = 0;
     output.setAttribute('aria-label', '对话记录');
     output.setAttribute('aria-live', 'polite');
+    let turnLimit = 30;
+    const earlier = ui.el('button', '', 'button button-secondary');
+    earlier.type = 'button';
+    earlier.hidden = true;
+    toolbar.prepend(earlier);
     history.append(toolbar, output);
     let followLatest = true;
     const updateFollowState = () => {
         const distance = output.scrollHeight - output.scrollTop - output.clientHeight;
         followLatest = distance < 48;
         jumpLatest.hidden = followLatest;
+        toolbar.hidden = earlier.hidden && jumpLatest.hidden;
     };
     output.addEventListener('scroll', updateFollowState, {passive: true});
     jumpLatest.onclick = () => {
         followLatest = true;
         output.scrollTo({top: output.scrollHeight, behavior: 'smooth'});
         jumpLatest.hidden = true;
+        toolbar.hidden = earlier.hidden;
+    };
+    earlier.onclick = () => {
+        turnLimit += 30;
+        followLatest = false;
+        drawTurns(true);
     };
     async function refresh() {
         const request = ++readSequence;
@@ -911,13 +1028,18 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
         syncInteraction();
         drawTurns();
     }
-    function drawTurns() {
+    function drawTurns(prepending = false) {
         if (!output.isConnected) return;
         const previousTop = output.scrollTop;
+        const previousHeight = output.scrollHeight;
+        const unseen = Math.max(0, latestTurns.length - turnLimit);
+        earlier.hidden = unseen === 0;
+        earlier.textContent = '查看更早的对话 · ' + unseen;
+        toolbar.hidden = earlier.hidden && jumpLatest.hidden;
         const hadFocus = output.contains(document.activeElement);
         output.replaceChildren();
         if (!latestTurns.length && !pendingPreview) output.append(ui.el('p', '从一条消息开始。', 'muted'));
-        for (const t of latestTurns.slice(compact ? -3 : -30)) {
+        for (const t of latestTurns.slice(-turnLimit)) {
             const article = ui.el('article', undefined, 'conversation');
             article.append(ui.el('p', t.text, 'user-message'));
             article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
@@ -950,12 +1072,18 @@ export async function renderConversation(ui, {parent, compact = false, actor} = 
                 output.scrollTop = output.scrollHeight;
                 jumpLatest.hidden = true;
             } else {
-                output.scrollTop = previousTop;
+                output.scrollTop = previousTop + (prepending ? Math.max(0, output.scrollHeight - previousHeight) : 0);
                 jumpLatest.hidden = false;
             }
+            toolbar.hidden = earlier.hidden && jumpLatest.hidden;
         });
     }
-    await Promise.all([refresh(), mountCardComposer(ui, p, text, progress)]);
+    if (ui.capabilities?.web_search) {
+        const source = ui.el('a', '查找网页来源', 'button button-secondary');
+        linkSection(source, 'world', 2);
+        tools.append(source);
+    }
+    await Promise.all([refresh(), mountCardComposer(ui, tools, text, progress)]);
     return {
         refresh,
         dispose() {
@@ -1056,20 +1184,23 @@ export function watchEvents(onEvent, onConnection, initialCursor = 0) {
 // Older paired devices can still be revoked while new clients sign in with the service password.
 export async function renderDevices(ui) {
     const capabilities = await ui.api('capabilities');
-    if (capabilities.data_directory) {
-        const storage = ui.panel('本机数据目录');
-        storage.append(ui.el('code', capabilities.data_directory, 'storage-path'));
-    }
-    const inbox = ui.panel('文件互传');
+    const inbox = ui.panel('发送文件');
+    const downloads = ui.panel('可接收文件');
+    const exchange = panelPair(ui, inbox, downloads);
     const picker = ui.el('input');
     picker.type = 'file';
     ui.controlLabel('选择待发送的文件', picker, inbox, {required:true, help:'确认发送后，同一所有者的已连接客户端可下载。单个文件最大 1 MiB。'});
     const list = ui.el('div', undefined, 'workspace-list');
+    let transferRead = 0;
     const drawFiles = async () => {
+        const request = ++transferRead;
         const files = await ui.api('transfers');
+        if (request !== transferRead || !list.isConnected) return;
         list.replaceChildren();
         for (const file of [...files].reverse()) {
-            const link = ui.el('a', file.filename + ' · ' + file.size + ' 字节');
+            const link = ui.el('a', undefined, 'download-file');
+            link.append(ui.el('strong', file.filename), ui.el('small', file.size.toLocaleString() + ' 字节', 'muted'));
+            link.setAttribute('aria-label', '下载 ' + file.filename);
             link.href = '/v2/transfers/' + encodeURIComponent(file.id);
             link.download = file.filename;
             list.append(link);
@@ -1084,13 +1215,17 @@ export async function renderDevices(ui) {
         let binary = '';
         for (const byte of bytes) binary += String.fromCharCode(byte);
         await ui.api('transfers', 'POST', {filename:file.name, content_base64:btoa(binary)});
-        picker.value = '';
+        if (picker.files[0] === file) picker.value = '';
         await drawFiles();
-    }), ui.button('刷新文件列表', drawFiles, 'secondary'), list);
+    }));
+    downloads.append(ui.button('刷新文件列表', drawFiles, 'secondary'), list);
     await drawFiles().catch(() => list.append(ui.el('p', '当前服务未提供文件列表。', 'muted')));
     const access = ui.panel('设备登录');
     access.append(ui.el('p', '网页与原生应用共用服务密码。', 'muted'));
+    if (capabilities.data_directory) access.append(ui.el('h3', '本机数据目录'), ui.el('code', capabilities.data_directory, 'storage-path'));
     const paired = ui.panel('旧版配对记录');
+    const connections = panelPair(ui, access, paired);
+    sectionNav(ui, 'devices', [['文件互传', exchange], ['连接与存储', connections]]);
     const devices = await ui.api('devices');
     if (!devices.length) paired.append(ui.el('p', '暂无旧版配对记录。', 'workspace-empty'));
     for (const d of devices) {

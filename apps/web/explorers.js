@@ -36,18 +36,31 @@ function info(ui, target, label, value) {
 }
 
 function sourceButton(ui, target, id, title = '读取原文') {
-    const text = ui.el('blockquote');
+    const text = ui.el('blockquote', undefined, 'source-excerpt');
     text.hidden = true;
+    let loaded = false;
     const open = ui.button(title, async () => {
-        text.hidden = false;
-        text.textContent = '正在读取来源…';
-        try {
-            const record = await ui.api('sources/' + encodeURIComponent(id));
-            text.textContent = record.text || record.title || '来源没有可显示的正文。';
-        } catch {
-            text.textContent = '该来源已失效或当前不可查看。';
+        if (loaded && !text.hidden) {
+            text.hidden = true;
+            open.textContent = title;
+        } else {
+            text.hidden = false;
+            if (!loaded) {
+                text.textContent = '正在读取来源…';
+                try {
+                    const record = await ui.api('sources/' + encodeURIComponent(id));
+                    text.textContent = record.text || record.title || '来源没有可显示的正文。';
+                    loaded = true;
+                } catch {
+                    text.textContent = '该来源已失效或当前不可查看。';
+                }
+            }
+            open.textContent = loaded ? '收起原文' : '重试 · ' + title;
         }
+        open.setAttribute('aria-expanded', String(!text.hidden));
+        return false;
     }, 'secondary');
+    open.setAttribute('aria-expanded', 'false');
     target.append(open, text);
 }
 
@@ -69,7 +82,7 @@ function drawEdges(stage, canvas, edges, nodes, selected) {
         const by = end.top - bounds.y;
         const mid = (ay + by) / 2;
         const focused = from === selected || to === selected;
-        ctx.strokeStyle = focused ? '#92b9ff' : '#526d98';
+        ctx.strokeStyle = focused ? '#9ce4c9' : '#63897c';
         ctx.lineWidth = focused ? 2.5 : 1;
         ctx.beginPath();
         ctx.moveTo(ax, ay);
@@ -111,7 +124,10 @@ export async function renderCognitionGraph(ui) {
     graph.append(wires);
     const viewport = ui.el('div', undefined, 'cognition-scroll');
     viewport.append(graph);
-    main.append(viewport);
+    const directory = ui.el('div', undefined, 'node-directory');
+    directory.setAttribute('aria-label', '按层浏览所有节点');
+    directory.hidden = true;
+    main.append(viewport, directory);
     let selected = memories.at(-1)?.id || courses.at(-1)?.id || all.keys().next().value;
     const buttons = new Map();
     const updateLines = () => drawEdges(graph, wires, edges, buttons, selected);
@@ -129,6 +145,20 @@ export async function renderCognitionGraph(ui) {
         action(ui, '放大图谱', () => scale(.2), 'flow-choice'),
         action(ui, '复位', () => scale(0), 'flow-choice')
     );
+    const modes = ui.el('div', undefined, 'button-row graph-modes');
+    const setListMode = enabled => {
+        viewport.hidden = enabled;
+        directory.hidden = !enabled;
+        zoomTools.hidden = enabled;
+        mapMode.setAttribute('aria-pressed', String(!enabled));
+        listMode.setAttribute('aria-pressed', String(enabled));
+        build();
+        if (!enabled) requestAnimationFrame(updateLines);
+    };
+    const mapMode = action(ui, '关联图', () => setListMode(false), 'flow-choice');
+    const listMode = action(ui, '节点目录', () => setListMode(true), 'flow-choice');
+    modes.append(mapMode, listMode);
+    toolbar.prepend(modes);
     toolbar.append(zoomTools);
     const observer = new ResizeObserver(() => {
         if (graph.isConnected) updateLines();
@@ -144,7 +174,9 @@ export async function renderCognitionGraph(ui) {
             return;
         }
         const {record, name} = node;
-        info(ui, inspector, name, record.title || record.text || record.id);
+        const primary = ui.el('div', undefined, 'inspection-primary');
+        primary.append(ui.el('small', name, 'muted'), ui.el('strong', record.title || record.text || record.id));
+        inspector.append(primary);
         const state = record.stage || record.status;
         info(ui, inspector, '状态', goals.includes(record) && state === 'active' ? '执行中' : state ? ui.statusName(state) : null);
         info(ui, inspector, '修订号', record.revision);
@@ -163,6 +195,7 @@ export async function renderCognitionGraph(ui) {
     const choose = id => {
         selected = id;
         for (const [key,node] of buttons) node.setAttribute('aria-pressed', String(key === selected));
+        for (const node of directory.querySelectorAll('[data-node-id]')) node.setAttribute('aria-pressed', String(node.dataset.nodeId === selected));
         inspect();
         updateLines();
     };
@@ -172,11 +205,24 @@ export async function renderCognitionGraph(ui) {
             [id, name, record.title, record.text, ...(record.source_ids || [])].some(value => String(value ?? '').toLocaleLowerCase().includes(term))
         ).map(([id]) => id));
         const related = new Set(edges.filter(([a,b]) => matched.has(a) || matched.has(b)).flat());
-        if (term && !matched.has(selected)) selected = [...matched][0];
+        if (!matched.has(selected) && !related.has(selected)) selected = matched.values().next().value;
+        directory.replaceChildren();
         graph.replaceChildren(wires);
         buttons.clear();
         for (const [title, caption, records] of groups) {
             const pieces = records.filter(record => matched.has(record.id) || related.has(record.id));
+            if (!directory.hidden && pieces.length) {
+                const group = ui.el('section');
+                group.append(ui.el('h3', title + ' · ' + pieces.length));
+                for (const record of pieces) {
+                    const label = record.title || record.text || record.id;
+                    const button = action(ui, short(label, 90), () => choose(record.id), 'flow-choice');
+                    button.title = label;
+                    button.dataset.nodeId = record.id;
+                    group.append(button);
+                }
+                directory.append(group);
+            }
             const row = ui.el('section', undefined, 'cognition-layer');
             const head = ui.el('div', undefined, 'cognition-layer-name');
             head.append(ui.el('h3', title), ui.el('span', caption + ' · ' + pieces.length));
@@ -198,10 +244,11 @@ export async function renderCognitionGraph(ui) {
             row.append(head, line);
             graph.append(row);
         }
+        if (!directory.hidden && !directory.childElementCount) directory.append(ui.el('p', term ? '没有匹配的节点。' : '尚无认知节点。', 'workspace-empty'));
         choose(selected);
     };
     search.addEventListener('input', build);
-    build();
+    setListMode(false);
 
     if (turns.length) {
         const pending = ui.panel('会话控制');
@@ -231,11 +278,11 @@ export function renderWorldExplorer(ui, p, claims) {
         selectedRecord = record;
         for (const row of relations.querySelectorAll('[data-claim-id]')) row.setAttribute('aria-pressed', String(row.dataset.claimId === record.id));
         inspector.replaceChildren(ui.el('h3', '主张与证据'));
-        info(ui, inspector, '实体', record.subject);
-        info(ui, inspector, '关系', record.predicate);
-        info(ui, inspector, '主张值', record.value);
+        const statement = ui.el('div', undefined, 'claim-statement');
+        statement.append(ui.el('strong', record.subject), ui.el('span', record.predicate), ui.el('strong', record.value));
+        inspector.append(statement);
+        if (record.quote) inspector.append(ui.el('blockquote', record.quote, 'source-excerpt'));
         info(ui, inspector, '来源状态', record.source_eligible ? '有效' : '不可用于检索');
-        info(ui, inspector, '原文依据', record.quote);
         info(ui, inspector, '修订号', record.revision);
         for (const id of record.source_ids || []) sourceButton(ui, inspector, id, '打开来源全文');
     };
@@ -246,7 +293,7 @@ export function renderWorldExplorer(ui, p, claims) {
         relations.replaceChildren(ui.el('h3', name || '没有匹配的实体'));
         inspector.replaceChildren(ui.el('h3', '主张与证据'));
         if (!around.length) {
-            relations.append(ui.el('p', name ? '暂无有效主张。可展开下方主张列表查看历史。' : '搜索词可以来自名称、关系或主张内容。', 'muted'));
+            relations.append(ui.el('p', name ? '暂无有效主张，可在「知识主张」查看登记记录。' : '搜索词可以来自名称、关系或主张内容。', 'muted'));
             return;
         }
         const anchor = ui.el('div', undefined, 'world-anchor');

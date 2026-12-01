@@ -1,4 +1,5 @@
-import {facts, recordTitle} from './workspace.js';
+import {mountWebSearch} from './web-search.js';
+import {facts, recordTitle, foldPanel, panelPair, sectionNav} from './workspace.js';
 import {renderWorldExplorer} from './explorers.js';
 
 export async function renderKnowledge(ui) {
@@ -12,13 +13,15 @@ export async function renderKnowledge(ui) {
         confirmButton
     } = ui;
     const links = panel('添加网页来源');
-    const title = controlLabel('材料标题', el('input'), links, {maxChars: 160, required: true});
+    const linkFields = el('div', undefined, 'source-entry');
+    links.append(linkFields);
+    const title = controlLabel('材料标题', el('input'), linkFields, {maxChars: 160, required: true});
     const url = el('input');
     url.type = 'url';
     url.pattern = 'https://.+';
     url.title = '请输入公开网页的 HTTPS 地址。';
-    controlLabel('网页地址', url, links, {maxChars: 2000, required: true, help: '只读取公开 HTTPS 网页正文。'});
-    links.append(button('获取并添加材料', async () => {
+    controlLabel('网页地址', url, linkFields, {maxChars: 2000, required: true, help: '只读取公开 HTTPS 网页正文。'});
+    linkFields.append(button('获取并添加材料', async () => {
         if (!validateFields(title, url)) return false;
         const result = await api('learning/links', 'POST', {
             url: url.value,
@@ -29,7 +32,13 @@ export async function renderKnowledge(ui) {
     }));
     const sourceConfigs = await api('config');
     const sourceConfig = sourceConfigs[0] || {revision: 0};
-    const refreshSettings = panel('自动来源检查');
+    const refreshSettings = el('details', undefined, 'panel source-schedule');
+    const summary = el('summary');
+    summary.append(el('strong', '自动来源检查'), el('span',
+        sourceConfig.source_refresh_enabled
+            ? '每 ' + (sourceConfig.source_refresh_interval_hours ?? 24) + ' 小时 · 每日上限 ' + (sourceConfig.source_refresh_daily_limit ?? 5) + ' 次'
+            : '未启用', 'muted'));
+    refreshSettings.append(summary);
     const refreshEnabled = el('input');
     refreshEnabled.type = 'checkbox';
     refreshEnabled.checked = Boolean(sourceConfig.source_refresh_enabled);
@@ -174,6 +183,22 @@ export async function renderKnowledge(ui) {
     const world = panel('实体与关系');
     links.before(world);
     renderWorldExplorer(ui, world, claims);
+    let online;
+    if (ui.capabilities?.web_search) {
+        online = panel('联网搜索');
+        online.classList.add('source-search');
+        links.before(online);
+        const query = controlLabel('搜索公开网页', el('input'), online, {
+            required:true, maxChars:500, help:'提交的关键词会经本机 SearXNG 转发给搜索引擎。'
+        });
+        mountWebSearch(ui, online, query, hit => {
+            title.value = Array.from(hit.title).slice(0,160).join('');
+            url.value = hit.url;
+            title.dispatchEvent(new Event('input'));
+            url.dispatchEvent(new Event('input'));
+            url.focus();
+        });
+    }
     const ledger = panel('主张列表');
     links.before(ledger);
     const search = el('input');
@@ -253,4 +278,13 @@ export async function renderKnowledge(ui) {
     search.addEventListener('input', draw);
     state.addEventListener('change', draw);
     draw();
+    const claimsDesk = panelPair(ui, foldPanel(ui, form), ledger);
+    claimsDesk.classList.add('task-sequence');
+    const research = el('div', undefined, 'source-desk');
+    links.before(research);
+    if (online) research.append(online);
+    research.append(links, sources, refreshSettings);
+    sectionNav(ui, 'world', [
+        ['关系图谱', world], ['知识主张', claimsDesk, claims.length], ['来源管理', research, materials.length]
+    ]);
 }

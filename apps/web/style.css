@@ -1944,11 +1944,11 @@ blockquote p:last-child,
     }
 
     button.button-secondary {
-        background: #1b2a44;
+        background: var(--surface-raised);
         color: var(--ink);
     }
 
-    button:not(.button-secondary):not(.button-danger) {
+    button:where(:not(.button-secondary):not(.button-danger)) {
         color: #071821;
     }
 
@@ -1965,7 +1965,7 @@ blockquote p:last-child,
     input,
     select,
     textarea {
-        background-color: #16233c;
+        background-color: var(--surface-raised);
     }
 
     input[type="file"] {
