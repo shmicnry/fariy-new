@@ -135,3 +135,11 @@ def test_failed_upgrade_restores_entire_runtime(tmp_path, monkeypatch):
         installer.install(selection)
     assert config.read_bytes() == old
     assert before == {p.relative_to(runtime):p.read_bytes() for p in runtime.rglob("*") if p.is_file()}
+
+
+def test_socket_backup_uri_and_invalid_status(tmp_path):
+    assert maintenance.native_url("postgresql+psycopg:///fairy?host=/tmp/PG+Data") == (
+        "postgresql:///fairy?host=%2Ftmp%2FPG%20Data"
+    )
+    maintenance.status_path(tmp_path).write_text("[]")
+    assert maintenance.health_status(tmp_path)["status"] == "invalid"

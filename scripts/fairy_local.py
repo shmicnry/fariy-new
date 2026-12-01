@@ -158,7 +158,7 @@ def count_records(pg, db_url):
 
 def copy_data(source, target, pg, dump, expected):
     target.mkdir(mode=0o700)
-    for folder in ("state", "models", "backups", "transfers"):
+    for folder in ("state", "models", "backups", "transfers", "integrations", "identity"):
         destination = target / folder
         origin = source / folder
         if origin.is_dir():

@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import wave
+import atexit
+import socket
+import struct
+import threading
 import base64
 import binascii
 import os
@@ -14,6 +20,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from .service import fail
+from .mlx_speech import BREEZE_PROFILE, read_exact, voice_paths
 
 
 class SpeechInput(BaseModel):
@@ -29,6 +36,87 @@ class TranscriptionInput(BaseModel):
 
 
 class VoiceService:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._child = None
+        self._stream = None
+        data_root = os.getenv("FAIRY_DATA_ROOT")
+        self.root = Path(data_root) if data_root else None
+        selector = self.root / "identity/voice/active-profile" if self.root else None
+        self.profile = selector.read_text().strip() if selector and selector.is_file() else "qwen"
+        if self.root:
+            self.model_path, self.reference = voice_paths(self.root, self.profile)
+
+    def _configured(self):
+        return self.root is not None and (self.profile == BREEZE_PROFILE or self.reference.with_suffix(".txt").is_file())
+
+    def _ready(self):
+        return self._configured() and all(path.is_file() for path in (
+            self.reference, self.reference.with_suffix(".txt"), self.model_path / "config.json",
+            self.model_path / "model.safetensors", self.root / "models/mlx-env/bin/python",
+        ))
+
+    def close(self):
+        if self._stream:
+            self._stream.close()
+            self._stream = None
+        if self._child:
+            if self._child.poll() is None:
+                try:
+                    self._child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._child.terminate()
+                    try:
+                        self._child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self._child.kill()
+            self._child.wait()
+            self._child = None
+        atexit.unregister(self.close)
+
+    def _fairy_speech(self, text):
+        if not self._ready():
+            fail(503, "fairy_voice_assets_unavailable")
+        if not self._lock.acquire(timeout=30):
+            fail(503, "fairy_voice_busy")
+        try:
+            if self._child is None or self._child.poll() is not None:
+                self.close()
+                parent, child = socket.socketpair()
+                self._stream = parent
+                parent.settimeout(120)
+                with child:
+                    self._child = subprocess.Popen(
+                        [self.root / "models/mlx-env/bin/python", Path(__file__).with_name("mlx_speech.py"),
+                         str(child.fileno()), str(self.root), self.profile], pass_fds=(child.fileno(),),
+                        env={**{k: os.environ[k] for k in ("HOME", "TMPDIR", "PATH", "LANG") if k in os.environ},
+                             "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    )
+                atexit.register(self.close)
+            pieces = []
+            # Bound each model utterance. Fail the whole request if any piece is missing.
+            for start in range(0, len(text), 180):
+                data = text[start:start + 180].encode()
+                self._stream.sendall(struct.pack("!I",len(data)) + data)
+                size, = struct.unpack("!I",read_exact(self._stream, 4))
+                if not 44 < size <= 8_000_000:
+                    raise ValueError("invalid_audio")
+                with wave.open(io.BytesIO(read_exact(self._stream, size))) as chunk:
+                    pieces.append(chunk.readframes(chunk.getnframes()))
+                if sum(map(len,pieces)) + 44 > 8_000_000:
+                    raise ValueError("audio_too_large")
+            result = io.BytesIO()
+            with wave.open(result,"wb") as out:
+                out.setparams((1,2,22050,0,"NONE",""))
+                out.writeframes(b"".join(pieces))
+            return result.getvalue()
+        except (EOFError, OSError, ValueError, wave.Error):
+            self.close()
+            fail(503, "fairy_voice_generation_failed")
+        finally:
+            self._lock.release()
+
     @staticmethod
     def whisper_cli():
         configured = os.getenv("FAIRY_WHISPER_CLI", "").strip()
@@ -48,7 +136,11 @@ class VoiceService:
         model = Path(os.getenv("FAIRY_WHISPER_MODEL", ""))
         say = Path("/usr/bin/say")
         return {
-            "local_tts": sys.platform == "darwin" and say.is_file(),
+            "local_tts": self._ready() if self._configured() else sys.platform == "darwin" and say.is_file(),
+            "tts_provider": ("fairy_breeze2_reference" if self.profile == BREEZE_PROFILE else
+                             "fairy_qwen3_reference" if self._configured() else "system_say"),
+            "tts_name": ("Fairy 年轻女声·连贯降噪版" if self.profile == BREEZE_PROFILE else
+                         "Fairy 专属音色" if self._configured() else "系统音色"),
             "local_asr": whisper.is_file() and model.is_file(),
             "whisper_cli_configured": whisper.is_file(),
             "whisper_model_configured": model.is_file(),
@@ -57,6 +149,8 @@ class VoiceService:
         }
 
     def speak(self, text):
+        if self._configured():
+            return self._fairy_speech(text)
         say = Path("/usr/bin/say")
         if sys.platform != "darwin" or not say.is_file():
             fail(503, "local_tts_unavailable")

@@ -26,7 +26,9 @@ def native_url(database_url):
     if parsed.scheme != "postgresql":
         raise ValueError("postgresql_database_required")
     query = urlencode(parse_qsl(parsed.query, keep_blank_values=True), quote_via=quote)
-    return urlunsplit(parsed._replace(query=query))
+    # urlunsplit drops the empty authority in a socket-only DSN.
+    tail = urlunsplit(("", "", parsed.path, query, parsed.fragment))
+    return f"postgresql://{parsed.netloc}{tail}"
 
 
 def tool(name):
@@ -38,6 +40,11 @@ def tool(name):
         if candidate.is_file():
             return str(candidate)
     raise ValueError(f"{name}_required")
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def backup_database(database_url, target, *, snapshot=None):
@@ -75,7 +82,7 @@ def backup_database(database_url, target, *, snapshot=None):
         staging.unlink(missing_ok=True)
     return {
         "file": str(target),
-        "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        "sha256": file_sha256(target),
         "format": "postgresql_custom",
         "credentials_included": False,
     }
@@ -85,7 +92,7 @@ def restore_database(source, database_url, expected_sha256):
     source = Path(source).absolute()
     if not source.is_file() or source.is_symlink():
         raise ValueError("source_not_regular_backup")
-    if hashlib.sha256(source.read_bytes()).hexdigest() != expected_sha256:
+    if file_sha256(source) != expected_sha256:
         raise ValueError("backup_digest_mismatch")
     process = subprocess.run(
         [
@@ -175,6 +182,8 @@ def health_status(directory, max_age_hours=36):
             "stale": True,
             "error": "backup_status_not_recorded",
         }
+    if not isinstance(status, dict):
+        return {"status": "invalid", "healthy": False, "stale": True}
     result = dict(status)
     completed = result.get("completed_at")
     try:

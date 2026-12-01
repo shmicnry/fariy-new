@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from sqlalchemy import select
-from .store import Store, Event, now, view
+from .store import Store, Event, Record, now, view
 from .service import fail
 from .memories import MemoryService
 from .devices import DeviceService
@@ -38,6 +38,7 @@ from .autonomy import AutonomyService
 from .evolution import EvolutionService, ExperimentInput
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
+from . import web_search
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
 from .duplex import DuplexRuntime, DuplexSession
@@ -52,6 +53,10 @@ class Strict(BaseModel):
 
 class Text(Strict):
     text: str = Field(min_length=1, max_length=16000)
+
+
+class PublicSearch(Strict):
+    query: str = Field(min_length=1, max_length=500)
 
 
 class TurnInput(Text):
@@ -470,6 +475,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "principal": "confirmed_by_token",
             "storage": db.engine.dialect.name,
             "data_directory": os.getenv("FAIRY_DATA_ROOT"),
+            "web_search": bool(web_search.search_url()),
+            "identity_portrait": bool(os.getenv("FAIRY_DATA_ROOT") and (Path(os.environ["FAIRY_DATA_ROOT"]) / "identity/avatar/portrait.png").is_file()),
             "text_model": bool(model_settings.runtime()["ollama_model"]),
             "primary_provider": "ollama",
             "cloud_fallback_configured": model_settings.public()["cloud_ready"],
@@ -699,19 +706,24 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             id, body.revision, body.reason
         )
 
+    def assessment_records(kind):
+        rows = service.list(kind)
+        ids = sorted({ref for row in rows for ref in row.get("source_ids", [])})
+        eligible = set()
+        with db.sessions() as session:
+            for start in range(0, len(ids), 1000):
+                sources = session.scalars(select(Record).where(
+                    Record.scope == "owner", Record.id.in_(ids[start:start + 1000])
+                ))
+                eligible.update(source.id for source in sources if service.source_eligible(source))
+        for row in rows:
+            refs = row.get("source_ids", [])
+            row["source_eligible"] = bool(refs) and eligible.issuperset(refs)
+        return rows
+
     @api.get("/learning/quizzes")
     def quizzes():
-        with db.sessions() as s:
-            results = []
-            for row in service.list("quiz"):
-                quiz = service.get(s, row["id"], "quiz")
-                data = json.loads(quiz.payload)
-                row["source_eligible"] = all(
-                    service.source_eligible(service.get(s, source_id))
-                    for source_id in data["source_ids"]
-                )
-                results.append(row)
-            return results
+        return assessment_records("quiz")
 
     @api.post("/learning/quizzes/{id}/runs")
     async def run_quiz(id: str, body: RunInput, k=Depends(key)):
@@ -719,20 +731,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @api.get("/learning/assessment-runs")
     def assessment_runs():
-        with db.sessions() as s:
-            results = []
-            for row in service.list("assessment_attempt"):
-                record = service.get(s, row["id"], "assessment_attempt")
-                data = json.loads(record.payload)
-                refs = [
-                    service.get(s, source_id)
-                    for source_id in data.get("source_ids", [])
-                ]
-                row["source_eligible"] = all(
-                    service.source_eligible(ref) for ref in refs
-                )
-                results.append(row)
-            return results
+        return assessment_records("assessment_attempt")
 
     @api.post("/learning/assessment-runs/{id}/cancel")
     def stop_assessment(id: str):
@@ -1115,6 +1114,18 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @api.get("/maintenance/backup/status")
     def backup_status():
         return backup_health_status(app.state.backup_dir)
+
+    @api.post("/search/web")
+    async def search_public_web(body: PublicSearch):
+        return await web_search.search(body.query)
+
+    @api.get("/identity/portrait")
+    def identity_portrait():
+        root = os.getenv("FAIRY_DATA_ROOT")
+        path = Path(root) / "identity/avatar/portrait.png" if root else None
+        if not path or not path.is_file():
+            fail(404, "portrait_unavailable")
+        return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, no-store"})
 
     @api.get("/voice/status")
     def voice_status():
