@@ -155,6 +155,7 @@ struct ConversationView: View {
                                 } else {
                                     Text(turn.error ?? "回合已中断").foregroundStyle(.secondary)
                                 }
+                                TurnReceiptView(turn: turn)
                             }
                             .id(turn.id)
                         }

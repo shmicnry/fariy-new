@@ -1,4 +1,5 @@
-import {panelPair, sectionNav} from './workspace.js';
+import {showQuizReview} from './assessments.js';
+import {linkSection, panelPair, sectionNav} from './workspace.js';
 
 const evolutionSample = {
     name: '回答约束实验',
@@ -129,7 +130,9 @@ export async function renderAutonomy(ui) {
             await ui.refresh();
         })
     );
-    const candidates = (await api('autonomy/candidates')).filter(candidate => candidate.status === 'proposed');
+    const allCandidates = await api('autonomy/candidates');
+    const candidatesById = new Map(allCandidates.map(item => [item.id, item]));
+    const candidates = allCandidates.filter(candidate => candidate.status === 'proposed');
     if (!candidates.length) queue.append(el('p', '暂无待处理候选。', 'workspace-empty'));
     for (const candidate of candidates) {
         const row = el('article', undefined, 'memory-row autonomy-card');
@@ -137,7 +140,7 @@ export async function renderAutonomy(ui) {
             el('h3', candidate.title),
             el('p', candidate.reason),
             el('p', candidate.question),
-            el('small', candidate.estimated_minutes + ' 分钟 · ' + candidate.origin),
+            el('small', candidate.estimated_minutes + ' 分钟 · ' + ({quiz_mistake:'测验错题', learning_gap:'课程练习', owner_topic:'指定主题', world_conflict:'知识冲突'}[candidate.origin] || candidate.origin)),
             button('接受并加入目标', async () => {
                 await api('autonomy/candidates/' + candidate.id + '/accept', 'POST', {
                     revision: candidate.revision,
@@ -151,6 +154,9 @@ export async function renderAutonomy(ui) {
                 await ui.refresh();
             })
         );
+        if (candidate.type === 'quiz_review' && candidate.attempt_id) {
+            row.append(button('查看复习依据', () => showQuizReview(ui, candidate.attempt_id), 'secondary'));
+        }
         if (candidate.allowed_hosts && candidate.allowed_hosts.length) {
             row.append(el('small', '允许来源域名：' + candidate.allowed_hosts.join('、'), 'muted'));
         }
@@ -194,6 +200,13 @@ export async function renderAutonomy(ui) {
             ));
         }
         if (goal.summary) row.append(el('p', goal.summary));
+        const origin = candidatesById.get(goal.candidate_id);
+        if (origin?.type === 'quiz_review' && origin.attempt_id) {
+            const quizBank = el('a', '进入题库重测', 'button button-secondary');
+            linkSection(quizBank, 'assessments', 0, 'assessment');
+            row.append(el('p', origin.success_condition, 'muted'),
+                button('查看原作答', () => showQuizReview(ui, origin.attempt_id), 'secondary'), quizBank);
+        }
 
         if (goal.status === 'planned') {
             row.append(button('开始执行', async () => {

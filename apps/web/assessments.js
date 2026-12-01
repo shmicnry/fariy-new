@@ -1,4 +1,4 @@
-import {sectionNav, linkSection} from './workspace.js';
+import {evidenceDrawer, sectionNav, linkSection} from './workspace.js';
 import {
     explain
 } from './p1.js';
@@ -110,6 +110,34 @@ function draftQuestionEditor(ui, draft, parent) {
         }
         return result;
     };
+}
+
+export function showQuizReview(ui, attemptId) {
+    return evidenceDrawer(ui, '错题复盘', async () => {
+        const [runs, quizzes] = await Promise.all([ui.api('learning/assessment-runs'), ui.api('learning/quizzes')]);
+        const run = runs.find(item => item.id === attemptId);
+        return {run, quiz: quizzes.find(item => item.id === run?.quiz_id)};
+    }, ({run, quiz}) => {
+        const body = ui.el('section');
+        if (!quiz?.source_eligible || !run?.source_eligible || run.status !== 'completed') {
+            body.append(ui.el('p', '测验、作答或引用材料已不可用。', 'muted'));
+            return body;
+        }
+        body.append(ui.el('h3', quiz.title), ui.el('p', (run.mode === 'open_book' ? '开卷' : '闭卷') +
+            ' · 答对 ' + run.correct_count + ' / ' + run.total, 'muted'));
+        const failed = (run.outcomes || []).filter(item => item.correct === false);
+        if (!failed.length) body.append(ui.el('p', '没有可核对的错题明细。', 'muted'));
+        for (const item of failed) {
+            const q = quiz.questions.find(question => question.question_id === item.question_id);
+            if (!q) continue;
+            const row = ui.el('article', undefined, 'memory-row');
+            row.append(ui.el('h4', q.question), ui.el('p', '本次选择 · ' + (q.choices[item.selected_index] ?? '未记录')),
+                ui.el('p', '标准答案 · ' + q.choices[q.correct_index]));
+            body.append(row);
+        }
+        if (quiz.evidence) body.append(ui.el('h4', '出题原文依据'), ui.el('blockquote', quiz.evidence));
+        return body;
+    });
 }
 
 export async function renderAssessments(ui) {
@@ -414,6 +442,13 @@ export async function renderAssessments(ui) {
             progress.setAttribute('aria-label', '本次测验答对题数');
             progress.setAttribute('aria-valuetext', r.correct_count + ' / ' + r.total);
             row.append(progress);
+        }
+        if (r.status === 'completed' && r.source_eligible && r.correct_count < r.total) {
+            const actions = el('div', undefined, 'action-strip exam-followup');
+            const queue = el('a', '查看自主复习候选', 'button button-secondary');
+            linkSection(queue, 'evolution', 1);
+            actions.append(button('复盘错题', () => showQuizReview(ui, r.id), 'secondary'), queue);
+            row.append(actions);
         }
         if (r.status === 'completed' && !r.source_eligible) {
             row.append(el('p', '来源已失效，这次得分不再计入当前学习效果。', 'route-note'));

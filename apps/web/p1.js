@@ -1,8 +1,9 @@
 import {mountCardComposer} from './cards.js';
-import {linkSection, sectionNav, foldPanel, panelPair} from './workspace.js';
+import {evidenceDrawer, linkSection, sectionNav, foldPanel, panelPair} from './workspace.js';
 
 // Model settings, reviewed memory and conversation use the same authenticated API.
 const errors = {
+    quiz_review_stale: '这份复习依据已变化，请刷新候选并核对最新作答。',
     revision_conflict: '这条记录已更新，请刷新后再试。',
     empty_text: '请填写消息内容。',
     card_template_unavailable: '这个卡片模板已停用或删除，请重新选择。',
@@ -628,6 +629,22 @@ export async function renderMemories(ui) {
 let conversationDraft = '';
 export function clearConversationDraft() { conversationDraft = ''; }
 
+function showTurnReceipt(ui, id) {
+    return evidenceDrawer(ui, '本轮回执', () => ui.api('turns/' + encodeURIComponent(id) + '/receipt'), receipt => {
+        const list = ui.el('dl', undefined, 'turn-receipt');
+        const row = (label, value) => list.append(ui.el('dt', label), ui.el('dd', value));
+        row('输入接收', receipt.input.status === 'received' ? '已登记本轮输入' : '尚无可核对的输入记录');
+        const process = {processed:'回复已提交', pending:'仍在处理', interrupted:'本轮已中断', failed:'处理失败'};
+        row('语义处理', (process[receipt.processing.status] || '暂无处理凭据') + ' · 理解程度未经单独验证');
+        const names = {pending_review:'待审阅', confirmed:'已确认', rejected:'已拒绝', unavailable:'已不可用'};
+        const states = Object.entries(names).filter(([key]) => receipt.memory.counts[key] > 0)
+            .map(([key, label]) => label + ' ' + receipt.memory.counts[key] + ' 条');
+        row('长期记忆', states.join(' · ') || (receipt.memory.status === 'not_written' ? '本轮未写入长期记忆' : '暂无可核对的记录'));
+        row('动作执行', '暂无与本轮关联的执行回执');
+        return list;
+    });
+}
+
 export async function renderConversation(ui) {
     const cfg = await ui.api('models/config');
     const p = ui.panel('与 Fairy 对话');
@@ -1049,6 +1066,7 @@ export async function renderConversation(ui) {
                 if (r.cloud_skip_reason) article.append(ui.el('p', explain(r.cloud_skip_reason), 'route-note'));
                 if (r.local_outcome === 'needs_cloud' && !r.cloud_used) article.append(ui.el('p', '本机表示需要进一步协助，这条回答尚未解决问题。', 'route-note'))
             }
+            article.append(ui.button('查看本轮回执', () => showTurnReceipt(ui, t.id), 'secondary'));
             if (t.memory_proposal_ids?.length) {
                 const link = ui.el('a', '审阅本轮记忆提案');
                 link.href = '#memories';

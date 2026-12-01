@@ -236,3 +236,8 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
 .draft-questions .action-strip { margin-block: 6px 0; }
 
 .collection-tools .distribution-ring strong, .skill-heading h3, .memory-body h3, .exam-bank-row h3 { color: var(--ink); }
+
+.turn-receipt { margin: 0 0 16px; display: grid; grid-template-columns: auto minmax(0,1fr); gap: 0 16px; }
+.turn-receipt > * { margin: 0; padding-block: 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.turn-receipt dt { font-weight: 600; }
+.exam-result .exam-followup { grid-column: 1 / -1; }

@@ -275,3 +275,87 @@ private struct ApprovalReview: View {
         .navigationTitle("请求详情")
     }
 }
+
+struct TurnReceiptView: View {
+    @EnvironmentObject private var model: FairyModel
+    let turn: ChatTurn
+    @State private var expanded = false
+    @State private var revision = 0
+    @State private var content: Content = .loading
+
+    private enum Content {
+        case loading
+        case ready(TurnReceipt)
+        case failed(String)
+    }
+
+    private struct RequestKey: Equatable {
+        let expanded: Bool
+        let turnID: String
+        let status: String
+        let revision: Int
+        let connectionID: UUID
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    switch content {
+                    case .loading:
+                        ProgressView("读取回执…")
+                    case .ready(let receipt):
+                        LabeledContent("输入", value: receipt.input.status == "received" ? "已记录" : "未核实")
+                        LabeledContent("处理", value: receipt.processing.summary)
+                        LabeledContent("记忆", value: receipt.memory.summary)
+                        LabeledContent("执行", value: receipt.execution.status == "no_receipt" ? "暂无执行回执" : "未核实")
+                        Button("刷新回执") { revision += 1 }
+                    case .failed(let message):
+                        Text(message).foregroundStyle(.secondary)
+                        Button("重新读取") { revision += 1 }
+                    }
+                }
+                .font(.callout)
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 4)
+            }
+        } label: {
+            Label("本轮回执", systemImage: "checklist").font(.caption.weight(.medium))
+        }
+        .task(id: RequestKey(expanded: expanded, turnID: turn.id, status: turn.status,
+                            revision: revision, connectionID: model.connectionID)) {
+            guard expanded else { return }
+            content = .loading
+            do {
+                let value = try await model.connectedClient().turnReceipt(turn.id)
+                if !Task.isCancelled { content = .ready(value) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                let failure = error as NSError
+                let message = failure.domain == "FairyAPI" && failure.code == 404
+                    ? "此回执当前不可用，请检查服务版本或刷新本轮记录。"
+                    : failure.localizedDescription
+                content = .failed(message)
+            }
+        }
+    }
+}
+
+extension TurnReceipt.Processing {
+    var summary: String {
+        let progress = ["pending": "正在处理", "processed": "已处理",
+                        "failed": "处理失败", "interrupted": "已中断"][status] ?? "状态未核实"
+        return progress + (understandingVerified ? " · 理解已核实" : " · 理解未核实")
+    }
+}
+
+extension TurnReceipt.Memory {
+    var summary: String {
+        if status == "not_written" { return "无记忆写入" }
+        let labels = [("待审阅", counts.pendingReview), ("已确认", counts.confirmed),
+                      ("已拒绝", counts.rejected), ("记录不可用", counts.unavailable)]
+        let details = labels.filter { $0.1 > 0 }.map { "\($0.0) \($0.1)" }
+        return details.isEmpty ? "状态未核实" : details.joined(separator: " · ")
+    }
+}

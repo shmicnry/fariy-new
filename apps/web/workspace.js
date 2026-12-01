@@ -19,11 +19,11 @@ function link(ui, title, route, variant = 'secondary') {
 // Preserve the selected task across data refreshes without rebuilding its forms on tab changes.
 const selectedSections = new Map();
 
-export function linkSection(anchor, route, index) {
+export function linkSection(anchor, route, index, sectionKey = route) {
     anchor.href = '#' + route;
     anchor.onclick = event => {
         if (!event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-            selectedSections.set(route, index);
+            selectedSections.set(sectionKey, index);
         }
     };
 }
@@ -72,6 +72,30 @@ export function sectionNav(ui, key, sections, initial = 0) {
         ? saved.index : selectedSections.get(key);
     select(remembered ?? initial);
     return select;
+}
+
+export function evidenceDrawer(ui, title, read, render) {
+    const body = ui.el('div', undefined, 'evidence-drawer');
+    const status = ui.el('p', '正在读取记录…', 'muted');
+    status.setAttribute('role', 'status');
+    body.append(status);
+    ui.openDialog(title, body, {variant:'drawer'});
+    const load = async () => {
+        body.replaceChildren(status);
+        status.textContent = '正在读取记录…';
+        try {
+            const data = await read();
+            if (!body.closest('dialog')?.open) return false;
+            body.replaceChildren(render(data));
+        } catch (error) {
+            if (!body.closest('dialog')?.open) return false;
+            status.textContent = String(error.message).startsWith('404')
+                ? '这条记录已不可用。' : '暂时无法读取记录。';
+        }
+        if (body.closest('dialog')?.open) body.append(ui.button('重新读取', load, 'secondary'));
+        return false;
+    };
+    return load();
 }
 
 export function foldPanel(ui, panel) {

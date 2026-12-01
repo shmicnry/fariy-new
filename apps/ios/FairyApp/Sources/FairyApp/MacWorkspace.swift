@@ -310,6 +310,7 @@ private struct MacConversation: View {
                     Text(turn.status == "interrupted" ? "已中断" : "本轮没有返回回答")
                         .foregroundStyle(.secondary)
                 }
+                TurnReceiptView(turn: turn)
             }
             .padding(.leading, 12)
             .overlay(alignment: .leading) { Rectangle().fill(Color.accentColor.opacity(0.4)).frame(width: 2) }

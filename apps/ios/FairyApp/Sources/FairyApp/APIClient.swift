@@ -11,6 +11,32 @@ struct ChatTurn: Codable, Identifiable {
     let cloudUsed: Bool?
 }
 
+struct TurnReceipt: Decodable {
+    struct Stage: Decodable {
+        let status: String
+    }
+    struct Processing: Decodable {
+        let status: String
+        let understandingVerified: Bool
+    }
+    struct Memory: Decodable {
+        struct Counts: Decodable {
+            let pendingReview: Int
+            let confirmed: Int
+            let rejected: Int
+            let unavailable: Int
+        }
+        let status: String
+        let counts: Counts
+    }
+
+    let turnId: String
+    let input: Stage
+    let processing: Processing
+    let memory: Memory
+    let execution: Stage
+}
+
 struct TransferItem: Codable, Identifiable {
     let id: String
     let filename: String
@@ -416,6 +442,12 @@ actor FairyAPI {
 
     func turns() async throws -> [ChatTurn] {
         return try decoder.decode([ChatTurn].self, from: await request("turns"))
+    }
+
+    func turnReceipt(_ id: String) async throws -> TurnReceipt {
+        let receipt = try decoder.decode(TurnReceipt.self, from: await request("turns/\(id)/receipt"))
+        guard receipt.turnId == id else { throw URLError(.badServerResponse) }
+        return receipt
     }
 
     func send(_ text: String, routing: String = "auto") async throws -> ChatTurn {
