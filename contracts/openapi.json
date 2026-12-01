@@ -4901,7 +4901,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/CognitionSnapshot"
+                }
               }
             }
           },
@@ -5377,6 +5379,33 @@
         ],
         "title": "Assessment"
       },
+      "Attention": {
+        "properties": {
+          "focus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MindFocus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "alternatives": {
+            "items": {
+              "$ref": "#/components/schemas/MindFocus"
+            },
+            "type": "array",
+            "title": "Alternatives"
+          }
+        },
+        "type": "object",
+        "required": [
+          "focus",
+          "alternatives"
+        ],
+        "title": "Attention"
+      },
       "Candidate": {
         "properties": {
           "name": {
@@ -5704,6 +5733,84 @@
           "name"
         ],
         "title": "CloudProfile"
+      },
+      "CognitionSnapshot": {
+        "properties": {
+          "memories": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Memories"
+          },
+          "courses": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Courses"
+          },
+          "pending_turns": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Pending Turns"
+          },
+          "goals": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Goals"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/MindSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
+          "seeds": {
+            "items": {
+              "$ref": "#/components/schemas/TendencySeed"
+            },
+            "type": "array",
+            "title": "Seeds"
+          },
+          "attention": {
+            "$ref": "#/components/schemas/Attention"
+          },
+          "layers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Layers"
+          },
+          "projection_only": {
+            "type": "boolean",
+            "const": true,
+            "title": "Projection Only"
+          }
+        },
+        "type": "object",
+        "required": [
+          "memories",
+          "courses",
+          "pending_turns",
+          "goals",
+          "sources",
+          "seeds",
+          "attention",
+          "layers",
+          "projection_only"
+        ],
+        "title": "CognitionSnapshot"
       },
       "Config": {
         "properties": {
@@ -6327,6 +6434,109 @@
           "decision"
         ],
         "title": "MemoryReview"
+      },
+      "MindFlow": {
+        "properties": {
+          "source_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Source Ids"
+          },
+          "related_memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Related Memory Ids"
+          },
+          "seed_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Seed Ids"
+          },
+          "next_step": {
+            "type": "string",
+            "enum": [
+              "inspect_turn",
+              "inspect_goal",
+              "practice",
+              "review"
+            ],
+            "title": "Next Step"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_ids",
+          "related_memory_ids",
+          "seed_ids",
+          "next_step"
+        ],
+        "title": "MindFlow"
+      },
+      "MindFocus": {
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "title": "Node Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "pending_turn",
+              "active_goal",
+              "practice_course",
+              "review_course"
+            ],
+            "title": "Kind"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "flow": {
+            "$ref": "#/components/schemas/MindFlow"
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id",
+          "kind",
+          "reason",
+          "flow"
+        ],
+        "title": "MindFocus"
+      },
+      "MindSource": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "evidence",
+              "material"
+            ],
+            "title": "Kind"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "title"
+        ],
+        "title": "MindSource"
       },
       "ModelConfig": {
         "properties": {
@@ -6979,6 +7189,71 @@
         "additionalProperties": false,
         "type": "object",
         "title": "TaskRoute"
+      },
+      "TendencySeed": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "const": "tendency_seed",
+            "title": "Kind"
+          },
+          "basis": {
+            "type": "string",
+            "const": "repeated_reviewed_statement",
+            "title": "Basis"
+          },
+          "subject": {
+            "type": "string",
+            "enum": [
+              "owner",
+              "assistant"
+            ],
+            "title": "Subject"
+          },
+          "statement": {
+            "type": "string",
+            "title": "Statement"
+          },
+          "memory_count": {
+            "type": "integer",
+            "title": "Memory Count"
+          },
+          "source_count": {
+            "type": "integer",
+            "title": "Source Count"
+          },
+          "memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Memory Ids"
+          },
+          "source_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Source Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "basis",
+          "subject",
+          "statement",
+          "memory_count",
+          "source_count",
+          "memory_ids",
+          "source_ids"
+        ],
+        "title": "TendencySeed"
       },
       "TranscriptionInput": {
         "properties": {

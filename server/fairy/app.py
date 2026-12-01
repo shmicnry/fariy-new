@@ -18,6 +18,7 @@ from sqlalchemy import select
 from .store import Store, Event, Record, now, view
 from .service import fail
 from .memories import MemoryService
+from .cognition_snapshot import CognitionSnapshot, cognition_snapshot
 from .devices import DeviceService
 from .model_settings import ModelSettings, ModelConfig
 from .models import ModelRouter
@@ -1296,17 +1297,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     async def duplex_work_cancel(id: str):
         return await duplex.cancel_work(id)
 
-    @api.get("/cognition/snapshot")
-    def cognition():
-        return {
-            "memories": service.list("memory"),
-            "courses": service.list("course"),
-            "pending_turns": [
-                x for x in service.list("turn") if x["status"] == "pending"
-            ],
-            "layers": ["perception", "workspace", "self", "consolidated"],
-            "projection_only": True,
-        }
+    @api.get("/cognition/snapshot", response_model=CognitionSnapshot)
+    def cognition(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return cognition_snapshot(service)
 
     def owner_only(session):
         if session["device_id"]:
