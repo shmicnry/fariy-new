@@ -1171,3 +1171,61 @@ def test_profile_validation_rejects_bad_refs_and_ids(factory):
         ),
     )
     assert r.status_code == 422 and "cloud_profile_key_required" in r.text
+
+
+def test_turn_receipt_input_processing_and_action_are_independent(factory):
+    app, client = factory()
+    svc = app.state.service
+    turn = svc.start_turn("私人测试输入", "turn")
+    path = f"/v2/turns/{turn['id']}/receipt"
+    assert TestClient(app).get(path).status_code == 401
+    pending = client.get(path)
+    assert pending.status_code == 200 and pending.headers["cache-control"] == "no-store"
+    data = pending.json()
+    assert data["input"]["status"] == "received"
+    assert data["processing"] == {"status": "pending", "understanding_verified": False}
+    assert data["memory"]["status"] == "not_written"
+    assert data["execution"]["status"] == "no_receipt"
+    assert "私人测试输入" not in pending.text
+
+    svc.cancel(turn["id"])
+    assert client.get(path).json()["processing"]["status"] == "interrupted"
+    failed = svc.start_turn("测试异常", "turn-fail")
+    svc.finish_turn(failed["id"], error="model_failed")
+    assert client.get(f"/v2/turns/{failed['id']}/receipt").json()["processing"]["status"] == "failed"
+
+    completed = svc.start_turn("测试普通回合", "turn-complete")
+    svc.finish_turn(completed["id"], text="已执行动作")
+    observed = client.get(f"/v2/turns/{completed['id']}/receipt").json()
+    assert observed["processing"] == {"status": "processed", "understanding_verified": False}
+    assert observed["execution"]["status"] == "no_receipt"
+
+
+@pytest.mark.parametrize("retire", ["correct", "forget"])
+def test_turn_receipt_uses_current_review_state_without_exposing_text(factory, retire):
+    app, client = factory()
+    svc = app.state.service
+    turn = svc.start_turn("测试偏好绿茶，也喜欢浅色", "turn")
+    path = f"/v2/turns/{turn['id']}/receipt"
+    result = svc.finish_turn(turn["id"], text="私人答复", proposals=[
+        {"quote": "偏好绿茶", "category": "fact"}, {"quote": "喜欢浅色", "category": "fact"}
+    ])
+    proposals = result["memory_proposal_ids"]
+    assert client.get(path).json()["memory"]["counts"]["pending_review"] == 2
+    for index, decision in enumerate(["approve", "reject"]):
+        response = post(client, f"memory/proposals/{proposals[index]}/review",
+                        {"revision": 1, "decision": decision}, "review-" + decision)
+        assert response.status_code == 200, response.text
+    receipt = client.get(path)
+    assert receipt.json()["memory"] == {
+        "status": "mixed",
+        "counts": {"pending_review": 0, "confirmed": 1, "rejected": 1, "unavailable": 0},
+    }
+    assert "偏好绿茶" not in receipt.text and "私人答复" not in receipt.text
+    memory = client.get("/v2/memories").json()[0]
+    if retire == "correct":
+        assert correction(client, memory).status_code == 200
+    else:
+        assert client.delete(f"/v2/memories/{memory['id']}?revision={memory['revision']}").status_code == 200
+    assert client.get(path).status_code == 404
+    assert client.get(f"/v2/turns/{memory['id']}/receipt").status_code == 404

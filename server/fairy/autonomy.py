@@ -8,8 +8,11 @@ import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import cast, func, select
+from sqlalchemy.dialects.postgresql import JSONB
+
 from .service import Service, fail
-from .store import view
+from .store import Record, view
 
 
 class AutonomyService(Service):
@@ -339,14 +342,89 @@ class AutonomyService(Service):
             )
             return dict(view(goal), **self._summary_view(goal))
 
+    @staticmethod
+    def _latest_quiz_runs(session, quiz_id=None, mode=None):
+        # An older, slower run cannot displace a newer completed run.
+        payload = cast(Record.payload, JSONB)
+        quiz = payload["quiz_id"].astext
+        book = payload["mode"].astext
+        position = func.row_number().over(
+            partition_by=[quiz, book], order_by=[Record.created_at.desc(), Record.id.desc()]
+        ).label("position")
+        query = select(Record.id, position).where(
+            Record.scope == "owner", Record.kind == "assessment_attempt",
+            Record.status == "completed",
+        )
+        if quiz_id is not None:
+            query = query.where(quiz == quiz_id, book == mode)
+        ranked = query.subquery()
+        return session.scalars(select(Record).join(ranked, Record.id == ranked.c.id)
+                               .where(ranked.c.position == 1).order_by(Record.created_at, Record.id))
+
+    def _quiz_review(self, session, run):
+        data = json.loads(run.payload)
+        missed = [item["question_id"] for item in data.get("outcomes", [])
+                  if item.get("correct") is False]
+        if not missed or data.get("scoring") != "deterministic_exact_choice":
+            return None
+        quiz = session.get(Record, data["quiz_id"])
+        if not quiz or quiz.kind != "quiz" or quiz.scope != "owner" or quiz.status != "active":
+            return None
+        definition = json.loads(quiz.payload)
+        refs = definition.get("source_ids", [])
+        if not refs or set(data["source_ids"]) != {*refs, quiz.id}:
+            return None
+        for ref in refs:
+            source = session.get(Record, ref)
+            if not source or source.scope != "owner" or source.kind != "material" or not self.source_eligible(source):
+                return None
+        positions = [str(index) for index, question in enumerate(definition["questions"], 1)
+                     if question["question_id"] in missed]
+        if len(positions) != len(missed):
+            return None
+        label = "开卷" if data["mode"] == "open_book" else "闭卷"
+        return {
+            "type": "quiz_review", "origin": "quiz_mistake", "status": "proposed",
+            "dedupe_key": "quiz_review:" + run.id,
+            "title": "复习错题：" + definition["title"],
+            "reason": f"最近一次{label}作答答对 {data['correct_count']} / {data['total']} 道。",
+            "question": "请对照引用材料，核对第 " + "、".join(positions) + " 题的错误选项。",
+            "success_condition": f"结合原文说明错因，再按{label}模式重做这份测验，核对逐题结果。",
+            "estimated_minutes": 10, "mode": data["mode"],
+            "missed_question_ids": missed, "quiz_id": quiz.id, "attempt_id": run.id,
+            "source_ids": [*refs, quiz.id, run.id],
+        }
+
+    def _refresh_quiz_reviews(self, session, candidates, existing):
+        created = []
+        available = set()
+        for run in self._latest_quiz_runs(session):
+            proposal = self._quiz_review(session, run)
+            if not proposal:
+                continue
+            key = proposal["dedupe_key"]
+            available.add(key)
+            if key not in existing:
+                row = self.db.add(session, "owner", "autonomy_candidate", proposal)
+                created.append(view(row))
+                self.db.emit(session, "owner", "autonomy.candidate_created",
+                             {"id": row.id, "type": "quiz_review"})
+        for row, data in candidates:
+            if (data.get("type") == "quiz_review" and data.get("status") == "proposed"
+                    and data["dedupe_key"] not in available):
+                data["status"] = "superseded"
+                row.revision += 1
+                row.payload = json.dumps(data)
+                self.db.emit(session, "owner", "autonomy.candidate_superseded", {"id": row.id})
+        return created
+
     def refresh(self):
         created = []
         with self.db.tx() as session:
-            existing = {
-                json.loads(row.payload).get("dedupe_key")
-                for row in self.rows(session, "autonomy_candidate")
-                if row.status == "active"
-            }
+            candidates = [(row, json.loads(row.payload))
+                          for row in self.rows(session, "autonomy_candidate") if row.status == "active"]
+            existing = {data.get("dedupe_key") for _, data in candidates}
+            created.extend(self._refresh_quiz_reviews(session, candidates, existing))
             for course in self.rows(session, "course"):
                 data = json.loads(course.payload)
                 if course.status != "active" or data.get("stage") != "needs_practice":
@@ -482,6 +560,10 @@ class AutonomyService(Service):
             config = self._config(session)
             if not config.get("autonomy_enabled", False):
                 fail(409, "autonomy_disabled")
+            if data["type"] == "quiz_review":
+                run = self._latest_quiz_runs(session, data["quiz_id"], data["mode"]).first()
+                if not run or run.id != data["attempt_id"] or not self._quiz_review(session, run):
+                    fail(409, "quiz_review_stale")
             budget = self.budget(session)
             if (
                 data["estimated_minutes"] > budget["remaining_minutes"]

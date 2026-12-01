@@ -6,11 +6,67 @@ import hashlib
 import json
 import re
 from .service import Service, fail
-from .store import Request, view, now
+from sqlalchemy import select, text
+from .store import Record, Request, view, now
 from .identity import infer_subject, normalized_fact, personal_question
 
 
 class MemoryService(Service):
+    def turn_receipt(self, turn_id):
+        """Project the turn's own recorded proposals; never re-emit private text."""
+        with self.db.sessions() as session:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            turn = self.get(session, turn_id, "turn")
+            if turn.status in ("deleted", "invalidated"):
+                fail(404, "record_not_found")
+            data = json.loads(turn.payload)
+            evidence_id = data.get("evidence_id")
+            source = session.get(Record, evidence_id) if evidence_id else None
+            received = bool(source and source.scope == turn.scope and source.kind == "evidence"
+                            and self.source_eligible(source))
+            processing = turn.status if turn.status in ("pending", "interrupted", "failed") else "unverified"
+            if turn.status == "completed" and isinstance(data.get("reply"), str):
+                processing = "processed"
+
+            # finish_turn writes at most six distinct proposal IDs. A proposal remains
+            # historical after approval; confirm against the current, source-bound memory.
+            proposal_ids = set(data.get("memory_proposal_ids") or [])
+            counts = dict(pending_review=0, confirmed=0, rejected=0, unavailable=0)
+            proposals = session.scalars(select(Record).where(
+                Record.id.in_(proposal_ids), Record.scope == turn.scope,
+                Record.kind == "memory_proposal",
+            )).all() if proposal_ids else []
+            counts["unavailable"] = len(proposal_ids) - len(proposals)
+            for proposal in proposals:
+                payload = json.loads(proposal.payload)
+                state = "unavailable"
+                if received and evidence_id in payload.get("source_ids", []):
+                    if proposal.status == "pending":
+                        state = "pending_review"
+                    elif proposal.status == "rejected":
+                        state = "rejected"
+                    elif proposal.status == "approved" and payload.get("memory_id"):
+                        memory = session.get(Record, payload["memory_id"])
+                        if (memory and memory.scope == turn.scope and memory.kind == "memory"
+                                and self.source_eligible(memory)
+                                and evidence_id in json.loads(memory.payload).get("source_ids", [])):
+                            state = "confirmed"
+                counts[state] += 1
+            states = [name for name, count in counts.items() if count]
+            if states:
+                memory_status = states[0] if len(states) == 1 else "mixed"
+            elif turn.status == "completed" and "memory_proposal_ids" not in data:
+                memory_status = "unavailable"
+            else:
+                memory_status = "not_written"
+            return {
+                "turn_id": turn.id,
+                "input": {"status": "received" if received else "unverified"},
+                "processing": {"status": processing, "understanding_verified": False},
+                "memory": {"status": memory_status, "counts": counts},
+                "execution": {"status": "no_receipt"},
+            }
+
     def ground_memory_reply(self, text, proposal_ids, user_text=""):
         if (
             proposal_ids

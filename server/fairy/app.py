@@ -44,7 +44,7 @@ from .semantic import SemanticService
 from .duplex import DuplexRuntime, DuplexSession
 from .web_login import COOKIE, WebLogin, matching_origin
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 
 class Strict(BaseModel):
@@ -61,6 +61,39 @@ class PublicSearch(Strict):
 
 class TurnInput(Text):
     routing: Literal["auto", "local_only", "cloud_assist"] = "auto"
+
+
+class ReceiptInput(Strict):
+    status: Literal["received", "unverified"]
+
+
+class ReceiptProcessing(Strict):
+    status: Literal["pending", "processed", "failed", "interrupted", "unverified"]
+    understanding_verified: Literal[False]
+
+
+class ReceiptMemoryCounts(Strict):
+    pending_review: int = Field(ge=0)
+    confirmed: int = Field(ge=0)
+    rejected: int = Field(ge=0)
+    unavailable: int = Field(ge=0)
+
+
+class ReceiptMemory(Strict):
+    status: Literal["not_written", "pending_review", "confirmed", "rejected", "unavailable", "mixed"]
+    counts: ReceiptMemoryCounts
+
+
+class ReceiptExecution(Strict):
+    status: Literal["no_receipt"]
+
+
+class TurnReceipt(Strict):
+    turn_id: str
+    input: ReceiptInput
+    processing: ReceiptProcessing
+    memory: ReceiptMemory
+    execution: ReceiptExecution
 
 
 class MemoryProposal(Text):
@@ -571,6 +604,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @api.get("/turns")
     def turns():
         return service.list("turn")
+
+    @api.get("/turns/{id}/receipt", response_model=TurnReceipt)
+    def turn_receipt(id: str, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return service.turn_receipt(id)
 
     @api.post("/turns/{id}/cancel")
     def cancel(id: str):
