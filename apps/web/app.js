@@ -1,4 +1,4 @@
-import {character, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
+import {character, takeMindDestination, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
 import {renderCognitionGraph} from './explorers.js';
 import {renderCardTemplates} from './cards.js';
 import {
@@ -35,6 +35,7 @@ let serviceCapabilities = {};
 const access = document.querySelector(".access-screen");
 let eventRefresh = null;
 let conversationRefresh = null;
+let mindBrowsing = {};
 let routeDirty = false;
 let pendingUpdates = 0;
 let routeLoadingToken = 0;
@@ -343,7 +344,8 @@ const notificationRoutes = [
     [/^memory\.|^sources\./, '记忆与来源已更新', ['mind', 'memories', 'chat']],
     [/^learning\./, '学习进度已更新', ['overview', 'mind', 'learning', 'assessments', 'evolution']],
     [/^skill\./, '技能状态已更新', ['skills', 'mac', 'overview']],
-    [/^autonomy\./, '自主学习候选已更新', ['evolution', 'flows', 'overview']],
+    [/^autonomy\./, '自主学习候选已更新', ['evolution', 'flows', 'overview', 'mind']],
+    [/^input\.received$|^turn\./, null, ['mind'], false],
     [/^evolution\./, '进化实验已更新', ['evolution', 'flows']],
     [/^approval\.|^note\./, '待确认操作已更新', ['approvals', 'cards', 'overview']],
     [/^card\./, '卡片已更新', ['cards']],
@@ -603,7 +605,10 @@ async function render() {
     routeDirty = false;
     pendingUpdates = 0;
     $('syncNotice').hidden = true;
+    const recordDestination = takeMindDestination(route);
+    const wasSearchingMind = route === 'mind' && document.activeElement?.getAttribute('aria-label') === '搜索识海';
     const routeChanged = document.querySelector('main').dataset.route !== route;
+    if (routeChanged) mindBrowsing = {};
     document.querySelector('main').dataset.route = route;
     $('title').textContent = names[route] || 'Fairy';
     $('pageGroup').textContent = routeGroups[route] || '工作台';
@@ -634,6 +639,7 @@ async function render() {
     if (!connected) return;
     const ui = {
         capabilities: serviceCapabilities,
+        mindBrowsing,
         api,
         apiResponse,
         icon,
@@ -654,6 +660,18 @@ async function render() {
     beginRouteLoading(route);
     try {
         await renderRoute(route, ui);
+        if (view.isConnected && recordDestination) {
+            const record = [...view.querySelectorAll('[data-work-id]')].find(item => item.dataset.workId === recordDestination);
+            if (record) {
+                if (record.tagName === 'DETAILS') record.open = true;
+                record.tabIndex = -1;
+                record.focus({preventScroll:true});
+                record.scrollIntoView({block:'nearest'});
+            } else showToast('这条工作记录已更新，请查看当前列表。');
+        }
+        if (view.isConnected && wasSearchingMind && document.activeElement === document.body) {
+            view.querySelector('[aria-label="搜索识海"]')?.focus({preventScroll:true});
+        }
     } catch (error) {
         if (view.isConnected) {
             view.replaceChildren();
@@ -851,6 +869,7 @@ async function renderRoute(route, ui) {
         });
         for (const course of courses) {
             const card = el('details', undefined, 'course-card');
+            card.dataset.workId = course.id;
             card.dataset.stage = courseStage(course);
             const label = el('summary', undefined, 'course-summary');
             label.append(recordTitle(ui, course.title), el('span', course.mastered ? '已掌握' : statusName(course.stage), 'workspace-badge'));
@@ -1498,6 +1517,13 @@ async function startSession() {
         }
         const currentRoute = location.hash.slice(1) || 'overview';
         if (currentRoute === 'overview' && conversation?.onOverviewEvent?.(event, meta)) return;
+        if (currentRoute === 'mind' && meta?.routes.includes('mind')) {
+            clearTimeout(eventRefresh);
+            eventRefresh = setTimeout(() => {
+                if (location.hash === '#mind') run(renderPreservingScroll);
+            }, 120);
+            return;
+        }
         if (meta?.routes.includes(currentRoute) && currentRoute !== 'chat') {
             clearTimeout(eventRefresh);
             if (routeDirty || document.activeElement?.closest('#content input, #content textarea, #content select')) {
@@ -1559,6 +1585,8 @@ function showLogin(session, message = '') {
 async function returnToLogin(message = '') {
     clearTimeout(approvalDeadlineTimer);
     ++reminderSession;
+    mindBrowsing = {};
+    takeMindDestination(null);
     for (const timer of reminderTimers.values()) clearTimeout(timer);
     reminderTimers.clear();
     connected = false;

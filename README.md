@@ -1,6 +1,8 @@
 # Fairy · fariy-new
 
-本轮更新：[回合回执与错题复习报告](docs/implementation/Fairy-小凌设计对照与实现报告-2026-12-02.md)。Web、macOS 和 iPhone 可核对本轮输入、处理、记忆与执行状态。网页学习测验可从固定题错答进入有原文依据的自主复习候选，经主人确认和预算校验后建立目标。
+识海更新：[四层识海、心光与心流](docs/implementation/Fairy-四层识海与种子工作台-2026-12-02.md)。从当前焦点可以追溯原文、共源记忆及种子线索，并返回对应的对话、目标或练习。
+
+上一轮更新：[回合回执与错题复习报告](docs/implementation/Fairy-小凌设计对照与实现报告-2026-12-02.md)。Web、macOS 和 iPhone 可核对本轮输入、处理、记忆与执行状态。网页学习测验可从固定题错答进入有原文依据的自主复习候选，经主人确认和预算校验后建立目标。
 
 最新设计规范：[Fairy UI 设计语言与交互规范 v1.1](docs/implementation/Fairy-UI设计语言与交互规范-v1.md)，对应本地 Skill：`$fairy-ui-design`。
 

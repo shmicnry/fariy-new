@@ -1,3 +1,5 @@
+import {linkMindRecord} from './workspace.js';
+
 const short = (value, length = 52) => {
     const chars = Array.from(String(value ?? ''));
     return chars.length > length ? chars.slice(0, length).join('') + '…' : chars.join('');
@@ -92,13 +94,14 @@ function drawEdges(stage, canvas, edges, nodes, selected) {
 }
 
 export async function renderCognitionGraph(ui) {
-    const p = ui.panel('四层认知图谱');
-    const [snapshot, goals, sources] = await Promise.all([
-        ui.api('cognition/snapshot'),
-        ui.api('autonomy/goals').catch(() => []),
-        ui.api('learning/sources').catch(() => []),
-    ]);
-    const {search, toolbar, main, inspector} = explorer(ui, p, '搜索识海', '节点名称、记忆正文或来源 ID');
+    const snapshot = await ui.api('cognition/snapshot');
+    const workbench = ui.panel('心光与心流');
+    if (!snapshot.attention || !Array.isArray(snapshot.sources) || !Array.isArray(snapshot.seeds)) {
+        workbench.append(ui.el('p', '当前服务版本尚未提供四层识海快照，请更新 Fairy 服务后重新打开。', 'route-note'));
+        return;
+    }
+    const p = ui.panel('四层识海');
+    const {search, toolbar, main, inspector} = explorer(ui, p, '搜索识海', '节点名称、来源或记忆');
     const goToMemory = ui.el('a', '记忆审阅');
     goToMemory.href = '#memories';
     toolbar.append(goToMemory);
@@ -106,18 +109,30 @@ export async function renderCognitionGraph(ui) {
     const memories = snapshot.memories || [];
     const courses = snapshot.courses || [];
     const turns = snapshot.pending_turns || [];
+    const goals = snapshot.goals || [];
+    const sources = snapshot.sources || [];
+    const seeds = (snapshot.seeds || []).map(seed => ({...seed, title: seed.statement}));
+    const subjects = [['owner','关于你'], ['assistant','关于 Fairy']].flatMap(([subject, title]) => {
+        const memoryIds = memories.filter(memory => memory.subject === subject).map(memory => memory.id);
+        return memoryIds.length ? [{id:'subject:' + subject, kind:'subject_summary', title, memory_ids:memoryIds}] : [];
+    });
     const sourceRecords = new Map(sources.map(source => [source.id, source]));
-    const knownIds = new Set([...memories, ...courses, ...turns, ...goals].map(item => item.id));
-    const sourceIds = [...new Set([...memories, ...courses, ...goals].flatMap(item => item.source_ids || []))].filter(id => !knownIds.has(id));
     const groups = [
-        ['感知接入层', '来源与当前输入', [...turns, ...sourceIds.map(id => ({id, title: sourceRecords.get(id)?.title || '对话或材料来源'}))]],
-        ['记忆证据层', '可召回的长期记忆', memories],
-        ['认知合成层', '阅读、练习与验证', courses],
-        ['意识协调层', '自主目标与执行状态', goals],
+        ['前五识 · 感知接入', '输入与原文', [...turns, ...sources]],
+        ['意识层 · 工作面', '课程与目标', [...courses, ...goals]],
+        ['末那识 · 自我与关系', '按已确认主体归集', subjects],
+        ['阿赖耶识 · 藏识与种子', '确认记忆与种子线索', [...memories, ...seeds]],
     ];
     const all = new Map(groups.flatMap(([name,, entries]) => entries.map(record => [record.id, {record, name}])));
-    const edges = [...all.values()].flatMap(({record}) => (record.source_ids || [])
-        .filter(id => all.has(id) && id !== record.id).map(id => [id, record.id]));
+    const nodeTitle = record => record.title || record.text || (record.kind === 'evidence' ? '对话原文' : record.id);
+    const edges = [...all.values()].flatMap(({record}) => [...new Set([
+        ...(record.memory_ids || []), ...(record.source_ids || []), ...(record.evidence_id ? [record.evidence_id] : [])
+    ])].filter(id => all.has(id) && id !== record.id).map(id => [id, record.id]));
+    const browsing = ui.mindBrowsing || {};
+    search.value = browsing.query || '';
+    const attention = snapshot.attention || {};
+    const focus = all.has(attention.focus?.node_id) ? attention.focus : null;
+    const alternatives = (attention.alternatives || []).filter(item => all.has(item.node_id));
     const graph = ui.el('div', undefined, 'cognition-graph');
     const wires = ui.el('canvas', undefined, 'cognition-wires');
     wires.setAttribute('aria-hidden', 'true');
@@ -128,14 +143,16 @@ export async function renderCognitionGraph(ui) {
     directory.setAttribute('aria-label', '按层浏览所有节点');
     directory.hidden = true;
     main.append(viewport, directory);
-    let selected = memories.at(-1)?.id || courses.at(-1)?.id || all.keys().next().value;
+    let selected = (all.has(browsing.selected) && browsing.selected) || focus?.node_id || seeds[0]?.id || memories.at(-1)?.id || all.keys().next().value;
     const buttons = new Map();
     const updateLines = () => drawEdges(graph, wires, edges, buttons, selected);
-    let zoom = 1;
-    const zoomCaption = ui.el('span', '100%', 'muted');
+    let zoom = browsing.zoom || 1;
+    graph.style.setProperty('--graph-zoom', zoom);
+    const zoomCaption = ui.el('span', Math.round(zoom * 100) + '%', 'muted');
     const scale = delta => {
         zoom = delta === 0 ? 1 : Math.max(1, Math.min(1.6, zoom + delta));
         graph.style.setProperty('--graph-zoom', zoom);
+        browsing.zoom = zoom;
         zoomCaption.textContent = Math.round(zoom * 100) + '%';
     };
     const zoomTools = ui.el('div', undefined, 'graph-zoom');
@@ -147,6 +164,7 @@ export async function renderCognitionGraph(ui) {
     );
     const modes = ui.el('div', undefined, 'button-row graph-modes');
     const setListMode = enabled => {
+        browsing.listMode = enabled;
         viewport.hidden = enabled;
         directory.hidden = !enabled;
         zoomTools.hidden = enabled;
@@ -175,22 +193,35 @@ export async function renderCognitionGraph(ui) {
         }
         const {record, name} = node;
         const primary = ui.el('div', undefined, 'inspection-primary');
-        primary.append(ui.el('small', name, 'muted'), ui.el('strong', record.title || record.text || record.id));
+        primary.append(ui.el('small', name, 'muted'), ui.el('strong', nodeTitle(record)));
         inspector.append(primary);
         const state = record.stage || record.status;
         info(ui, inspector, '状态', goals.includes(record) && state === 'active' ? '执行中' : state ? ui.statusName(state) : null);
         info(ui, inspector, '修订号', record.revision);
+        if (record.kind === 'tendency_seed') {
+            info(ui, inspector, '形成依据', record.memory_count + ' 条已确认记忆 · ' + record.source_count + ' 个来源簇');
+            info(ui, inspector, '线索性质', '相同主体的重复陈述');
+        }
+        if (record.kind === 'subject_summary') info(ui, inspector, '已确认记录', record.memory_ids.length);
         const neighbors = edges.filter(([a,b]) => a === selected || b === selected);
         if (neighbors.length) {
             inspector.append(ui.el('h4', '关联节点'));
             for (const [a,b] of neighbors) {
                 const id = a === selected ? b : a;
                 const related = all.get(id).record;
-                inspector.append(action(ui, (a === selected ? '被引用 · ' : '来源 · ') + short(related.title || related.text || related.id, 25), () => choose(id), 'graph-neighbor'));
+                inspector.append(action(ui, (a === selected ? '被引用 · ' : '依据 · ') + short(nodeTitle(related), 25),
+                    () => locate(id), 'graph-neighbor'));
             }
         }
-        const quoteIds = sourceIds.includes(selected) ? [selected] : (record.source_ids || []).filter(id => sourceIds.includes(id));
-        for (const id of [...new Set(quoteIds)]) sourceButton(ui, inspector, id, '查看原文 · ' + short(sourceRecords.get(id)?.title || id, 18));
+        const refs = sourceRecords.has(selected) ? [selected] : (record.evidence_ids || record.source_ids || []);
+        const quotes = [...new Set(refs.filter(id => sourceRecords.has(id)))];
+        for (const [index, id] of quotes.entries()) {
+            const prefix = quotes.length === 1 ? '查看原文' : '查看原文 ' + (index + 1);
+            sourceButton(ui, inspector, id, prefix + ' · ' + short(nodeTitle(sourceRecords.get(id)), 18));
+        }
+        if (record.kind === 'tendency_seed' && record.memory_count > record.memory_ids.length) {
+            inspector.append(ui.el('small', '列出其中 ' + record.memory_ids.length + ' 条记忆供核对。', 'muted'));
+        }
     };
     const choose = id => {
         selected = id;
@@ -199,12 +230,24 @@ export async function renderCognitionGraph(ui) {
         inspect();
         updateLines();
     };
+    let filteredNodes = new Set();
+    const locate = id => {
+        if (!all.has(id)) return;
+        selected = id;
+        browsing.selected = id;
+        if (!filteredNodes.has(id)) search.value = browsing.query = '';
+        build();
+        const control = directory.hidden ? buttons.get(id) : [...directory.querySelectorAll('[data-node-id]')].find(node => node.dataset.nodeId === id);
+        control?.focus({preventScroll: true});
+        control?.scrollIntoView({block: 'nearest'});
+    };
     const build = () => {
         const term = search.value.trim().toLocaleLowerCase();
         const matched = new Set([...all].filter(([id,{record,name}]) =>
-            [id, name, record.title, record.text, ...(record.source_ids || [])].some(value => String(value ?? '').toLocaleLowerCase().includes(term))
+            [id, name, nodeTitle(record), record.kind === 'tendency_seed' ? '种子线索' : '', ...(record.source_ids || [])].some(value => String(value ?? '').toLocaleLowerCase().includes(term))
         ).map(([id]) => id));
         const related = new Set(edges.filter(([a,b]) => matched.has(a) || matched.has(b)).flat());
+        filteredNodes = new Set([...matched, ...related]);
         if (!matched.has(selected) && !related.has(selected)) selected = matched.values().next().value;
         directory.replaceChildren();
         graph.replaceChildren(wires);
@@ -215,8 +258,8 @@ export async function renderCognitionGraph(ui) {
                 const group = ui.el('section');
                 group.append(ui.el('h3', title + ' · ' + pieces.length));
                 for (const record of pieces) {
-                    const label = record.title || record.text || record.id;
-                    const button = action(ui, short(label, 90), () => choose(record.id), 'flow-choice');
+                    const label = nodeTitle(record);
+                    const button = action(ui, short(label, 90), () => { browsing.selected = record.id; choose(record.id); }, 'flow-choice');
                     button.title = label;
                     button.dataset.nodeId = record.id;
                     group.append(button);
@@ -226,6 +269,9 @@ export async function renderCognitionGraph(ui) {
             const row = ui.el('section', undefined, 'cognition-layer');
             const head = ui.el('div', undefined, 'cognition-layer-name');
             head.append(ui.el('h3', title), ui.el('span', caption + ' · ' + pieces.length));
+            if (title.startsWith('阿赖耶识')) {
+                head.append(ui.el('small', '种子线索 ' + seeds.length + ' 条', 'mind-seed-count'));
+            }
             const line = ui.el('div', undefined, 'cognition-nodes');
             const visible = pieces.slice(-12);
             if (selected && !visible.some(item => item.id === selected)) {
@@ -233,9 +279,13 @@ export async function renderCognitionGraph(ui) {
                 if (selectedRecord) visible[0] = selectedRecord;
             }
             for (const record of visible) {
-                const label = record.title || record.text || record.id;
-                const node = action(ui, short(label), () => choose(record.id), 'cognition-node');
+                const label = nodeTitle(record);
+                const node = action(ui, short(label), () => { browsing.selected = record.id; choose(record.id); }, 'cognition-node');
                 node.title = label;
+                if (record.kind === 'tendency_seed') {
+                    node.prepend(ui.el('span', '种子', 'mind-seed-mark'));
+                    node.dataset.kind = 'seed';
+                }
                 buttons.set(record.id, node);
                 line.append(node);
             }
@@ -247,8 +297,68 @@ export async function renderCognitionGraph(ui) {
         if (!directory.hidden && !directory.childElementCount) directory.append(ui.el('p', term ? '没有匹配的节点。' : '尚无认知节点。', 'workspace-empty'));
         choose(selected);
     };
-    search.addEventListener('input', build);
-    setListMode(false);
+    search.addEventListener('input', () => { browsing.query = search.value; build(); });
+    setListMode(Boolean(browsing.listMode));
+
+    const candidates = [focus, ...alternatives].filter(Boolean);
+    if (!focus) {
+        workbench.append(ui.el('p', '当前没有具备有效依据的待推进事项。', 'workspace-empty'));
+    } else {
+        const choices = ui.el('div', undefined, 'mind-focus-choices');
+        choices.setAttribute('role', 'group');
+        choices.setAttribute('aria-label', '查看当前焦点及备选');
+        const path = ui.el('section', undefined, 'mind-flow');
+        path.setAttribute('aria-live', 'polite');
+        workbench.append(choices, path);
+        const renderPath = item => {
+            browsing.preview = item === focus ? null : item.node_id;
+            const record = all.get(item.node_id).record;
+            const refs = item.flow.source_ids.filter(id => sourceRecords.has(id));
+            const recalled = item.flow.related_memory_ids.filter(id => all.has(id));
+            const supportingSeeds = item.flow.seed_ids.filter(id => all.has(id));
+            const evidence = ui.el('div', undefined, 'mind-flow-evidence');
+            evidence.append(ui.el('h3', '可用依据'));
+            for (const id of [...refs, ...recalled, ...supportingSeeds]) {
+                const related = all.get(id).record;
+                const kind = sourceRecords.has(id) ? '原文' : related.kind === 'tendency_seed' ? '种子' : '记忆';
+                evidence.append(action(ui, kind + ' · ' + short(nodeTitle(related), 28), () => locate(id), 'graph-neighbor'));
+            }
+            if (!evidence.querySelector('button')) evidence.append(ui.el('p', '尚无可追溯的关联材料。', 'muted'));
+            const lead = ui.el('div', undefined, 'mind-flow-lead');
+            lead.append(ui.el('small', item === focus ? '心光 · 当前焦点' : '备选事项', 'muted'),
+                ui.el('h3', nodeTitle(record)), ui.el('p', item.reason));
+            const step = ui.el('div', undefined, 'mind-flow-step');
+            step.append(ui.el('h3', '心流 · 下一步'));
+            const destination = {
+                inspect_turn:['查看当前回合', 'chat', 0], inspect_goal:['继续查看目标', 'evolution', 1],
+                practice:['打开课程练习', 'learning', 0], review:['核对课程原文', 'learning', 0]
+            }[item.flow.next_step];
+            if (destination) {
+                const [label, route, section] = destination;
+                const resume = ui.el('a', label, 'button button-primary');
+                linkMindRecord(resume, route, section, record.id);
+                step.append(resume);
+            }
+            step.append(action(ui, '在图中定位', () => locate(item.node_id), 'flow-choice'));
+            path.replaceChildren(lead, evidence, step);
+            [...choices.children].forEach((control, index) => control.setAttribute('aria-pressed', String(candidates[index] === item)));
+        };
+        candidates.forEach((item, index) => choices.append(action(ui,
+            index === 0 ? '当前焦点' : '备选 · ' + short(nodeTitle(all.get(item.node_id).record), 20),
+            () => renderPath(item), 'flow-choice')));
+        if (candidates.length === 1) choices.hidden = true;
+        renderPath(alternatives.find(item => item.node_id === browsing.preview) || focus);
+    }
+
+
+    const policy = ui.el('details', undefined, 'record-disclosure mind-policy');
+    policy.append(ui.el('summary', '心光如何选择'), ui.el('p',
+        '依次考虑待处理的输入、执行中的目标、待练习和待评阅的课程。同类优先较新记录，最多展示一个焦点和三个备选。'));
+    workbench.append(policy);
+    const threshold = ui.el('details', undefined, 'record-disclosure seed-threshold');
+    threshold.append(ui.el('summary', '种子线索的形成条件'), ui.el('p',
+        '同一主体的同一陈述至少有两条来源不同的已确认记忆，且原文仍然有效。同文转载或同址材料归入一个来源簇；纠正、遗忘或来源失效后重新计算。'));
+    p.append(threshold);
 
     if (turns.length) {
         const pending = ui.panel('会话控制');

@@ -6,7 +6,7 @@ struct ServiceManagementMenu: View {
     @EnvironmentObject private var model: FairyModel
     var body: some View {
         Menu {
-            ForEach([("运行总览", "overview"), ("记忆审阅", "memories"), ("学习中心", "learning"),
+            ForEach([("运行总览", "overview"), ("心智识海", "mind"), ("记忆审阅", "memories"), ("学习中心", "learning"),
                      ("自主与实验", "evolution"), ("技能中心", "skills"), ("形象与声音", "pet"), ("本机授权", "mac")], id: \.1) { item in
                 if var components = URLComponents(string: model.savedAddress),
                    ["http", "https"].contains(components.scheme?.lowercased() ?? ""), components.host != nil {

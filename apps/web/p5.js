@@ -182,6 +182,7 @@ export async function renderAutonomy(ui) {
     }
     for (const goal of goals) {
         const row = el('article', undefined, 'memory-row autonomy-card');
+        row.dataset.workId = goal.id;
         const reservedMinutes = goal.reserved_minutes ?? goal.estimated_minutes;
         const progress = el('progress');
         progress.max = Math.max(1, reservedMinutes * 60);

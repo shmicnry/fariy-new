@@ -28,6 +28,24 @@ export function linkSection(anchor, route, index, sectionKey = route) {
     };
 }
 
+// One same-tab navigation may reveal a specific record, without starting it.
+let mindDestination;
+
+export function linkMindRecord(anchor, route, section, id) {
+    linkSection(anchor, route, section);
+    anchor.addEventListener('click', event => {
+        if (!event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+            mindDestination = {route, id};
+        }
+    });
+}
+
+export function takeMindDestination(route) {
+    const id = mindDestination?.route === route ? mindDestination.id : null;
+    mindDestination = undefined;
+    return id;
+}
+
 export function sectionNav(ui, key, sections, initial = 0) {
     const nav = ui.el('div', undefined, 'section-nav');
     nav.setAttribute('role', 'group');

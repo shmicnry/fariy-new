@@ -241,3 +241,23 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
 .turn-receipt > * { margin: 0; padding-block: 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .turn-receipt dt { font-weight: 600; }
 .exam-result .exam-followup { grid-column: 1 / -1; }
+
+/* A bounded workbench above the vertical map. Evidence buttons always open a real node. */
+.mind-focus-choices { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:12px; }
+.mind-focus-choices > button { margin:0; }
+.mind-flow { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) minmax(8rem,.55fr); gap:12px 20px; align-items:start; }
+.mind-flow h3 { font-size:15px; margin:0 0 7px; }
+.mind-flow-lead { padding-inline-start:12px; border-inline-start:3px solid var(--accent); }
+.mind-flow-lead h3 { font-size:clamp(17px,1.7vw,23px); line-height:1.4; margin:3px 0; }
+.mind-flow p { font-size:13px; margin:4px 0; color:var(--ink-secondary); }
+.mind-flow-evidence { display:flex; flex-wrap:wrap; gap:5px; min-width:0; }
+.mind-flow-evidence h3 { width:100%; margin:0; }
+.mind-flow-step :is(button,a) { margin:2px 5px 4px 0; }
+.mind-seed-mark { display:inline-block; margin-inline-end:5px; padding:1px 4px; border:1px solid currentColor; border-radius:4px; font-size:11px; }
+.mind-seed-count { display:block; margin-top:4px; color:#bddecf; }
+@container workspace (max-width:720px) {
+    .mind-flow { grid-template-columns:minmax(0,1fr); gap:10px; }
+    .mind-flow-step :is(button,a), .mind-flow-evidence button { min-height:44px; }
+}
+
+.mind-policy, .seed-threshold { margin-top: 12px; }

@@ -1058,6 +1058,7 @@ export async function renderConversation(ui) {
         if (!latestTurns.length && !pendingPreview) output.append(ui.el('p', '从一条消息开始。', 'muted'));
         for (const t of latestTurns.slice(-turnLimit)) {
             const article = ui.el('article', undefined, 'conversation');
+            article.dataset.workId = t.id;
             article.append(ui.el('p', t.text, 'user-message'));
             article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
             const r = t.model_route;
