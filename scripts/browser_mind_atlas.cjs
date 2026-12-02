@@ -26,6 +26,25 @@ const root = path.resolve(__dirname, '../apps/web');
             });
         });
         assert.equal(await page.locator('.atlas-star').count(),4);
+        for(const width of [1440,390]){
+            await page.setViewportSize({width,height:844});
+            const expand=page.getByRole('button',{name:'铺满窗口'});
+            await expand.click();
+            const dialog=page.getByRole('dialog',{name:'识海星图'});
+            const bounds=await dialog.boundingBox();
+            assert.ok(bounds.width>=width-1 && bounds.height>=843);
+            for(let i=0;i<6;i++)await dialog.getByLabel('放大星图').click();
+            assert.ok(await dialog.getByLabel('放大星图').isDisabled());
+            assert.equal(await dialog.getByLabel('恢复原始比例').innerText(),'250%');
+            assert.ok(await dialog.locator('.atlas-viewport').evaluate(v=>
+                v.scrollWidth>=v.clientWidth*2.4 && v.scrollHeight>=v.clientHeight*2.4 && v.scrollLeft>0));
+            await dialog.getByLabel('缩小星图').click();
+            await dialog.getByLabel('恢复原始比例').click();
+            assert.ok(await dialog.getByLabel('缩小星图').isDisabled());
+            await page.keyboard.press('Escape');
+            assert.equal(await dialog.count(),0);
+            assert.ok(await expand.evaluate(b=>b===document.activeElement));
+        }
         await page.locator('.atlas-star').filter({has:page.getByText('先看例子',{exact:true})}).click();
         await page.getByRole('button',{name:'聚焦这些关联'}).click();
         assert.equal(await page.locator('.atlas-star').count(),3);

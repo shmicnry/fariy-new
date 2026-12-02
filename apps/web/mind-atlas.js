@@ -1,4 +1,4 @@
-// Shared by the web console and the native iPhone reader. All nodes come from one snapshot.
+// The web console renders all atlas nodes from one snapshot.
 export function mindTopology(snapshot) {
     const memories = snapshot.memories || [], courses = snapshot.courses || [];
     const turns = snapshot.pending_turns || [], goals = snapshot.goals || [], sources = snapshot.sources || [];
@@ -48,7 +48,44 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
     const body=el('div',undefined,'atlas-body'), plot=el('div',undefined,'atlas-plot'), field=el('div',undefined,'atlas-field');
     const paper=el('canvas'), count=el('small',undefined,'atlas-count'), detail=el('aside',undefined,'atlas-detail');
     paper.setAttribute('aria-hidden','true');detail.setAttribute('aria-label','星图节点详情');
-    field.append(paper);plot.append(field,count);body.append(plot,detail);root.append(tools,body);
+    const viewport=el('div',undefined,'atlas-viewport');
+    const dialog=el('dialog',undefined,'atlas-expanded');
+    dialog.setAttribute('aria-label','识海星图');
+    const zoomTools=el('div',undefined,'atlas-zoom');
+    const minus=control('−',()=>setZoom(zoom-25)), plus=control('＋',()=>setZoom(zoom+25));
+    const reset=control('100%',()=>setZoom(100));
+    for(const [button,label] of [[minus,'缩小星图'],[plus,'放大星图'],[reset,'恢复原始比例']]){
+        button.setAttribute('aria-label',label);button.title=label;
+    }
+    let zoom=100;
+    minus.disabled=true;
+    function setZoom(value){
+        const next=Math.max(100,Math.min(250,value));
+        const factor=next/zoom;
+        const x=viewport.scrollLeft+viewport.clientWidth/2, y=viewport.scrollTop+viewport.clientHeight/2;
+        zoom=next;
+        field.style.setProperty('--atlas-scale',String(zoom/100));
+        viewport.scrollTo(x*factor-viewport.clientWidth/2,y*factor-viewport.clientHeight/2);
+        reset.textContent=zoom+'%';
+        minus.disabled=zoom===100;plus.disabled=zoom===250;
+    }
+    const expand=control('铺满窗口',()=>{
+        if(dialog.open){closeExpanded();return;}
+        dialog.append(tools,body);
+        expand.textContent='退出大图';
+        dialog.showModal();
+        expand.focus();
+    });
+    function closeExpanded(){
+        if(!dialog.open)return;
+        dialog.close();
+        root.insertBefore(tools,dialog);root.insertBefore(body,dialog);
+        expand.textContent='铺满窗口';
+        expand.focus({preventScroll:true});
+    }
+    dialog.oncancel=event=>{event.preventDefault();closeExpanded();};
+    zoomTools.append(minus,reset,plus);tools.append(zoomTools,expand);
+    field.append(paper);viewport.append(field);plot.append(viewport,count);body.append(plot,detail);root.append(tools,body,dialog);
     term.value=state.query || '';
     scope.value=state.layer || '';
     let selected=(all.has(state.selected) && state.selected) || snapshot.attention?.focus?.node_id || seeds[0]?.id || all.keys().next().value;
@@ -82,7 +119,7 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         if(record.kind==='tendency_seed')detail.append(el('p',record.memory_count+' 条确认记忆 · '+record.source_count+' 个来源簇'));
         const attention=snapshot.attention, point=[attention?.focus,...(attention?.alternatives||[])].find(x=>x?.node_id===selected);
         if(point)detail.append(el('p',(point===attention.focus?'心光 · ':'备选 · ')+point.reason));
-        if(onLocate)detail.append(control('在四层中定位',()=>onLocate(selected)));
+        if(onLocate)detail.append(control('在四层中定位',()=>{closeExpanded();onLocate(selected);}));
         const linked=peers.get(selected)||[];
         if(linked.length){
             const focus=control(neighbourhood===selected?'返回全图':'聚焦这些关联',()=>{
@@ -131,6 +168,7 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         const visible=matches.slice(page*limit,(page+1)*limit);
         if(!visible.includes(selected))selected=visible[0];
         field.classList.toggle('atlas-list',listMode);paper.hidden=listMode;
+        viewport.classList.toggle('is-list',listMode);zoomTools.hidden=listMode;
         if(!visible.length)field.append(el('p',all.size?'没有匹配的节点':'尚无可展示的记录','atlas-empty'));
         // A bounded radial neighbourhood. Ring position carries no semantic weight.
         const inner=Math.min(visible.length-1,field.clientWidth<540?4:7);
@@ -170,5 +208,5 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
     let lastWidth=field.clientWidth;
     const observer=new ResizeObserver(()=>{if(field.clientWidth!==lastWidth){lastWidth=field.clientWidth;paint();}else highlight()});
     observer.observe(field);paint();
-    return {dispose(){observer.disconnect()},refresh:paint};
+    return {dispose(){observer.disconnect();closeExpanded()},refresh:paint};
 }
