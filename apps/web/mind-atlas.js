@@ -1,0 +1,174 @@
+// Shared by the web console and the native iPhone reader. All nodes come from one snapshot.
+export function mindTopology(snapshot) {
+    const memories = snapshot.memories || [], courses = snapshot.courses || [];
+    const turns = snapshot.pending_turns || [], goals = snapshot.goals || [], sources = snapshot.sources || [];
+    const seeds = (snapshot.seeds || []).map(seed => ({...seed, title:seed.statement}));
+    const subjects = [['owner','关于你'],['assistant','关于 Fairy']].flatMap(([subject,title]) => {
+        const ids = memories.filter(m => m.subject === subject).map(m => m.id);
+        return ids.length ? [{id:'subject:'+subject,kind:'subject_summary',title,memory_ids:ids}] : [];
+    });
+    const groups = [
+        ['前五识 · 感知接入','输入与原文',[...turns,...sources]],
+        ['意识层 · 工作面','课程与目标',[...courses,...goals]],
+        ['末那识 · 自我与关系','按已确认主体归集',subjects],
+        ['阿赖耶识 · 藏识与种子','确认记忆与种子线索',[...memories,...seeds]]
+    ];
+    const all = new Map(groups.flatMap(([name,,entries],layer) => entries.map(record => [record.id,{record,name,layer}])));
+    const nodeTitle = r => r.title || r.text || (r.kind === 'evidence' ? '对话原文' : r.id);
+    const sourceRecords = new Map(sources.map(r=>[r.id,r]));
+    const edges = [...all.values()].flatMap(({record}) => [...new Set([
+        ...(record.memory_ids || []), ...(record.source_ids || []), ...(record.evidence_id ? [record.evidence_id] : [])
+    ])].filter(id => all.has(id) && id !== record.id).map(id=>[id,record.id]));
+    return {memories,courses,turns,goals,sources,seeds,groups,all,sourceRecords,nodeTitle,edges};
+}
+
+export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onLocate, state={}} = {}) {
+    const {groups, all, sources, seeds, nodeTitle, edges} = mindTopology(snapshot);
+    const colors = ['#98c7ed','#f0bb62','#a8d8c1','#bea7e8'];
+    const peers = new Map([...all.keys()].map(id=>[id,[]]));
+    for (const [a,b] of edges) { peers.get(a).push(b); peers.get(b).push(a); }
+    const sourceIds = new Set(sources.map(r=>r.id));
+    const el = (tag, label, cls) => {
+        const node = document.createElement(tag);
+        if (label !== undefined) node.textContent=label;
+        if (cls) node.className=cls;
+        return node;
+    };
+    const control = (label,perform) => {
+        const b=el('button',label);b.type='button';b.onclick=perform;return b;
+    };
+    root.classList.add('mind-atlas');root.replaceChildren();
+    const tools=el('div',undefined,'atlas-tools'), term=el('input'), scope=el('select');
+    term.type='search';term.placeholder='查找节点';term.setAttribute('aria-label','查找星图节点');
+    scope.setAttribute('aria-label','选择识海层');scope.add(new Option('全部层次',''));
+    groups.forEach(([name],i)=>scope.add(new Option(name,String(i))));
+    tools.append(term,scope);
+    const mode=control('分层目录',()=>{listMode=!listMode;mode.textContent=listMode?'返回星图':'分层目录';paint();});
+    if(showLayers)tools.append(mode);
+    const body=el('div',undefined,'atlas-body'), plot=el('div',undefined,'atlas-plot'), field=el('div',undefined,'atlas-field');
+    const paper=el('canvas'), count=el('small',undefined,'atlas-count'), detail=el('aside',undefined,'atlas-detail');
+    paper.setAttribute('aria-hidden','true');detail.setAttribute('aria-label','星图节点详情');
+    field.append(paper);plot.append(field,count);body.append(plot,detail);root.append(tools,body);
+    term.value=state.query || '';
+    scope.value=state.layer || '';
+    let selected=(all.has(state.selected) && state.selected) || snapshot.attention?.focus?.node_id || seeds[0]?.id || all.keys().next().value;
+    let anchor=all.has(state.anchor) ? state.anchor : selected, neighbourhood=all.has(state.neighbourhood) ? state.neighbourhood : null, listMode=Boolean(state.listMode), page=state.page || 0, dots=new Map(), selectionButtons=new Map(), visibleEdges=[];
+    function select(id, focus=false) {
+        selected=id;state.selected=id;
+        if(!selectionButtons.has(id)){anchor=id;page=0;paint();}
+        else {highlight();inspect();}
+        if(focus)selectionButtons.get(id)?.focus({preventScroll:true});
+    }
+    function highlight(){
+        for(const [id,b] of selectionButtons)b.setAttribute('aria-pressed',String(id===selected));
+        const width=field.clientWidth,height=field.clientHeight;
+        if(listMode || !width || !height)return;
+        const ratio=Math.min(devicePixelRatio||1,2);
+        paper.width=width*ratio;paper.height=height*ratio;
+        const ctx=paper.getContext('2d');ctx.scale(ratio,ratio);
+        for(const [a,b] of visibleEdges){
+            const first=dots.get(a),last=dots.get(b),active=a===selected||b===selected;
+            ctx.strokeStyle=active?'rgba(169,210,235,.78)':'rgba(142,167,209,.27)';
+            ctx.lineWidth=active?1.5:.8;ctx.beginPath();ctx.moveTo(first.x*width,first.y*height);
+            ctx.lineTo(last.x*width,last.y*height);ctx.stroke();
+        }
+    }
+    function inspect(){
+        detail.replaceChildren();const entry=all.get(selected);
+        if(!entry){detail.append(el('p','暂无可查看的节点'));return;}
+        const {record,name,layer}=entry;
+        const eyebrow=el('small',name);eyebrow.style.color=colors[layer];
+        detail.append(eyebrow,el('h3',nodeTitle(record)));
+        if(record.kind==='tendency_seed')detail.append(el('p',record.memory_count+' 条确认记忆 · '+record.source_count+' 个来源簇'));
+        const attention=snapshot.attention, point=[attention?.focus,...(attention?.alternatives||[])].find(x=>x?.node_id===selected);
+        if(point)detail.append(el('p',(point===attention.focus?'心光 · ':'备选 · ')+point.reason));
+        if(onLocate)detail.append(control('在四层中定位',()=>onLocate(selected)));
+        const linked=peers.get(selected)||[];
+        if(linked.length){
+            const focus=control(neighbourhood===selected?'返回全图':'聚焦这些关联',()=>{
+                neighbourhood=neighbourhood===selected?null:selected;anchor=selected;page=0;paint();
+            });detail.append(focus);
+            const links=el('details');links.open=true;links.append(el('summary','关联节点 · '+linked.length));
+            const batch=el('div',undefined,'atlas-links');links.append(batch);
+            let shown=0;const add=()=>{
+                more.remove();
+                for(const id of linked.slice(shown,shown+8)){
+                    batch.append(control(nodeTitle(all.get(id).record),()=>{term.value='';scope.value='';neighbourhood=null;anchor=id;page=0;selected=id;paint();selectionButtons.get(id)?.focus({preventScroll:true});}));
+                }
+                shown+=8;if(shown<linked.length)batch.append(more);
+            };const more=control('查看更多关联',add);add();detail.append(links);
+        }
+        const refs=sourceIds.has(selected)?[selected]:(record.evidence_ids||record.source_ids||[]).filter(id=>sourceIds.has(id));
+        if(readSource && refs.length){
+            const box=el('div',undefined,'atlas-evidence');detail.append(box);
+            [...new Set(refs)].forEach((id,i)=>{
+                const quote=el('blockquote');quote.hidden=true;
+                const label=refs.length===1?'查看原文':'查看原文 '+(i+1);
+                const b=control(label,async()=>{
+                    if(!quote.hidden && quote.dataset.ready){quote.hidden=true;b.textContent=label;}
+                    else{
+                        quote.hidden=false;b.disabled=true;quote.textContent='正在读取…';
+                        try{const value=await readSource(id);quote.textContent=value||'来源无正文';quote.dataset.ready='1';b.textContent='收起原文';}
+                        catch{quote.textContent='原文暂时不可用';b.textContent='重试读取';}
+                        finally{b.disabled=false;}
+                    }
+                    b.setAttribute('aria-expanded',String(!quote.hidden));
+                });b.setAttribute('aria-expanded','false');box.append(b,quote);
+            });
+        }
+    }
+    function paint(){
+        selectionButtons.clear();dots.clear();field.replaceChildren(paper);count.replaceChildren();
+        const q=term.value.trim().toLocaleLowerCase();
+        const area=neighbourhood ? new Set([neighbourhood,...peers.get(neighbourhood)]) : null;
+        const ids=[...all].filter(([id,n])=>(!area || area.has(id)) && (!scope.value||String(n.layer)===scope.value) &&
+            (!q||(n.name+' '+nodeTitle(n.record)).toLocaleLowerCase().includes(q))).map(([id])=>id);
+        const ordered=[...new Set([anchor,...(peers.get(anchor)||[]),...ids])].filter(id=>all.has(id));
+        const allowed=new Set(ids), matches=ordered.filter(id=>allowed.has(id));
+        if(listMode)matches.sort((a,b)=>all.get(a).layer-all.get(b).layer);
+        const limit=listMode?24:(field.clientWidth<540?11:23);
+        page=Math.max(0,Math.min(page,Math.ceil(matches.length/limit)-1));
+        const visible=matches.slice(page*limit,(page+1)*limit);
+        if(!visible.includes(selected))selected=visible[0];
+        field.classList.toggle('atlas-list',listMode);paper.hidden=listMode;
+        if(!visible.length)field.append(el('p',all.size?'没有匹配的节点':'尚无可展示的记录','atlas-empty'));
+        // A bounded radial neighbourhood. Ring position carries no semantic weight.
+        const inner=Math.min(visible.length-1,field.clientWidth<540?4:7);
+        let previousLayer;
+        visible.forEach((id,i)=>{
+            const n=all.get(id);const b=control(listMode?nodeTitle(n.record):'',()=>select(id));
+            if(listMode && previousLayer!==n.layer){
+                field.append(el('h4',n.name,'atlas-list-heading'));previousLayer=n.layer;
+            }
+            b.className=listMode?'atlas-list-node':'atlas-star';
+            b.setAttribute('aria-label',n.name+'：'+nodeTitle(n.record));b.title=nodeTitle(n.record);
+            b.style.setProperty('--star',colors[n.layer]);selectionButtons.set(id,b);
+            if(!listMode){
+                const inside=i<=inner, offset=inside?i-1:i-inner-1, ring=inside?inner:visible.length-1-inner;
+                const angle=-Math.PI/2+(inside?0:0.36)+2*Math.PI*offset/Math.max(1,ring);
+                const radius=visible.length<=inner+1 ? 0.35 : inside ? 0.235 : 0.41;
+                const x=i===0 ? 0.5 : 0.5+radius*Math.cos(angle), y=i===0 ? 0.5 : 0.5+radius*Math.sin(angle);
+                dots.set(id,{x,y});b.style.left=(x*100)+'%';b.style.top=(y*100)+'%';
+                const orb=el('span',undefined,'atlas-orb');
+                const diameter=Math.min(19,9+(peers.get(id)||[]).length);
+                orb.style.width=orb.style.height=diameter+'px';
+                b.append(orb,el('span',nodeTitle(n.record),'atlas-star-title'));
+            }
+            field.append(b);
+        });
+        visibleEdges=edges.filter(([a,b])=>dots.has(a)&&dots.has(b));
+        count.append(el('span',visible.length+' / '+matches.length+' 个节点'));
+        if(matches.length>limit){
+            const prev=control('上一组',()=>{page--;paint()}),next=control('下一组',()=>{page++;paint()});
+            prev.disabled=page===0;next.disabled=(page+1)*limit>=matches.length;count.append(prev,next);
+        }
+        Object.assign(state,{query:term.value,layer:scope.value,selected,anchor,neighbourhood,listMode,page});
+        mode.textContent=listMode?'返回星图':'分层目录';
+        highlight();inspect();
+    }
+    term.oninput=scope.onchange=()=>{neighbourhood=null;page=0;paint()};
+    let lastWidth=field.clientWidth;
+    const observer=new ResizeObserver(()=>{if(field.clientWidth!==lastWidth){lastWidth=field.clientWidth;paint();}else highlight()});
+    observer.observe(field);paint();
+    return {dispose(){observer.disconnect()},refresh:paint};
+}

@@ -1,4 +1,5 @@
-import {linkMindRecord} from './workspace.js';
+import {mountMindAtlas, mindTopology} from './mind-atlas.js';
+import {sectionNav, linkMindRecord} from './workspace.js';
 
 const short = (value, length = 52) => {
     const chars = Array.from(String(value ?? ''));
@@ -106,28 +107,7 @@ export async function renderCognitionGraph(ui) {
     goToMemory.href = '#memories';
     toolbar.append(goToMemory);
 
-    const memories = snapshot.memories || [];
-    const courses = snapshot.courses || [];
-    const turns = snapshot.pending_turns || [];
-    const goals = snapshot.goals || [];
-    const sources = snapshot.sources || [];
-    const seeds = (snapshot.seeds || []).map(seed => ({...seed, title: seed.statement}));
-    const subjects = [['owner','关于你'], ['assistant','关于 Fairy']].flatMap(([subject, title]) => {
-        const memoryIds = memories.filter(memory => memory.subject === subject).map(memory => memory.id);
-        return memoryIds.length ? [{id:'subject:' + subject, kind:'subject_summary', title, memory_ids:memoryIds}] : [];
-    });
-    const sourceRecords = new Map(sources.map(source => [source.id, source]));
-    const groups = [
-        ['前五识 · 感知接入', '输入与原文', [...turns, ...sources]],
-        ['意识层 · 工作面', '课程与目标', [...courses, ...goals]],
-        ['末那识 · 自我与关系', '按已确认主体归集', subjects],
-        ['阿赖耶识 · 藏识与种子', '确认记忆与种子线索', [...memories, ...seeds]],
-    ];
-    const all = new Map(groups.flatMap(([name,, entries]) => entries.map(record => [record.id, {record, name}])));
-    const nodeTitle = record => record.title || record.text || (record.kind === 'evidence' ? '对话原文' : record.id);
-    const edges = [...all.values()].flatMap(({record}) => [...new Set([
-        ...(record.memory_ids || []), ...(record.source_ids || []), ...(record.evidence_id ? [record.evidence_id] : [])
-    ])].filter(id => all.has(id) && id !== record.id).map(id => [id, record.id]));
+    const {memories, courses, turns, goals, seeds, groups, all, sourceRecords, nodeTitle, edges} = mindTopology(snapshot);
     const browsing = ui.mindBrowsing || {};
     search.value = browsing.query || '';
     const attention = snapshot.attention || {};
@@ -371,6 +351,20 @@ export async function renderCognitionGraph(ui) {
             pending.append(row);
         }
     }
+    const atlasPanel = ui.panel('识海星图');
+    const atlasRoot = ui.el('div');
+    atlasPanel.append(atlasRoot);
+    const layers = ui.el('div', undefined, 'mind-layer-workspace');
+    layers.append(...[...ui.view.children].filter(child => child !== atlasPanel));
+    ui.view.append(layers);
+    const showMindView = sectionNav(ui, 'mind', [['星图', atlasPanel], ['四层与心流', layers]]);
+    const atlas = mountMindAtlas(atlasRoot, snapshot, {
+        state:(browsing.atlas ||= {}), showLayers:false, onLocate:id => { showMindView(1); locate(id); },
+        readSource:async id => (await ui.api('sources/' + encodeURIComponent(id))).text
+    });
+    atlasRoot.dataset.atlas = 'true';
+    atlasRoot.dispose = atlas.dispose;
+
 }
 
 export function renderWorldExplorer(ui, p, claims) {

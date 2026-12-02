@@ -93,6 +93,7 @@ const iconPaths = {
 const $ = id => document.getElementById(id);
 let releaseVoicePreview;
 const disposeCharacters = () => {
+    $('content').querySelectorAll('[data-atlas]').forEach(atlas => atlas.dispose?.());
     releaseVoicePreview?.();
     releaseVoicePreview = null;
     $('content').querySelectorAll('.character-stage').forEach(stage => stage.dispose?.());
