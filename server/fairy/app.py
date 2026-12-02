@@ -18,6 +18,8 @@ from sqlalchemy import select
 from .store import Store, Event, Record, now, view
 from .service import fail
 from .memories import MemoryService
+from .cognition import accessible_memories, current_balance_question, explicit_recall
+from .practice import practice_mode, record_feedback
 from .cognition_snapshot import CognitionSnapshot, cognition_snapshot
 from .devices import DeviceService
 from .model_settings import ModelSettings, ModelConfig
@@ -62,6 +64,10 @@ class PublicSearch(Strict):
 
 class TurnInput(Text):
     routing: Literal["auto", "local_only", "cloud_assist"] = "auto"
+
+
+class PracticeFeedback(Strict):
+    outcome: Literal["encouraging", "mocking"]
 
 
 class ReceiptInput(Strict):
@@ -363,9 +369,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     app.state.voice = voice
     app.state.semantic = semantic
 
-    async def recall_memories(q):
+    async def recall_memories(q, *, lookup=False):
         """Semantic rerank over eligible memories; lexical recall remains the honest fallback."""
-        candidates = service.recall_candidates(q)
+        candidates = service.recall_candidates(q, lookup=lookup)
         reranked = await semantic.rerank(
             q, [{"id": c["id"], "text": c["text"]} for c in candidates]
         )
@@ -401,8 +407,21 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return view(service.get(s, r["id"]))
         snapshot = {}
         try:
-            recalled = (await recall_memories(service.recall_query(text)))["results"]
+            mode = practice_mode(text)
+            if mode:
+                return service.finish_turn(r["id"], practice=mode)
+            if current_balance_question(text):
+                return service.finish_turn(
+                    r["id"],
+                    text="我没有实时账户数据，当前余额需要查看账户。",
+                    focus="核对余额的时效",
+                )
+            cue = service.recall_query(text)
+            lookup = explicit_recall(text) or cue != text
+            recalled = (await recall_memories(cue, lookup=lookup))["results"]
+            recalled = accessible_memories(recalled, r["created_at"], lookup)
             context, snapshot = service.model_context(text, recalled=recalled)
+            focus = service.select_focus(text, context, snapshot, lookup)
             result = await router.answer(r, text, routing, context, snapshot)
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)
@@ -417,6 +436,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             snapshot=snapshot,
             metadata=result.route,
             proposals=result.proposals,
+            focus=focus,
         )
 
     duplex = DuplexRuntime(db, service, run_turn, voice)
@@ -602,6 +622,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     async def turn(body: TurnInput, k=Depends(key)):
         return await run_turn(body.text, k, body.routing)
 
+    @api.post("/turns/{id}/practice-feedback")
+    def practice_feedback(id: str, body: PracticeFeedback, k=Depends(key)):
+        return record_feedback(service, id, body.outcome, k)
+
     @api.get("/turns")
     def turns():
         return service.list("turn")
@@ -617,7 +641,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @api.get("/memories")
     async def memories(q: str = Query(default="", max_length=1000)):
-        return await recall_memories(q) if q else service.list("memory")
+        return await recall_memories(q, lookup=True) if q else service.list("memory")
 
     @api.post("/memories")
     def memory(body: Memory, k=Depends(key)):

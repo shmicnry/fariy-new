@@ -9,6 +9,7 @@ from sqlalchemy import Text, cast, or_, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from .seeds import project_seeds
+from .practice import observations
 from .store import Record, view
 
 
@@ -49,6 +50,31 @@ class TendencySeed(BaseModel):
     source_ids: list[str]
 
 
+class PracticeDecision(BaseModel):
+    mode: Literal["learn", "frozen"]
+    focus: str
+    deferred: str
+    choice: str
+    risk: float
+    examples: int
+
+
+class TurnDecision(BaseModel):
+    turn_id: str
+    focus: str
+    practice: PracticeDecision | None
+    feedback_status: Literal["active", "deleted", "invalidated"] | None
+
+
+class PracticeObservation(BaseModel):
+    id: str
+    revision: int
+    turn_id: str
+    created_at: str
+    outcome: Literal["encouraging", "mocking"]
+    prediction: float
+
+
 class CognitionSnapshot(BaseModel):
     memories: list[dict[str, Any]]
     courses: list[dict[str, Any]]
@@ -59,6 +85,9 @@ class CognitionSnapshot(BaseModel):
     attention: Attention
     layers: list[str]
     projection_only: Literal[True]
+    last_decision: TurnDecision | None = None
+    last_practice: TurnDecision | None = None
+    practice_observations: list[PracticeObservation]
 
 
 def _dependencies(session, records):
@@ -149,10 +178,15 @@ def cognition_snapshot(service):
                 # Owner-defined topics have an approval record but no external
                 # original. Show that fact without inventing a source edge.
                 candidate = dependencies.get(data.get("candidate_id"))
-                if not (row.kind == "goal" and not refs and candidate
-                        and candidate[0].kind == "autonomy_candidate" and candidate[0].status == "active"
-                        and candidate[1].get("status") == "accepted"
-                        and candidate[1].get("origin") == "owner_topic"):
+                if not (
+                    row.kind == "goal"
+                    and not refs
+                    and candidate
+                    and candidate[0].kind == "autonomy_candidate"
+                    and candidate[0].status == "active"
+                    and candidate[1].get("status") == "accepted"
+                    and candidate[1].get("origin") == "owner_topic"
+                ):
                     continue
                 evidence = ()
             data["evidence_ids"] = list(evidence)
@@ -162,17 +196,50 @@ def cognition_snapshot(service):
         sources = []
         for ref in source_ids:
             row, data = dependencies[ref]
-            title = data.get("title") or ("已登记的输入" if row.kind == "evidence" else "学习材料")
+            title = data.get("title") or (
+                "已登记的输入" if row.kind == "evidence" else "学习材料"
+            )
             sources.append({"id": ref, "kind": row.kind, "title": title})
 
-        seeds = project_seeds(session, service, groups["memory"], suppressed,
-                              visible_source_ids=set(source_ids))
+        seeds = project_seeds(
+            session,
+            service,
+            groups["memory"],
+            suppressed,
+            visible_source_ids=set(source_ids),
+        )
+        completed = (
+            select(Record)
+            .where(
+                Record.scope == "owner",
+                Record.kind == "turn",
+                Record.status == "completed",
+            )
+            .order_by(Record.created_at.desc(), Record.id.desc())
+        )
+        payload = cast(Record.payload, JSONB)
+
+        def last_decision(field):
+            row = session.scalar(completed.where(payload.has_key(field)).limit(1))
+            if row is None:
+                return None
+            saved = view(row)
+            feedback = (
+                session.get(Record, "practice-feedback:" + row.id)
+                if saved.get("practice")
+                else None
+            )
+            return {"turn_id": row.id, "focus": saved["focus"], "practice": saved.get("practice"),
+                    "feedback_status": feedback.status if feedback else None}
+
         return {
             "memories": groups["memory"], "courses": groups["course"],
             "pending_turns": groups["turn"], "goals": groups["goal"],
             "layers": ["perception", "workspace", "self", "consolidated"],
             "projection_only": True, "sources": sources,
             "attention": _attention(groups, seeds), "seeds": seeds,
+            "last_decision": last_decision("focus"), "last_practice": last_decision("practice"),
+            "practice_observations": observations(session, service),
         }
 
 

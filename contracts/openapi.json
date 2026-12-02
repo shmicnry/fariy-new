@@ -386,6 +386,74 @@
         }
       }
     },
+    "/turns/{id}/practice-feedback": {
+      "post": {
+        "summary": "Practice Feedback",
+        "operationId": "practice_feedback_turns__id__practice_feedback_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PracticeFeedback"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/turns/{id}/receipt": {
       "get": {
         "summary": "Turn Receipt",
@@ -5796,6 +5864,33 @@
             "type": "boolean",
             "const": true,
             "title": "Projection Only"
+          },
+          "last_decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_practice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "practice_observations": {
+            "items": {
+              "$ref": "#/components/schemas/PracticeObservation"
+            },
+            "type": "array",
+            "title": "Practice Observations"
           }
         },
         "type": "object",
@@ -5808,7 +5903,8 @@
           "seeds",
           "attention",
           "layers",
-          "projection_only"
+          "projection_only",
+          "practice_observations"
         ],
         "title": "CognitionSnapshot"
       },
@@ -6766,6 +6862,66 @@
         ],
         "title": "Practice"
       },
+      "PracticeDecision": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "learn",
+              "frozen"
+            ],
+            "title": "Mode"
+          },
+          "focus": {
+            "type": "string",
+            "title": "Focus"
+          },
+          "deferred": {
+            "type": "string",
+            "title": "Deferred"
+          },
+          "choice": {
+            "type": "string",
+            "title": "Choice"
+          },
+          "risk": {
+            "type": "number",
+            "title": "Risk"
+          },
+          "examples": {
+            "type": "integer",
+            "title": "Examples"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "focus",
+          "deferred",
+          "choice",
+          "risk",
+          "examples"
+        ],
+        "title": "PracticeDecision"
+      },
+      "PracticeFeedback": {
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "encouraging",
+              "mocking"
+            ],
+            "title": "Outcome"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "title": "PracticeFeedback"
+      },
       "PracticeGrade": {
         "properties": {
           "revision": {
@@ -6794,6 +6950,48 @@
           "feedback"
         ],
         "title": "PracticeGrade"
+      },
+      "PracticeObservation": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "turn_id": {
+            "type": "string",
+            "title": "Turn Id"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "encouraging",
+              "mocking"
+            ],
+            "title": "Outcome"
+          },
+          "prediction": {
+            "type": "number",
+            "title": "Prediction"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "revision",
+          "turn_id",
+          "created_at",
+          "outcome",
+          "prediction"
+        ],
+        "title": "PracticeObservation"
       },
       "PublicSearch": {
         "properties": {
@@ -7282,6 +7480,52 @@
           "audio_base64"
         ],
         "title": "TranscriptionInput"
+      },
+      "TurnDecision": {
+        "properties": {
+          "turn_id": {
+            "type": "string",
+            "title": "Turn Id"
+          },
+          "focus": {
+            "type": "string",
+            "title": "Focus"
+          },
+          "practice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PracticeDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "feedback_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "active",
+                  "deleted",
+                  "invalidated"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedback Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "turn_id",
+          "focus",
+          "practice",
+          "feedback_status"
+        ],
+        "title": "TurnDecision"
       },
       "TurnInput": {
         "properties": {

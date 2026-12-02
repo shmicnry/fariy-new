@@ -101,6 +101,41 @@ export async function renderCognitionGraph(ui) {
         workbench.append(ui.el('p', '当前服务版本尚未提供四层识海快照，请更新 Fairy 服务后重新打开。', 'route-note'));
         return;
     }
+    if (Array.isArray(snapshot.practice_observations)) {
+        const last = snapshot.last_decision;
+        if (last) info(ui, workbench, '最近完成回合的心光', last.focus);
+        const practice = ui.el('details', undefined, 'record-disclosure');
+        practice.append(ui.el('summary', '羽毛球陪练与反馈'));
+        practice.open = Boolean(snapshot.last_practice);
+        const perform = async (path, method, body) => {
+            await ui.api(path, method, body);
+            await ui.refresh();
+        };
+        practice.append(ui.el('p', '球正飞向右侧，对手说「别急，下一球」。回放只查看选择，陪练可以登记对手后来的反馈。'));
+        practice.append(ui.button('开始陪练', () => perform('turns','POST',{text:'羽毛球陪练'})),
+            ui.button('只读回放', () => perform('turns','POST',{text:'羽毛球回放'}), 'secondary'));
+        const lastPractice = snapshot.last_practice;
+        if (lastPractice) {
+            const d = lastPractice.practice;
+            info(ui, practice, '上轮选择', d.focus + ' → ' + d.choice);
+            info(ui, practice, '行动前的估计', '话语带有嘲弄的估计为 ' + Math.round(d.risk*100) +
+                '%，依据 ' + d.examples + ' 次反馈（最多取最近 32 次）。初始估计为 50%。');
+            if (lastPractice.feedback_status === 'deleted') info(ui, practice, '本轮反馈', '已撤回');
+            if (d.mode === 'learn' && !lastPractice.feedback_status) {
+                for (const [label,outcome] of [['确认是鼓励','encouraging'],['确认是嘲弄','mocking']]) {
+                    practice.append(ui.button(label, () => perform('turns/'+lastPractice.turn_id+'/practice-feedback','POST',{outcome}), 'secondary'));
+                }
+            }
+        }
+        for (const observation of snapshot.practice_observations) {
+            const row = ui.el('div', undefined, 'inspection-entry');
+            row.append(ui.el('span', new Date(observation.created_at).toLocaleString() + ' · ' +
+                (observation.outcome === 'encouraging' ? '鼓励' : '嘲弄')),
+                ui.confirmButton('撤回反馈', '撤回这次训练反馈？', '这条模拟经历将从记忆和后续训练估计中移除。', () => perform('records/'+encodeURIComponent(observation.id)+'?revision='+observation.revision,'DELETE')));
+            practice.append(row);
+        }
+        workbench.append(practice);
+    }
     const p = ui.panel('四层识海');
     const {search, toolbar, main, inspector} = explorer(ui, p, '搜索识海', '节点名称、来源或记忆');
     const goToMemory = ui.el('a', '记忆审阅');
@@ -305,7 +340,7 @@ export async function renderCognitionGraph(ui) {
             }
             if (!evidence.querySelector('button')) evidence.append(ui.el('p', '尚无可追溯的关联材料。', 'muted'));
             const lead = ui.el('div', undefined, 'mind-flow-lead');
-            lead.append(ui.el('small', item === focus ? '心光 · 当前焦点' : '备选事项', 'muted'),
+            lead.append(ui.el('small', item === focus ? '待办 · 当前焦点' : '备选事项', 'muted'),
                 ui.el('h3', nodeTitle(record)), ui.el('p', item.reason));
             const step = ui.el('div', undefined, 'mind-flow-step');
             step.append(ui.el('h3', '心流 · 下一步'));
@@ -332,7 +367,7 @@ export async function renderCognitionGraph(ui) {
 
 
     const policy = ui.el('details', undefined, 'record-disclosure mind-policy');
-    policy.append(ui.el('summary', '心光如何选择'), ui.el('p',
+    policy.append(ui.el('summary', '待办焦点如何排序'), ui.el('p',
         '依次考虑待处理的输入、执行中的目标、待练习和待评阅的课程。同类优先较新记录，最多展示一个焦点和三个备选。'));
     workbench.append(policy);
     const threshold = ui.el('details', undefined, 'record-disclosure seed-threshold');

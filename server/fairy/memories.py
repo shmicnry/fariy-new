@@ -119,6 +119,58 @@ class MemoryService(Service):
     def recall_query(self, query):
         return "喜欢 喝" if personal_question(query) == "owner" else query
 
+    def select_focus(self, query, context, snapshot, lookup):
+        from .cognition import relevance
+
+        focus = "核对已有记录" if lookup else "回应当前输入"
+        if not lookup and re.search("继续|练习目标|当前目标", query):
+            with self.db.sessions() as session:
+                rows = session.scalars(
+                    select(Record)
+                    .where(
+                        Record.scope == "owner",
+                        Record.kind == "goal",
+                        Record.status == "active",
+                    )
+                    .order_by(Record.created_at.desc(), Record.id.desc())
+                    .limit(32)
+                )
+                best_score = 0
+                selected = None
+                for goal in rows:
+                    data = view(goal)
+                    title = data.get("title", "")
+                    if not title:
+                        continue
+                    score = relevance(query, title)
+                    refs = [
+                        session.get(Record, ref) for ref in data.get("source_ids", [])
+                    ]
+                    if (
+                        score >= 0.3
+                        and score > best_score
+                        and all(
+                            r and r.scope == "owner" and self.source_eligible(r)
+                            for r in refs
+                        )
+                    ):
+                        best_score = score
+                        selected = (goal, title, refs)
+                if selected:
+                    goal, title, refs = selected
+                    context["entries"].insert(
+                        0,
+                        {
+                            "kind": "active_goal",
+                            "title": title,
+                            "source_ids": [goal.id],
+                        },
+                    )
+                    snapshot.update({row.id: row.revision for row in [goal, *refs]})
+                    focus = "继续相关的进行中目标"
+        context["focus"] = focus
+        return focus
+
     def model_context(self, query, recalled=None):
         with self.db.sessions() as s:
             policy = self.policy(s)
@@ -476,6 +528,11 @@ class MemoryService(Service):
             prev["valid_to"] = now()
             previous.payload = json.dumps(prev)
             old_sources = d["source_ids"]
+            # A free-text correction no longer verifies the original structured result.
+            if d.get("category") == "practice_feedback":
+                d["category"] = "fact"
+                d.pop("outcome", None)
+                d.pop("prediction", None)
             source = self.db.add(
                 s,
                 "owner",

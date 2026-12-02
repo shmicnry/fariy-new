@@ -142,11 +142,18 @@ class Service:
             items.append((r, relevance(query, data["text"])))
         return items
 
-    def recall_candidates(self, query, limit=200):
+    def recall_candidates(self, query, limit=200, *, lookup=False):
         """Eligible active memories with lexical scores, newest capped, for semantic rerank."""
         with self.db.sessions() as s:
             items = self._memory_candidates(s, query)
-        return [dict(view(r), lexical_relevance=score) for r, score in items[-limit:]]
+        recent = items[-limit:]
+        if lookup and len(items) > limit:
+            # Reserve half the embedding budget for old, cue-matched originals.
+            matches = sorted((pair for pair in items if pair[1] >= .25),
+                             key=lambda pair: (-pair[1], pair[0].id))[:limit//2]
+            chosen = {row.id for row, _ in matches}
+            recent = matches + [pair for pair in reversed(recent) if pair[0].id not in chosen]
+        return [dict(view(r), lexical_relevance=score) for r, score in recent[:limit]]
 
     def recall(self, query, principal="confirmed"):
         if principal != "confirmed":
@@ -177,11 +184,19 @@ class Service:
             entries, snapshot, used, omitted = [], {}, 0, 0
             candidates = []
             for memory in recalled:
+                current = self.get(s, memory["id"])
+                if current.revision != memory["revision"] or current.scope != "owner":
+                    continue
                 candidates.append(
                     (
-                        self.get(s, memory["id"]),
+                        current,
                         {
                             "kind": "quoted_memory",
+                            **{
+                                k: memory[k]
+                                for k in ("recall_mode", "as_of")
+                                if k in memory
+                            },
                             "id": memory["id"],
                             "text": memory["text"],
                             "source_ids": memory["source_ids"],
@@ -191,6 +206,10 @@ class Service:
             for turn in self.rows(s, "turn")[-6:]:
                 if turn.status == "completed":
                     d = json.loads(turn.payload)
+                    if d.get("practice") or datetime.fromisoformat(
+                        turn.created_at
+                    ) < datetime.now(timezone.utc) - timedelta(days=7):
+                        continue
                     candidates.append(
                         (
                             turn,
@@ -206,7 +225,11 @@ class Service:
                 data = json.loads(row.payload)
                 ids = [row.id] + data.get("source_ids", [])
                 refs = [s.get(Record, id) for id in ids]
-                if any(not self.source_eligible(x) for x in refs):
+                if any(not self.source_eligible(x) or x.scope != "owner" for x in refs):
+                    continue
+                if entry.get("recall_mode") == "source_lookup" and not any(
+                    entry["text"] in json.loads(ref.payload).get("text", "") for ref in refs[1:]
+                ):
                     continue
                 encoded = json.dumps(entry, ensure_ascii=False)
                 if used + len(encoded) > 12000:
@@ -314,13 +337,27 @@ class Service:
             return result
 
     def finish_turn(
-        self, id, text=None, error=None, snapshot=None, metadata=None, proposals=None
+        self,
+        id,
+        text=None,
+        error=None,
+        snapshot=None,
+        metadata=None,
+        proposals=None,
+        focus=None,
+        practice=None,
     ):
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
             if r.status != "pending":
                 return view(r)
             data = json.loads(r.payload)
+            if practice:
+                from .practice import decide
+
+                decision, text, snapshot = decide(s, practice, self)
+                snapshot[data["evidence_id"]] = self.get(s, data["evidence_id"], "evidence").revision
+                focus = decision["focus"]
             for source_id, revision in (snapshot or {}).items():
                 source = s.get(Record, source_id)
                 if (
@@ -338,6 +375,10 @@ class Service:
             if metadata:
                 data["model_route"] = metadata
             if not error:
+                if focus:
+                    data["focus"] = focus
+                if practice:
+                    data["practice"] = decision
                 data["memory_proposal_ids"] = self._commit_memory_proposals(
                     s, r, proposals or []
                 )

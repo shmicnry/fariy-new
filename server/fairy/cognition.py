@@ -1,5 +1,6 @@
 """Pure, replayable policies. These functions never grant execution permissions."""
 
+from datetime import datetime
 import hashlib
 import math
 import re
@@ -90,3 +91,58 @@ def context(buckets, limit, count):
             else:
                 omissions += 1
     return {"entries": result, "tokens": used, "omissions": omissions}
+
+
+def explicit_recall(query):
+    return bool(re.search(r"(?:我|你)的生日(?:是|在)?(?:哪|几|什么)", query)) or any(
+        word in query
+        for word in (
+            "查原文",
+            "查记录",
+            "查一下记录",
+            "当时",
+            "上次",
+            "还记得",
+            "回忆",
+            "以前",
+            "曾经",
+        )
+    )
+
+
+def current_balance_question(query):
+    return bool(
+        re.fullmatch(
+            r"(?:请问|请查一下|帮我看看)?(?:我(?:的)?|当前|现在)(?:账户|帐户|银行卡)?(?:的)?"
+            r"(?:当前|现在)?余额(?:现在|当前)?(?:是|有|还剩|还有|剩)?多少(?:钱|元)?[？?。]?",
+            query.strip(),
+        )
+    )
+
+
+def accessible_memories(items, timestamp, explicit):
+    """Age affects spontaneous recall. A request for records can use older evidence."""
+    selected = []
+    for item in items:
+        observed = item.get("valid_from") or item["created_at"]
+        age = max(
+            0,
+            (
+                datetime.fromisoformat(timestamp) - datetime.fromisoformat(observed)
+            ).total_seconds()
+            / 86400,
+        )
+        strength = decay(1, 0, age, half_life=30)
+        rank = item["relevance"] * (0.45 + 0.55 * strength)
+        if not explicit and (rank < 0.24 or strength < 0.125):
+            continue
+        selected.append(
+            dict(
+                item,
+                accessibility=round(strength, 4),
+                as_of=observed,
+                recall_mode="source_lookup" if explicit else "spontaneous",
+                recall_rank=item["relevance"] if explicit else rank,
+            )
+        )
+    return sorted(selected, key=lambda r: (-r["recall_rank"], r["id"]))
