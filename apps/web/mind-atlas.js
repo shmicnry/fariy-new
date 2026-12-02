@@ -22,6 +22,18 @@ export function mindTopology(snapshot) {
     return {memories,courses,turns,goals,sources,seeds,groups,all,sourceRecords,nodeTitle,edges};
 }
 
+function spherePoint(latitude, longitude) {
+    const ring = Math.cos(latitude);
+    return {x:ring * Math.cos(longitude), y:Math.sin(latitude), z:ring * Math.sin(longitude)};
+}
+
+// The graticule is camera geometry, independent of the records and their relationships.
+const meridians = Array.from({length:12}, (_, m) => Array.from({length:49}, (_, i) =>
+    spherePoint(Math.PI * (i/48 - .5), m * Math.PI/6)));
+const parallels = Array.from({length:7}, (_, p) => Array.from({length:97}, (_, i) =>
+    spherePoint((p-3) * Math.PI/8, i * Math.PI/48)));
+const graticule = [...meridians, ...parallels];
+
 export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onLocate, state={}} = {}) {
     const {groups, all, sources, seeds, nodeTitle, edges} = mindTopology(snapshot);
     const colors = ['#98c7ed','#f0bb62','#a8d8c1','#bea7e8'];
@@ -57,18 +69,59 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
     for(const [button,label] of [[minus,'缩小星图'],[plus,'放大星图'],[reset,'恢复原始比例']]){
         button.setAttribute('aria-label',label);button.title=label;
     }
-    let zoom=100;
-    minus.disabled=true;
-    function setZoom(value){
-        const next=Math.max(100,Math.min(250,value));
-        const factor=next/zoom;
-        const x=viewport.scrollLeft+viewport.clientWidth/2, y=viewport.scrollTop+viewport.clientHeight/2;
-        zoom=next;
-        field.style.setProperty('--atlas-scale',String(zoom/100));
-        viewport.scrollTo(x*factor-viewport.clientWidth/2,y*factor-viewport.clientHeight/2);
-        reset.textContent=zoom+'%';
-        minus.disabled=zoom===100;plus.disabled=zoom===250;
+    let zoom=state.zoom ?? 100, yaw=state.yaw ?? -.24, pitch=state.pitch ?? .23;
+    let frame=0;
+    function scheduleFrame(){
+        if(!frame)frame=requestAnimationFrame(()=>{frame=0;highlight();});
     }
+    function setZoom(value){
+        zoom=Math.max(50,Math.min(250,Math.round(value)));
+        state.zoom=zoom;
+        reset.textContent=zoom+'%';
+        minus.disabled=zoom===50;plus.disabled=zoom===250;
+        scheduleFrame();
+    }
+    function rotate(dx,dy){
+        state.yaw=yaw=(yaw+dx)%(2*Math.PI);
+        state.pitch=pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,pitch+dy));
+        scheduleFrame();
+    }
+    let drag=null, dragged=false;
+    field.onpointerdown=event=>{
+        if(listMode || event.button!==0 || !event.isPrimary)return;
+        dragged=false;
+        drag={id:event.pointerId,x:event.clientX,y:event.clientY};
+        event.target.setPointerCapture(event.pointerId);
+    };
+    field.onpointermove=event=>{
+        if(!drag || event.pointerId!==drag.id)return;
+        const dx=event.clientX-drag.x, dy=event.clientY-drag.y;
+        if(!dragged && Math.hypot(dx,dy)<4)return;
+        dragged=true;field.classList.add('rotating');
+        const speed=3/(Math.max(100,Math.min(field.clientWidth,field.clientHeight))*zoom/100);
+        rotate(dx*speed,dy*speed);
+        drag.x=event.clientX;drag.y=event.clientY;
+    };
+    field.onlostpointercapture=field.onpointerup=field.onpointercancel=event=>{
+        if(drag?.id===event.pointerId){drag=null;field.classList.remove('rotating');}
+    };
+    field.addEventListener('click',event=>{
+        if(dragged && event.detail){event.stopPropagation();dragged=false;}
+    },true);
+    field.addEventListener('wheel',event=>{
+        if(listMode || !event.deltaY)return;
+        event.preventDefault();
+        const unit=event.deltaMode===1?16:event.deltaMode===2?field.clientHeight:1;
+        const delta=event.deltaY*unit;
+        setZoom(zoom-Math.sign(delta)*Math.max(1,Math.min(30,Math.round(Math.abs(delta)*.15))));
+    },{passive:false});
+    field.setAttribute('aria-label','识海球体，按方向键旋转');
+    field.setAttribute('role','group');
+    field.onkeydown=event=>{
+        const step={ArrowLeft:[-.12,0],ArrowRight:[.12,0],ArrowUp:[0,-.12],ArrowDown:[0,.12]}[event.key];
+        if(listMode || !step)return;
+        event.preventDefault();rotate(...step);
+    };
     const expand=control('铺满窗口',()=>{
         if(dialog.open){closeExpanded();return;}
         dialog.append(tools,body);
@@ -101,13 +154,45 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         const width=field.clientWidth,height=field.clientHeight;
         if(listMode || !width || !height)return;
         const ratio=Math.min(devicePixelRatio||1,2);
-        paper.width=width*ratio;paper.height=height*ratio;
-        const ctx=paper.getContext('2d');ctx.scale(ratio,ratio);
+        if(paper.width!==Math.round(width*ratio) || paper.height!==Math.round(height*ratio)){
+            paper.width=Math.round(width*ratio);paper.height=Math.round(height*ratio);
+        }
+        const ctx=paper.getContext('2d');
+        ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,width,height);
+        if(!dots.size)return;
+        const radius=Math.min(width,height)*.43*zoom/100;
+        const cx=width/2, cy=height/2;
+        const cosY=Math.cos(yaw),sinY=Math.sin(yaw),cosP=Math.cos(pitch),sinP=Math.sin(pitch);
+        function project(point){
+            const x=point.x*cosY+point.z*sinY, z=point.z*cosY-point.x*sinY;
+            return {x:cx+radius*x,y:cy-radius*(point.y*cosP-z*sinP),z:point.y*sinP+z*cosP};
+        }
+        const surface=ctx.createRadialGradient(cx-radius*.3,cy-radius*.35,0,cx,cy,radius);
+        surface.addColorStop(0,'#20445b');surface.addColorStop(.76,'#142f46');surface.addColorStop(1,'#102438');
+        ctx.beginPath();ctx.arc(cx,cy,radius,0,Math.PI*2);
+        ctx.fillStyle=surface;ctx.fill();ctx.strokeStyle='#52818e';ctx.lineWidth=1;ctx.stroke();
+        const front=new Path2D(),back=new Path2D();
+        for(const line of graticule){
+            let previous=project(line[0]);
+            for(const point of line.slice(1)){
+                const next=project(point), path=next.z+previous.z>=0?front:back;
+                path.moveTo(previous.x,previous.y);path.lineTo(next.x,next.y);previous=next;
+            }
+        }
+        ctx.strokeStyle='#809db618';ctx.stroke(back);ctx.strokeStyle='#86b9c34d';ctx.stroke(front);
+        const projected=new Map();
+        for(const [id,point] of dots){
+            const pos=project(point),button=selectionButtons.get(id);
+            projected.set(id,pos);
+            button.style.left=pos.x+'px';button.style.top=pos.y+'px';
+            button.style.zIndex=String(Math.round((1+pos.z)*100)+1);
+            button.style.setProperty('--depth',String((1+pos.z)/2));
+        }
         for(const [a,b] of visibleEdges){
-            const first=dots.get(a),last=dots.get(b),active=a===selected||b===selected;
-            ctx.strokeStyle=active?'rgba(169,210,235,.78)':'rgba(142,167,209,.27)';
-            ctx.lineWidth=active?1.5:.8;ctx.beginPath();ctx.moveTo(first.x*width,first.y*height);
-            ctx.lineTo(last.x*width,last.y*height);ctx.stroke();
+            const first=projected.get(a),last=projected.get(b),active=a===selected||b===selected;
+            ctx.strokeStyle=active?'#c1e2edc9':'#97b7cd80';
+            ctx.lineWidth=active?1.6:1;ctx.beginPath();ctx.moveTo(first.x,first.y);
+            ctx.lineTo(last.x,last.y);ctx.stroke();
         }
     }
     function inspect(){
@@ -170,8 +255,8 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         field.classList.toggle('atlas-list',listMode);paper.hidden=listMode;
         viewport.classList.toggle('is-list',listMode);zoomTools.hidden=listMode;
         if(!visible.length)field.append(el('p',all.size?'没有匹配的节点':'尚无可展示的记录','atlas-empty'));
-        // A bounded radial neighbourhood. Ring position carries no semantic weight.
-        const inner=Math.min(visible.length-1,field.clientWidth<540?4:7);
+        field.tabIndex=listMode?-1:0;
+        field.classList.toggle('show-labels',visible.length<=8);
         let previousLayer;
         visible.forEach((id,i)=>{
             const n=all.get(id);const b=control(listMode?nodeTitle(n.record):'',()=>select(id));
@@ -182,11 +267,8 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
             b.setAttribute('aria-label',n.name+'：'+nodeTitle(n.record));b.title=nodeTitle(n.record);
             b.style.setProperty('--star',colors[n.layer]);selectionButtons.set(id,b);
             if(!listMode){
-                const inside=i<=inner, offset=inside?i-1:i-inner-1, ring=inside?inner:visible.length-1-inner;
-                const angle=-Math.PI/2+(inside?0:0.36)+2*Math.PI*offset/Math.max(1,ring);
-                const radius=visible.length<=inner+1 ? 0.35 : inside ? 0.235 : 0.41;
-                const x=i===0 ? 0.5 : 0.5+radius*Math.cos(angle), y=i===0 ? 0.5 : 0.5+radius*Math.sin(angle);
-                dots.set(id,{x,y});b.style.left=(x*100)+'%';b.style.top=(y*100)+'%';
+                const latitude=Math.asin(1-2*(i+.5)/visible.length);
+                dots.set(id,spherePoint(latitude,i*Math.PI*(3-Math.sqrt(5))+Math.PI/2));
                 const orb=el('span',undefined,'atlas-orb');
                 const diameter=Math.min(19,9+(peers.get(id)||[]).length);
                 orb.style.width=orb.style.height=diameter+'px';
@@ -200,6 +282,7 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
             const prev=control('上一组',()=>{page--;paint()}),next=control('下一组',()=>{page++;paint()});
             prev.disabled=page===0;next.disabled=(page+1)*limit>=matches.length;count.append(prev,next);
         }
+        if(!listMode && visible.length)count.append(el('span','拖动旋转 · 滚轮缩放','atlas-gesture'));
         Object.assign(state,{query:term.value,layer:scope.value,selected,anchor,neighbourhood,listMode,page});
         mode.textContent=listMode?'返回星图':'分层目录';
         highlight();inspect();
@@ -207,6 +290,6 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
     term.oninput=scope.onchange=()=>{neighbourhood=null;page=0;paint()};
     let lastWidth=field.clientWidth;
     const observer=new ResizeObserver(()=>{if(field.clientWidth!==lastWidth){lastWidth=field.clientWidth;paint();}else highlight()});
-    observer.observe(field);paint();
-    return {dispose(){observer.disconnect();closeExpanded()},refresh:paint};
+    observer.observe(field);paint();setZoom(zoom);
+    return {dispose(){observer.disconnect();cancelAnimationFrame(frame);closeExpanded()},refresh:paint};
 }
