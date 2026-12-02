@@ -203,9 +203,13 @@ class Service:
                         },
                     )
                 )
+            checking = {item["id"] for item in recalled if item.get("recall_mode") == "source_lookup"}
             for turn in self.rows(s, "turn")[-6:]:
                 if turn.status == "completed":
                     d = json.loads(turn.payload)
+                    # A previous answer derived from this memory cannot corroborate its original.
+                    if checking.intersection(d.get("source_ids", [])):
+                        continue
                     if d.get("practice") or datetime.fromisoformat(
                         turn.created_at
                     ) < datetime.now(timezone.utc) - timedelta(days=7):
@@ -228,7 +232,8 @@ class Service:
                 if any(not self.source_eligible(x) or x.scope != "owner" for x in refs):
                     continue
                 if entry.get("recall_mode") == "source_lookup" and not any(
-                    entry["text"] in json.loads(ref.payload).get("text", "") for ref in refs[1:]
+                    ref.kind in ("evidence", "material") and entry["text"]
+                    and entry["text"] in json.loads(ref.payload).get("text", "") for ref in refs[1:]
                 ):
                     continue
                 encoded = json.dumps(entry, ensure_ascii=False)

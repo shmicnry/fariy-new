@@ -417,11 +417,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     focus="核对余额的时效",
                 )
             cue = service.recall_query(text)
-            lookup = explicit_recall(text) or cue != text
-            recalled = (await recall_memories(cue, lookup=lookup))["results"]
-            recalled = accessible_memories(recalled, r["created_at"], lookup)
+            requested = explicit_recall(text) or cue != text
+            recalled = (await recall_memories(cue, lookup=True))["results"]
+            recalled = accessible_memories(recalled, r["created_at"], requested, text)
             context, snapshot = service.model_context(text, recalled=recalled)
-            focus = service.select_focus(text, context, snapshot, lookup)
+            verified = any(entry.get("recall_mode") == "source_lookup" for entry in context["entries"])
+            if requested or any(item["recall_mode"] == "source_lookup" for item in recalled):
+                context["source_check"] = "verified" if verified else "no_matching_original"
+            focus = service.select_focus(text, context, snapshot, requested or verified)
             result = await router.answer(r, text, routing, context, snapshot)
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)

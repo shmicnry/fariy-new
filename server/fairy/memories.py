@@ -183,8 +183,8 @@ class MemoryService(Service):
         context["entries"] = [
             entry
             for entry in context["entries"]
-            if entry["kind"] != "recent_dialogue"
-            or not set(entry.get("source_ids", [])) & suppressed
+            if entry.get("id") not in suppressed
+            and not set(entry.get("source_ids", [])) & suppressed
         ]
         with self.db.sessions() as s:
             for entry in context["entries"]:

@@ -120,8 +120,12 @@ def current_balance_question(query):
     )
 
 
-def accessible_memories(items, timestamp, explicit):
-    """Age affects spontaneous recall. A request for records can use older evidence."""
+def accessible_memories(items, timestamp, explicit, query):
+    """Decide per candidate whether the evidence needs checking before generation."""
+    precise = bool(re.search(
+        r"[几哪谁]|多少|什么颜色|什么时候|原话|原句|怎么说的|日期|时间|金额|编号|地址|号码|"
+        r"\b(?:when|where|who|how many|how much|what colou?r|exact words)\b", query, re.I
+    ))
     selected = []
     for item in items:
         observed = item.get("valid_from") or item["created_at"]
@@ -134,15 +138,20 @@ def accessible_memories(items, timestamp, explicit):
         )
         strength = decay(1, 0, age, half_life=30)
         rank = item["relevance"] * (0.45 + 0.55 * strength)
-        if not explicit and (rank < 0.24 or strength < 0.125):
+        faded = rank < 0.24 or strength < 0.125
+        # A semantic score has a different scale from the blended ranking score.
+        strong_cue = (item.get("lexical_relevance", item["relevance"]) >= .48
+                      or item.get("semantic_relevance", 0) >= .80)
+        verify = explicit or (strong_cue and (faded or precise))
+        if faded and not verify:
             continue
         selected.append(
             dict(
                 item,
                 accessibility=round(strength, 4),
                 as_of=observed,
-                recall_mode="source_lookup" if explicit else "spontaneous",
-                recall_rank=item["relevance"] if explicit else rank,
+                recall_mode="source_lookup" if verify else "spontaneous",
+                recall_rank=item["relevance"] if verify else rank,
             )
         )
     return sorted(selected, key=lambda r: (-r["recall_rank"], r["id"]))

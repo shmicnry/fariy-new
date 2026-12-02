@@ -69,7 +69,7 @@ def test_causal_replay_with_independent_stores_and_retraction():
     assert feedback(b, first_b, "mocking").status_code == 409
 
 
-def test_old_memory_only_enters_turn_after_explicit_source_lookup(monkeypatch):
+def test_fairy_verifies_faded_memory_without_a_lookup_command(monkeypatch):
     monkeypatch.setenv("FAIRY_OLLAMA_MODEL", "fixture")
     prompts = []
 
@@ -87,12 +87,16 @@ def test_old_memory_only_enters_turn_after_explicit_source_lookup(monkeypatch):
         data = json.loads(row.payload)
         data["valid_from"] = "2020-01-01T00:00:00+00:00"
         row.payload = json.dumps(data)
-    assert play(c, "球拍的握把是什么颜色")["status"] == "completed"
+    assert play(c, "我买了个新的球拍")["status"] == "completed"
     assert memory["id"] not in prompts[-1][1]["content"]
-    result = play(c, "查原文，球拍的握把是什么颜色")
+    result = play(c, "球拍的握把是什么颜色")
     assert result["focus"] == "核对已有记录"
     entry = prompts[-1][1]["content"]
     assert memory["id"] in entry and "source_lookup" in entry and "2020-01-01" in entry
+    # No question mark, date word or lookup command: a strong cue to a faded record suffices.
+    assert play(c, "把球拍握把的颜色告诉我")["focus"] == "核对已有记录"
+    assert memory["id"] in prompts[-1][1]["content"]
+    assert play(c, "查原文，球拍的握把是什么颜色")["focus"] == "核对已有记录"
     assert c.delete("/v2/memories/" + memory["id"] + "?revision=1").status_code == 200
     play(c, "再查原文，球拍握把是什么颜色")
     assert memory["id"] not in prompts[-1][1]["content"]
@@ -149,3 +153,32 @@ def test_explicit_lookup_keeps_old_cue_match_in_bounded_semantic_candidates():
     candidates = svc.recall_candidates("蓝色球拍", limit=4, lookup=True)
     assert len(candidates) == 4 and candidates[0]["id"] == memory["id"]
     assert len({item["id"] for item in candidates}) == 4
+
+
+def test_precise_question_rechecks_current_evidence_and_drops_unsupported_quote(monkeypatch):
+    monkeypatch.setenv("FAIRY_OLLAMA_MODEL", "fixture")
+    prompts = []
+
+    def model(request):
+        prompts.append(json.loads(request.content)["messages"])
+        return local()
+
+    c = connect(postgres_url(), httpx.MockTransport(model))
+    svc = c.app.state.service
+    quote = "练习集合时间是周六下午三点"
+    material = svc.material("练习通知", quote, "notice")["material"]
+    memory = svc.memory(quote, [material["id"]], "time")
+    question = "练习集合时间是几点"
+    assert play(c, question)["focus"] == "核对已有记录"
+    assert '"recall_mode": "source_lookup"' in prompts[-1][1]["content"]
+    with svc.db.tx() as session:
+        source = session.get(Record, material["id"])
+        data = json.loads(source.payload)
+        data["text"] = "集合时间待通知。"
+        source.payload = json.dumps(data)
+        source.revision += 1
+    result = play(c, question)
+    entries = json.loads(prompts[-1][1]["content"].split("：", 1)[1])
+    assert not any(e.get("id") == memory["id"] or memory["id"] in e.get("source_ids", []) for e in entries)
+    assert "no_matching_original" in prompts[-1][0]["content"].split("本轮角色与意图：")[-1]
+    assert result["focus"] != "核对已有记录"
