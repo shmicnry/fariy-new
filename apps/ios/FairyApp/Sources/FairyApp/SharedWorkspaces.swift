@@ -3,20 +3,45 @@ import UniformTypeIdentifiers
 import CryptoKit
 
 struct ServiceManagementMenu: View {
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject private var model: FairyModel
-    var body: some View {
-        Menu {
-            ForEach([("运行总览", "overview"), ("心智识海", "mind"), ("记忆审阅", "memories"), ("学习中心", "learning"),
-                     ("自主与实验", "evolution"), ("技能中心", "skills"), ("形象与声音", "pet"), ("本机授权", "mac")], id: \.1) { item in
-                if var components = URLComponents(string: model.savedAddress),
-                   ["http", "https"].contains(components.scheme?.lowercased() ?? ""), components.host != nil {
-                    let destination = { components.fragment = item.1; return components.url }()
-                    if let destination { Link(item.0, destination: destination) }
-                }
+    private static let destinations: [(String, String)] = {
+        var pages = [("运行总览", "overview")]
+        #if os(macOS)
+        pages.append(("心智识海", "mind"))
+        #endif
+        return pages + [("记忆审阅", "memories"), ("学习中心", "learning"),
+                        ("自主与实验", "evolution"), ("技能中心", "skills"),
+                        ("形象与声音", "pet"), ("本机授权", "mac")]
+    }()
+
+    @ViewBuilder private var links: some View {
+        ForEach(Self.destinations, id: \.1) { item in
+            Button(item.0) {
+                guard var url = URLComponents(string: model.savedAddress),
+                      ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                      url.host != nil else { return }
+                url.fragment = item.1
+                if let destination = url.url { openURL(destination) }
             }
-        } label: {
+        }
+    }
+
+    #if os(iOS)
+    @State private var showingLinks = false
+    #endif
+    var body: some View {
+        #if os(iOS)
+        Button { showingLinks = true } label: {
             Label("服务管理后台", systemImage: "safari")
         }
+        .confirmationDialog("服务管理后台", isPresented: $showingLinks) {
+            links
+            Button("取消", role: .cancel) {}
+        }
+        #else
+        Menu { links } label: { Label("服务管理后台", systemImage: "safari") }
+        #endif
     }
 }
 

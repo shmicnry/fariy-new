@@ -1,6 +1,6 @@
 # Fairy · fariy-new
 
-手机与星图：[iPhone 对话与识海星图](docs/implementation/Fairy-iPhone与识海星图-2026-12-02.md)。iPhone 在资料库直接阅读星图；网页「心智识海」可在星图和原有四层工作台间切换。
+手机与星图：[iPhone 对话与识海星图](docs/implementation/Fairy-iPhone与识海星图-2026-12-02.md)。iPhone 采用深蓝角色对话首页。识海星图属于网页管理后台，在「心智识海」中可切换星图与四层工作台。
 
 识海更新：[四层识海、心光与心流](docs/implementation/Fairy-四层识海与种子工作台-2026-12-02.md)。从当前焦点可以追溯原文、共源记忆及种子线索，并返回对应的对话、目标或练习。
 

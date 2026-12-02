@@ -431,10 +431,6 @@ actor FairyAPI {
         return try decoder.decode(Capabilities.self, from: await request("capabilities"))
     }
 
-    func mindSnapshot() async throws -> Data {
-        try await request("cognition/snapshot")
-    }
-
     func speechAudio(_ text: String) async throws -> Data {
         try await request("voice/speak", method: "POST", body: encode(["text": text]))
     }

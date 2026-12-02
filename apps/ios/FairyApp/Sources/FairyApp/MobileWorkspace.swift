@@ -13,18 +13,6 @@ struct MobileLibraryView: View {
         NavigationStack {
             List {
                 if query.isEmpty {
-                    Section {
-                        NavigationLink { PhoneMindAtlas() } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "point.3.connected.trianglepath.dotted")
-                                    .font(.title2).foregroundStyle(.tint)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("心智识海").font(.headline)
-                                    Text("星图与四层目录").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }.padding(.vertical, 6)
-                        }
-                    }
                     Section("传输") {
                         NavigationLink { FileExchangeView() } label: { Label("文件互传", systemImage: "arrow.left.arrow.right") }
                     }
