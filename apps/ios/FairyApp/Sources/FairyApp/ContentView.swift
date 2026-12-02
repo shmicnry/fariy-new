@@ -418,6 +418,9 @@ struct ContentView: View {
     @EnvironmentObject private var petController: DesktopPetController
     #endif
     @Environment(\.colorScheme) private var colorScheme
+    #if os(iOS)
+    @AppStorage(PhoneAppearance.key) private var phoneNight = true
+    #endif
     @State private var tab = 0
     #if os(macOS)
     @Binding var macSection: MacSection?
@@ -489,6 +492,8 @@ struct ContentView: View {
                     .badge(model.approvals.filter { $0.canDecide() }.count)
                 MobileLibraryView().tabItem { Label("资料库", systemImage: "books.vertical") }.tag(2)
             }
+            .preferredColorScheme(phoneNight ? .dark : .light)
+            .tint(phoneNight ? Color(red: 0.61, green: 0.77, blue: 1.0) : PhoneAppearance.action)
             #endif
         }
         .id(model.connectionID)

@@ -13,6 +13,18 @@ struct MobileLibraryView: View {
         NavigationStack {
             List {
                 if query.isEmpty {
+                    Section {
+                        NavigationLink { PhoneMindAtlas() } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "point.3.connected.trianglepath.dotted")
+                                    .font(.title2).foregroundStyle(.tint)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("心智识海").font(.headline)
+                                    Text("星图与四层目录").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }.padding(.vertical, 6)
+                        }
+                    }
                     Section("传输") {
                         NavigationLink { FileExchangeView() } label: { Label("文件互传", systemImage: "arrow.left.arrow.right") }
                     }
@@ -82,171 +94,274 @@ struct MobileLibraryView: View {
                         ContentUnavailableView.search(text: query)
                     }
                 }
-            }.task(id: model.hasLoaded) { files = (try? await model.connectedClient().transfers()) ?? [] }.onChange(of: query) { _, _ in webResults = nil; searchError = nil }.searchable(text: $query, prompt: "搜索对话、文件、记忆和课程").navigationTitle("资料库")
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color(uiColor: .fairyPhoneCanvas))
+            .task(id: model.hasLoaded) { files = (try? await model.connectedClient().transfers()) ?? [] }.onChange(of: query) { _, _ in webResults = nil; searchError = nil }.searchable(text: $query, prompt: "搜索对话、文件、记忆和课程").navigationTitle("资料库")
             .toolbar { NavigationLink { SettingsView() } label: { Image(systemName: "gearshape") }.accessibilityLabel("设置") }
         }
     }
 }
 
-private struct ConversationStart: View {
+private struct PhoneTurn: View {
     @EnvironmentObject private var model: FairyModel
-    @ScaledMetric private var figureHeight: CGFloat = 132
+    let turn: ChatTurn
+
     var body: some View {
-        HStack(spacing: 18) {
-            Group {
-                if let data = model.portraitData, let image = UIImage(data: data) {
-                    Image(uiImage: image).resizable().scaledToFit()
-                } else if let image = UIImage(named: "FairyDesktopCharacter") {
-                    Image(uiImage: image).resizable().scaledToFit()
-                } else {
-                    Image(systemName: "sparkle").font(.largeTitle).foregroundStyle(.tint)
+        VStack(alignment: .leading, spacing: 14) {
+            Text(turn.text)
+                .font(.subheadline)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            if let reply = turn.reply {
+                Text(reply)
+                    .font(.body).lineSpacing(3)
+                    .textSelection(.enabled)
+            } else if turn.status == "pending" {
+                HStack {
+                    ProgressView()
+                    Text("正在回复").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("中断") { Task { await model.cancelTurn(turn) } }
+
                 }
+            } else {
+                Text(turn.error ?? "回合已中断").foregroundStyle(.secondary)
             }
-            .frame(width: 88, height: min(figureHeight, 168))
-            .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Fairy").font(.title2.bold())
-                Text(model.status).font(.subheadline).foregroundStyle(.secondary)
-                if model.status != "已连接本机 Fairy" {
-                    Button("连接服务") { model.showConnection = true }.buttonStyle(.borderedProminent)
-                }
-            }
-            Spacer(minLength: 0)
+            TurnReceiptView(turn: turn)
         }
-        .padding()
-        .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
+
+extension UIColor {
+    static let fairyPhoneCanvas = UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(red: 0.038, green: 0.073, blue: 0.14, alpha: 1) : .systemGroupedBackground
+    }
+}
+
+enum PhoneAppearance {
+    static let key = "fairy.phone.night"
+    static let night = Color(red: 0.038, green: 0.073, blue: 0.14)
+    static let panel = Color(red: 0.072, green: 0.125, blue: 0.216)
+    static let action = Color(red: 0.15, green: 0.34, blue: 0.72)
 }
 
 struct ConversationView: View {
     @EnvironmentObject private var model: FairyModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
-    @State private var speechTask: Task<Void, Never>?
+    @AppStorage(PhoneAppearance.key) private var night = true
+    @State private var sending = false
+    @State private var reading: Task<Void, Never>?
     @State private var player: AVAudioPlayer?
+    @State private var level: Double = 0
+    @FocusState private var editing: Bool
+
+    private var connected: Bool { model.status == "已连接本机 Fairy" }
+    private var lastReply: String? { model.turns.last(where: { $0.reply != nil })?.reply }
+    private var phaseLabel: String {
+        if !connected { return model.status }
+        if player != nil { return "正在朗读" }
+        if reading != nil { return "正在准备语音" }
+        if sending || model.turns.last?.status == "pending" { return "正在回复" }
+        return "已连接"
+    }
+
     private func stopReading() {
-        speechTask?.cancel()
-        speechTask = nil
+        reading?.cancel()
+        reading = nil
         player?.stop()
         player = nil
+        level = 0
+    }
+
+    private func toggleReading() {
+        if reading != nil { stopReading(); return }
+        guard let reply = lastReply, connected else { return }
+        reading = Task {
+            do {
+                let data = try await model.desktopSpeech(String(reply.prefix(8000)))
+                try Task.checkCancellation()
+                let audio = try AVAudioPlayer(data: data)
+                audio.isMeteringEnabled = !reduceMotion
+                guard audio.play() else { throw URLError(.cannotDecodeContentData) }
+                player = audio
+                while audio.isPlaying {
+                    if !reduceMotion {
+                        audio.updateMeters()
+                        level = min(1, max(0, (Double(audio.averagePower(forChannel: 0)) + 54) / 48))
+                    }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+            } catch {
+                if !Task.isCancelled { model.lastError = "无法播放服务语音。" }
+            }
+            if !Task.isCancelled { stopReading() }
+        }
+    }
+
+    private func submit() {
+        let text = draft
+        guard connected, !model.isWorking, !sending,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        stopReading()
+        sending = true
+        editing = false
+        Task {
+            defer { sending = false }
+            if await model.send(text), draft == text { draft = "" }
+        }
     }
 
     var body: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
+            GeometryReader { geometry in
                 ScrollView {
-                    LazyVStack(spacing: 14) {
-                        if model.turns.isEmpty {
-                            ConversationStart()
-                        }
-                        ForEach(model.turns) { turn in
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(turn.text)
-                                    .padding(.horizontal, 12).padding(.vertical, 8)
-                                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                                    .frame(maxWidth: .infinity, alignment: .trailing)
-                                if let reply = turn.reply {
-                                    Text(reply).textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                } else if turn.status == "pending" {
-                                    HStack { ProgressView(); Text("正在回复").foregroundStyle(.secondary)
-                                        Spacer()
-                                        Button("中断") { Task { await model.cancelTurn(turn) } }
-                                    }
-                                } else {
-                                    Text(turn.error ?? "回合已中断").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 16) {
+                        stage(height: editing ? 100 : min(348, max(170, geometry.size.height * 0.51)))
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("最近对话").font(.title3.weight(.semibold))
+                                Spacer()
+                                if !model.turns.isEmpty {
+                                    NavigationLink { transcript } label: {
+                                        Label("全部记录", systemImage: "clock.arrow.circlepath").font(.subheadline)
+                                    }.frame(minHeight: 44)
                                 }
-                                TurnReceiptView(turn: turn)
                             }
-                            .id(turn.id)
-                        }
-                    }
-                    .padding()
-                }
-                .onChange(of: model.turns.count) { _, _ in
-                    if let id = model.turns.last?.id {
-                        withAnimation(.snappy) { proxy.scrollTo(id, anchor: .bottom) }
-                    }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                HStack(alignment: .bottom, spacing: 10) {
-                    TextField("发消息…", text: $draft, axis: .vertical)
-                        .padding(12)
-                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    Button {
-                        let text = draft
-                        Task {
-                            if await model.send(text), draft == text { draft = "" }
-                        }
-                    } label: {
-                        Group {
-                            if model.isWorking {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "arrow.up")
-                                    .font(.headline)
+                            Group {
+                                if let turn = model.turns.last {
+                                    PhoneTurn(turn: turn)
+                                } else {
+                                    Text("还没有对话记录").foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
+                            .padding(16)
+                            .background(night ? PhoneAppearance.panel : Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 16))
                         }
-                        .frame(width: 44, height: 44)
-                        .background(.tint, in: Circle())
-                        .foregroundStyle(.white)
                     }
-                    .disabled(model.isWorking || model.status != "已连接本机 Fairy" || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .keyboardShortcut(.return, modifiers: [.command])
+                    .padding(.horizontal, 16).padding(.bottom, 12)
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial)
+                .background(night ? PhoneAppearance.night : Color(uiColor: .systemGroupedBackground))
+                .scrollDismissesKeyboard(.interactively)
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) { composer }
             .navigationTitle("对话")
-            .onDisappear { stopReading() }
-            .sensoryFeedback(.success, trigger: model.turns.count)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                #if os(iOS)
                 ToolbarItem(placement: .topBarLeading) {
-                    if let data = model.portraitData, let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFill().frame(width: 34, height: 34).clipShape(Circle()).accessibilityLabel("Fairy 肖像")
-                    }
+                    Text("Fairy").font(.system(.title2, design: .serif).weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
                 }
-                #endif
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        guard let reply = model.turns.last(where: { $0.reply != nil })?.reply else {
-                            return
-                        }
-                        if speechTask != nil { stopReading(); return }
-                        speechTask = Task {
-                            do {
-                                let data = try await model.desktopSpeech(String(reply.prefix(8000)))
-                                try Task.checkCancellation()
-                                let audio = try AVAudioPlayer(data: data)
-                                guard audio.play() else { throw URLError(.cannotDecodeContentData) }
-                                player = audio
-                                while audio.isPlaying { try await Task.sleep(for: .milliseconds(100)) }
-                            } catch {
-                                if !Task.isCancelled { model.lastError = "无法播放服务语音。" }
-                            }
-                            if !Task.isCancelled { stopReading() }
-                        }
-                    } label: {
-                        Image(systemName: speechTask == nil ? "speaker.wave.2" : "stop.fill")
-                    }
-                    .help(speechTask == nil ? "朗读最新回答" : "停止朗读")
-                    .accessibilityLabel(speechTask == nil ? "朗读最新回答" : "停止朗读")
-                    .disabled(!model.turns.contains(where: { $0.reply != nil }))
-                }
-                if model.status != "已连接本机 Fairy" && !model.turns.isEmpty {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button { model.showConnection = true } label: {
-                            Image(systemName: "link")
-                        }
-                        .help("连接设置")
-                    }
+                ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1).accessibilityHidden(true) }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    HStack(spacing: 5) {
+                        Circle().fill(connected ? Color.mint : Color.secondary).frame(width: 6, height: 6)
+                        Text(connected ? "已连接" : "未连接").font(.caption)
+                    }.accessibilityElement(children: .combine)
+                    Button { night.toggle() } label: { Image(systemName: night ? "sun.max" : "moon") }
+                        .accessibilityLabel(night ? "切换浅色" : "切换深色")
                 }
             }
+            .toolbarBackground(night ? PhoneAppearance.night : Color(uiColor: .systemGroupedBackground), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .onDisappear { stopReading() }
+            .onChange(of: scenePhase) { _, phase in if phase != .active { stopReading() } }
         }
+    }
+
+    private var transcript: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                ForEach(model.turns.reversed()) { turn in
+                    PhoneTurn(turn: turn)
+                    Divider()
+                }
+            }.padding()
+        }
+        .navigationTitle("对话记录")
+    }
+
+    private var greeting: String {
+        switch Calendar.current.component(.hour, from: Date()) {
+        case 5..<11: return "早上好。"
+        case 11..<14: return "中午好。"
+        case 14..<18: return "下午好。"
+        default: return "晚上好。"
+        }
+    }
+
+    private func stage(height: CGFloat) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            GeometryReader { frame in
+                ZStack {
+                    LinearGradient(colors: [PhoneAppearance.panel, Color(red: 0.12, green: 0.27, blue: 0.36)],
+                                   startPoint: .bottomLeading, endPoint: .topTrailing)
+                    if let portrait = model.portraitData.flatMap({ UIImage(data: $0) }) ?? UIImage(named: "FairyDesktopPhonePortrait") {
+                        Image(uiImage: portrait).resizable().scaledToFill()
+                            .frame(width: frame.size.width, height: frame.size.height, alignment: .center)
+                            .clipped()
+                    } else if let figure = UIImage(named: "FairyDesktopCharacter") {
+                        Image(uiImage: figure).resizable().scaledToFit()
+                            .frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 24)
+                    } else {
+                        Image(systemName: "sparkle").font(.system(size: min(96, height * 0.46), weight: .light))
+                            .foregroundStyle(.white.opacity(0.76)).frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.trailing, 30)
+                    }
+                }.accessibilityHidden(true)
+            }
+            LinearGradient(stops: [.init(color: .clear, location: 0.15),
+                                   .init(color: PhoneAppearance.night.opacity(0.55), location: 0.66),
+                                   .init(color: PhoneAppearance.night.opacity(0.94), location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+            VStack(alignment: .leading, spacing: 6) {
+                if !editing { Text(greeting).font(.system(.largeTitle, design: .serif).weight(.medium)) }
+                HStack(spacing: 7) {
+                    if player != nil && !reduceMotion {
+                        HStack(spacing: 2) {
+                            ForEach([0.5, 0.8, 1.0, 0.65], id: \.self) { factor in
+                                Capsule().frame(width: 3, height: 3 + 13 * level * factor)
+                            }
+                        }.frame(height: 16).accessibilityHidden(true)
+                    }
+                    if !connected { Button("连接服务") { model.showConnection = true }.buttonStyle(.bordered) }
+                    else { Text(phaseLabel == "已连接" ? "可以开始对话" : phaseLabel).font(.subheadline) }
+                }
+            }.foregroundStyle(.white).tint(.white).padding(18)
+        }
+        .frame(height: height).clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+    }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Button(action: toggleReading) {
+                Image(systemName: reading == nil ? "speaker.wave.2" : "stop.fill")
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(reading == nil ? "朗读最新回答" : "停止朗读")
+            .disabled((lastReply == nil || !connected) && reading == nil)
+            TextField("发消息…", text: $draft, axis: .vertical)
+                .focused($editing).lineLimit(1...5)
+                .padding(.vertical, 11).padding(.horizontal, 12)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+            Button(action: submit) {
+                Image(systemName: "arrow.up").font(.headline)
+                    .frame(width: 44, height: 44)
+                    .background(PhoneAppearance.action, in: Circle())
+                    .foregroundStyle(.white)
+            }
+            .accessibilityLabel("发送")
+            .disabled(!connected || sending || model.isWorking || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .keyboardShortcut(.return, modifiers: .command)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(night ? PhoneAppearance.night : Color(uiColor: .systemBackground))
     }
 }
 
@@ -272,6 +387,7 @@ struct MemoryView: View {
                 ContentUnavailableView("还没有已确认记忆", systemImage: "sparkles")
             }
         }
+        .scrollContentBackground(.hidden).background(Color(uiColor: .fairyPhoneCanvas))
         .navigationTitle("记忆")
         .refreshable { await model.refreshAll() }
     }
@@ -321,6 +437,7 @@ struct MemoryDetailView: View {
             Button("遗忘记忆", role: .destructive) { Task { if await model.forgetMemory(memory) { dismiss() } } }
             Button("取消", role: .cancel) {}
         }
+        .scrollContentBackground(.hidden).background(Color(uiColor: .fairyPhoneCanvas))
         .navigationTitle("审阅记忆")
     }
 }
@@ -397,6 +514,7 @@ struct LearningView: View {
                 ContentUnavailableView("还没有学习课程", systemImage: "book.pages")
             }
         }
+        .scrollContentBackground(.hidden).background(Color(uiColor: .fairyPhoneCanvas))
         .navigationTitle("学习")
         .refreshable { await model.refreshAll() }
     }
