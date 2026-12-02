@@ -26,6 +26,13 @@ const root = path.resolve(__dirname, '../apps/web');
             });
         });
         assert.equal(await page.locator('.atlas-star').count(),4);
+        await page.getByLabel('查找星图节点').fill('课程甲');
+        assert.equal(await page.locator('.atlas-star').count(),1);
+        assert.ok(await page.locator('.atlas-field canvas').evaluate(canvas=>{
+            const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
+            return !pixels.some((value,i)=>i%4===3 && value!==0);
+        }), 'A record with no visible links should have a clear canvas around it');
+        await page.getByLabel('查找星图节点').fill('');
         for(const width of [1440,390]){
             await page.setViewportSize({width,height:844});
             const expand=page.getByRole('button',{name:'铺满窗口'});

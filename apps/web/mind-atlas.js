@@ -22,17 +22,49 @@ export function mindTopology(snapshot) {
     return {memories,courses,turns,goals,sources,seeds,groups,all,sourceRecords,nodeTitle,edges};
 }
 
-function spherePoint(latitude, longitude) {
-    const ring = Math.cos(latitude);
-    return {x:ring * Math.cos(longitude), y:Math.sin(latitude), z:ring * Math.sin(longitude)};
+// Settle the visible records once per filter/page. Camera movement only projects these positions.
+function layoutNetwork(ids, edges) {
+    const points = new Map();
+    for (const [index,id] of [...ids].sort().entries()) {
+        const angle = index * Math.PI * (3 - Math.sqrt(5));
+        const spread = Math.sqrt(index + .5);
+        points.set(id,{x:spread*Math.cos(angle), y:spread*Math.sin(angle), z:.55*Math.sin(index*1.9)});
+    }
+    const nodes = [...points.values()];
+    const links = edges.map(([a,b]) => [points.get(a),points.get(b)]);
+    // Repulsion leaves room between records. Springs pull only linked pairs together.
+    for (let step=0; step<80; step++) {
+        for (const p of nodes) { p.dx=-.025*p.x; p.dy=-.025*p.y; }
+        for (let i=0; i<nodes.length; i++) {
+            for (let j=0; j<i; j++) {
+                const a=nodes[i], b=nodes[j], x=a.x-b.x, y=a.y-b.y;
+                const distance=Math.max(.1,Math.hypot(x,y));
+                const force=.22 / distance**3;
+                a.dx+=x*force; a.dy+=y*force;
+                b.dx-=x*force; b.dy-=y*force;
+            }
+        }
+        for (const [a,b] of links) {
+            const x=b.x-a.x, y=b.y-a.y;
+            const spring=.22*(1-1/Math.max(.1,Math.hypot(x,y)));
+            a.dx+=x*spring; a.dy+=y*spring;
+            b.dx-=x*spring; b.dy-=y*spring;
+        }
+        for (const p of nodes) {
+            const rate=.65 / Math.max(1,Math.hypot(p.dx,p.dy));
+            p.x+=rate*p.dx; p.y+=rate*p.dy;
+        }
+    }
+    if (nodes.length) {
+        const middle=axis=>(Math.max(...nodes.map(p=>p[axis]))+Math.min(...nodes.map(p=>p[axis])))/2;
+        const cx=middle('x'), cy=middle('y'), cz=middle('z');
+        const extent=Math.max(1,...nodes.map(p=>Math.hypot(p.x-cx,p.y-cy,p.z-cz)));
+        for (const p of nodes) {
+            p.x=(p.x-cx)/extent; p.y=(p.y-cy)/extent; p.z=(p.z-cz)/extent;
+        }
+    }
+    return points;
 }
-
-// The graticule is camera geometry, independent of the records and their relationships.
-const meridians = Array.from({length:12}, (_, m) => Array.from({length:49}, (_, i) =>
-    spherePoint(Math.PI * (i/48 - .5), m * Math.PI/6)));
-const parallels = Array.from({length:7}, (_, p) => Array.from({length:97}, (_, i) =>
-    spherePoint((p-3) * Math.PI/8, i * Math.PI/48)));
-const graticule = [...meridians, ...parallels];
 
 export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onLocate, state={}} = {}) {
     const {groups, all, sources, seeds, nodeTitle, edges} = mindTopology(snapshot);
@@ -115,7 +147,7 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         const delta=event.deltaY*unit;
         setZoom(zoom-Math.sign(delta)*Math.max(1,Math.min(30,Math.round(Math.abs(delta)*.15))));
     },{passive:false});
-    field.setAttribute('aria-label','识海球体，按方向键旋转');
+    field.setAttribute('aria-label','识海关系图，按方向键旋转');
     field.setAttribute('role','group');
     field.onkeydown=event=>{
         const step={ArrowLeft:[-.12,0],ArrowRight:[.12,0],ArrowUp:[0,-.12],ArrowDown:[0,.12]}[event.key];
@@ -167,24 +199,14 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
             const x=point.x*cosY+point.z*sinY, z=point.z*cosY-point.x*sinY;
             return {x:cx+radius*x,y:cy-radius*(point.y*cosP-z*sinP),z:point.y*sinP+z*cosP};
         }
-        const surface=ctx.createRadialGradient(cx-radius*.3,cy-radius*.35,0,cx,cy,radius);
-        surface.addColorStop(0,'#20445b');surface.addColorStop(.76,'#142f46');surface.addColorStop(1,'#102438');
-        ctx.beginPath();ctx.arc(cx,cy,radius,0,Math.PI*2);
-        ctx.fillStyle=surface;ctx.fill();ctx.strokeStyle='#52818e';ctx.lineWidth=1;ctx.stroke();
-        const front=new Path2D(),back=new Path2D();
-        for(const line of graticule){
-            let previous=project(line[0]);
-            for(const point of line.slice(1)){
-                const next=project(point), path=next.z+previous.z>=0?front:back;
-                path.moveTo(previous.x,previous.y);path.lineTo(next.x,next.y);previous=next;
-            }
-        }
-        ctx.strokeStyle='#809db618';ctx.stroke(back);ctx.strokeStyle='#86b9c34d';ctx.stroke(front);
         const projected=new Map();
         for(const [id,point] of dots){
             const pos=project(point),button=selectionButtons.get(id);
             projected.set(id,pos);
             button.style.left=pos.x+'px';button.style.top=pos.y+'px';
+            const labelMargin=Math.min(width*.15,82);
+            const labelX=Math.max(labelMargin,Math.min(width-labelMargin,pos.x));
+            button.style.setProperty('--label-offset',(labelX-pos.x)+'px');
             button.style.zIndex=String(Math.round((1+pos.z)*100)+1);
             button.style.setProperty('--depth',String((1+pos.z)/2));
         }
@@ -240,7 +262,7 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         }
     }
     function paint(){
-        selectionButtons.clear();dots.clear();field.replaceChildren(paper);count.replaceChildren();
+        selectionButtons.clear();field.replaceChildren(paper);count.replaceChildren();
         const q=term.value.trim().toLocaleLowerCase();
         const area=neighbourhood ? new Set([neighbourhood,...peers.get(neighbourhood)]) : null;
         const ids=[...all].filter(([id,n])=>(!area || area.has(id)) && (!scope.value||String(n.layer)===scope.value) &&
@@ -258,7 +280,7 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         field.tabIndex=listMode?-1:0;
         field.classList.toggle('show-labels',visible.length<=8);
         let previousLayer;
-        visible.forEach((id,i)=>{
+        visible.forEach(id=>{
             const n=all.get(id);const b=control(listMode?nodeTitle(n.record):'',()=>select(id));
             if(listMode && previousLayer!==n.layer){
                 field.append(el('h4',n.name,'atlas-list-heading'));previousLayer=n.layer;
@@ -267,8 +289,6 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
             b.setAttribute('aria-label',n.name+'：'+nodeTitle(n.record));b.title=nodeTitle(n.record);
             b.style.setProperty('--star',colors[n.layer]);selectionButtons.set(id,b);
             if(!listMode){
-                const latitude=Math.asin(1-2*(i+.5)/visible.length);
-                dots.set(id,spherePoint(latitude,i*Math.PI*(3-Math.sqrt(5))+Math.PI/2));
                 const orb=el('span',undefined,'atlas-orb');
                 const diameter=Math.min(19,9+(peers.get(id)||[]).length);
                 orb.style.width=orb.style.height=diameter+'px';
@@ -276,7 +296,8 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
             }
             field.append(b);
         });
-        visibleEdges=edges.filter(([a,b])=>dots.has(a)&&dots.has(b));
+        visibleEdges=edges.filter(([a,b])=>selectionButtons.has(a)&&selectionButtons.has(b));
+        dots=listMode?new Map():layoutNetwork(visible,visibleEdges);
         count.append(el('span',visible.length+' / '+matches.length+' 个节点'));
         if(matches.length>limit){
             const prev=control('上一组',()=>{page--;paint()}),next=control('下一组',()=>{page++;paint()});

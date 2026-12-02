@@ -90,7 +90,7 @@ main[data-route="mind"]:has(#mind-section-0:not([hidden])) > .workspace-header {
 .mind-layer-workspace > .panel {margin:0;}
 
 .atlas-star-title {display:none;}
-.atlas-field.show-labels .atlas-star-title,.atlas-star:is(:hover,:focus-visible,[aria-pressed="true"]) .atlas-star-title {display:block;position:absolute;top:36px;left:50%;transform:translateX(-50%);
+.atlas-field.show-labels .atlas-star-title,.atlas-star:is(:hover,:focus-visible,[aria-pressed="true"]) .atlas-star-title {display:block;position:absolute;top:36px;left:calc(50% + var(--label-offset,0px));transform:translateX(-50%);
     max-width:min(18ch,30vw);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:12px;line-height:1.5;
     padding-inline:4px;border-radius:4px;color:#eff4fb;background:#0a1426e8;pointer-events:none;}
 
