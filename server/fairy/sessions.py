@@ -1,0 +1,349 @@
+"""Session and message projections over canonical turns, including pre-session clients."""
+
+import json
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+
+from .service import fail
+from .store import Record, now
+
+
+def install_history(connection):
+    connection.execute(text("""
+        CREATE INDEX IF NOT EXISTS ix_turns_topic_time ON records
+            ((coalesce(payload::jsonb->>'session_id','legacy')), created_at, id)
+            WHERE scope = 'owner' AND kind = 'turn' AND status NOT IN ('deleted','invalidated')
+    """))
+    connection.execute(text("""
+        CREATE VIEW turn_message_projection AS
+        SELECT id || '-' || m.role AS msg_id, id AS turn_id,
+            coalesce(p->>'session_id','legacy') AS session_id, m.role,
+            m.type, m.content, m.media_ref, m.asr_text, m.created_at,
+            coalesce((p->'favorite_roles') @> jsonb_build_array(m.role), false) AS favorite
+        FROM (SELECT id, created_at, payload::jsonb AS p FROM records
+              WHERE scope = 'owner' AND kind = 'turn'
+              AND status NOT IN ('deleted','invalidated')) t
+        CROSS JOIN LATERAL (VALUES
+            ('user', coalesce(p->>'media_type','text'), p->>'text',
+             p->>'media_ref', p->>'asr_text', created_at),
+            ('assistant', 'text', p->>'reply', NULL, NULL, coalesce(p->>'finished_at',created_at))
+        ) AS m(role,type,content,media_ref,asr_text,created_at)
+        WHERE m.content IS NOT NULL AND NOT coalesce((p->'hidden_roles') @> jsonb_build_array(m.role), false)
+    """))
+
+    # Materialize only the searchable/display fields. A legacy turn write, cancellation,
+    # privacy invalidation, or worker update changes the projection in the same transaction.
+    for statement in (
+        "CREATE TABLE chat_messages AS SELECT * FROM turn_message_projection",
+        "ALTER TABLE chat_messages ADD PRIMARY KEY (msg_id)",
+        """CREATE FUNCTION history_bigrams(value text) RETURNS text[] LANGUAGE SQL IMMUTABLE
+            STRICT PARALLEL SAFE AS $$
+            SELECT ARRAY(SELECT DISTINCT ch || following FROM
+                (SELECT ch,lead(ch) OVER (ORDER BY n) AS following
+                 FROM unnest(string_to_array(lower(value), NULL)) WITH ORDINALITY chars(ch,n)) pairs
+                WHERE following IS NOT NULL)
+            $$""",
+        """CREATE INDEX ix_chat_messages_fulltext ON chat_messages USING gin
+            (history_bigrams(content || ' ' || coalesce(asr_text,'')))""",
+        "CREATE INDEX ix_chat_messages_turn ON chat_messages(turn_id)",
+        "CREATE INDEX ix_chat_messages_page ON chat_messages(session_id,created_at,turn_id,role DESC)",
+        "CREATE INDEX ix_chat_messages_media ON chat_messages(type,session_id) WHERE type <> 'text'",
+        """CREATE TABLE chat_activity AS SELECT session_id,count(*) AS n,max(created_at) AS latest
+            FROM chat_messages GROUP BY session_id""",
+        "ALTER TABLE chat_activity ADD PRIMARY KEY (session_id)",
+        """CREATE FUNCTION adjust_chat_activity(sid text, delta bigint) RETURNS void LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO chat_activity(session_id,n,latest)
+                    VALUES (sid,delta,(SELECT max(created_at) FROM chat_messages WHERE session_id=sid))
+                    ON CONFLICT (session_id) DO UPDATE
+                    SET n=chat_activity.n + excluded.n, latest=excluded.latest;
+                DELETE FROM chat_activity WHERE session_id=sid AND n=0;
+            END $$""",
+        """CREATE FUNCTION sync_chat_messages() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE
+                old_sid text;
+                new_sid text;
+                removed bigint := 0;
+                added bigint := 0;
+            BEGIN
+                IF TG_OP <> 'INSERT' AND OLD.kind = 'turn' THEN
+                    old_sid := coalesce(OLD.payload::jsonb->>'session_id','legacy');
+                    DELETE FROM chat_messages WHERE turn_id = OLD.id;
+                    GET DIAGNOSTICS removed = ROW_COUNT;
+                END IF;
+                IF TG_OP <> 'DELETE' AND NEW.kind = 'turn' THEN
+                    new_sid := coalesce(NEW.payload::jsonb->>'session_id','legacy');
+                    INSERT INTO chat_messages SELECT * FROM turn_message_projection WHERE turn_id = NEW.id;
+                    GET DIAGNOSTICS added = ROW_COUNT;
+                END IF;
+                IF removed > 0 AND old_sid IS DISTINCT FROM new_sid THEN
+                    PERFORM adjust_chat_activity(old_sid,-removed);
+                    removed := 0;
+                END IF;
+                IF added > 0 OR removed > 0 THEN
+                    PERFORM adjust_chat_activity(new_sid,added-removed);
+                END IF;
+                RETURN NULL;
+            END $$""",
+        """CREATE TRIGGER sync_chat_insert AFTER INSERT ON records FOR EACH ROW
+            WHEN (NEW.kind = 'turn') EXECUTE FUNCTION sync_chat_messages()""",
+        """CREATE TRIGGER sync_chat_update AFTER UPDATE ON records FOR EACH ROW
+            WHEN (OLD.kind = 'turn' OR NEW.kind = 'turn') EXECUTE FUNCTION sync_chat_messages()""",
+        """CREATE TRIGGER sync_chat_delete AFTER DELETE ON records FOR EACH ROW
+            WHEN (OLD.kind = 'turn') EXECUTE FUNCTION sync_chat_messages()""",
+    ):
+        connection.execute(text(statement))
+
+
+class TopicTitle(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+
+
+class NewTopic(TopicTitle):
+    session_id: UUID = Field(default_factory=uuid4)
+    title: str = Field(default="新话题", min_length=1, max_length=160)
+
+
+class Favorite(BaseModel):
+    favorite: bool
+
+
+class Transcription(BaseModel):
+    asr_text: str = Field(min_length=1, max_length=16000)
+
+
+def topic_title(value):
+    title = value.strip()
+    if not title:
+        fail(422, "empty_title")
+    return title
+
+
+def index_sessions(db, query="", media=None, since=None, until=None, offset=0, limit=30, topic=None):
+    # Query parameters are literal substrings, including percent and underscore.
+    contains = "strpos(lower(content),lower(:q)) > 0 OR strpos(lower(coalesce(asr_text,'')),lower(:q)) > 0"
+    if len(query) >= 2:
+        contains = f"""history_bigrams(content || ' ' || coalesce(asr_text,'')) @> history_bigrams(:q)
+            AND ({contains})"""
+    options = {"q": query, "offset": offset, "limit": limit}
+    conditions = []
+    for key, sql, value in [
+        ("media", "EXISTS (SELECT FROM chat_messages m WHERE m.session_id=t.id AND m.type=:media)", media),
+        ("since", "updated_at >= :since", since),
+        ("until", "updated_at < :until", until),
+        ("topic", "id=:topic", topic),
+    ]:
+        if value is not None:
+            conditions.append(sql)
+            options[key] = value
+    if query:
+        conditions.append(f"""(strpos(lower(title),lower(:q)) > 0 OR EXISTS
+            (SELECT FROM matches m WHERE m.session_id=t.id))""")
+    where = " AND ".join(conditions) or "true"
+    statement = f"""
+        WITH matches AS MATERIALIZED (
+            SELECT DISTINCT ON (session_id) session_id,msg_id,
+                CASE WHEN strpos(lower(content),lower(:q))>0 THEN content ELSE asr_text END AS excerpt
+            FROM chat_messages WHERE :q<>'' AND ({contains})
+            ORDER BY session_id,created_at,turn_id,role DESC
+        ), topics AS (
+            SELECT r.id, r.payload::jsonb->>'title' AS title,
+                coalesce(a.n,0) AS message_count, coalesce(a.latest,r.created_at) AS updated_at
+            FROM records r LEFT JOIN chat_activity a ON a.session_id=r.id
+            WHERE r.scope='owner' AND r.kind='chat_session' AND r.status='active'
+            UNION ALL
+            SELECT 'legacy','历史对话',n,latest FROM chat_activity WHERE session_id='legacy'
+                AND NOT EXISTS (SELECT FROM records WHERE id='legacy')
+        ), page AS (
+            SELECT * FROM topics t WHERE {where}
+            ORDER BY updated_at DESC,id DESC OFFSET :offset LIMIT :limit
+        )
+        SELECT p.id AS session_id,p.title,p.message_count,p.updated_at,
+          coalesce((SELECT left(content,160) FROM chat_messages WHERE session_id=p.id
+                ORDER BY created_at DESC,turn_id DESC,role ASC LIMIT 1),'') AS summary,
+          ARRAY(SELECT media_ref FROM chat_messages WHERE session_id=p.id AND type='image'
+                AND media_ref IS NOT NULL ORDER BY created_at DESC LIMIT 3) AS thumbnails,
+          hit.msg_id AS match_id, hit.excerpt AS match_excerpt
+        FROM page p LEFT JOIN matches hit ON hit.session_id=p.id ORDER BY p.updated_at DESC,p.id DESC
+    """
+    with db.sessions() as session:
+        return [dict(row) for row in session.execute(text(statement), options).mappings()]
+
+
+def session_routes(service):
+    router = APIRouter(prefix="/sessions")
+    db = service.db
+
+    def check_topic(s, sid):
+        if sid != "legacy":
+            service.get(s, sid, "chat_session")
+
+    def summary(sid):
+        return index_sessions(db, topic=sid)[0]
+
+    @router.post("")
+    def create(body: NewTopic):
+        sid = str(body.session_id)
+        with db.tx() as s:
+            row = s.get(Record, sid)
+            if not row:
+                row = db.add(s, "owner", "chat_session", {"title": topic_title(body.title)})
+                row.id = sid
+            elif row.kind != "chat_session" or row.scope != "owner" or row.status != "active":
+                fail(409, "session_id_unavailable")
+        return summary(sid)
+
+    @router.get("")
+    def sessions(q: str = Query("", max_length=500), media: Literal["image","audio","video","file"] | None = None,
+                 since: datetime | None = None, until: datetime | None = None,
+                 offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100)):
+        def utc(value):
+            if value is None:
+                return None
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            return value.astimezone(timezone.utc).isoformat()
+        return index_sessions(db, q.strip(), media, utc(since), utc(until), offset, limit)
+
+    @router.patch("/{sid}")
+    def rename(sid: str, body: TopicTitle):
+        title = topic_title(body.title)
+        with db.tx() as s:
+            check_topic(s, sid)
+            row = s.get(Record, sid)
+            if not row:
+                row = db.add(s, "owner", "chat_session", {"title": title})
+                row.id = sid
+            else:
+                row.payload = json.dumps({"title": title})
+                row.revision += 1
+        return summary(sid)
+
+    @router.get("/{sid}/messages")
+    def messages(sid: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+                 around: str | None = Query(None, max_length=96), latest: bool = False,
+                 q: str = Query("", max_length=500)):
+        with db.sessions() as s:
+            check_topic(s, sid)
+            order = "created_at,turn_id,role DESC"
+            start = ":offset"
+            if around:
+                start = """(SELECT greatest(0, (SELECT count(*) FROM chat_messages m
+                    WHERE m.session_id=:sid AND ((m.created_at,m.turn_id)<(hit.created_at,hit.turn_id)
+                      OR (m.created_at=hit.created_at AND m.turn_id=hit.turn_id AND m.role>hit.role))) - 10)
+                    FROM chat_messages hit WHERE hit.session_id=:sid AND hit.msg_id=:around)"""
+            query = f"""
+                WITH start AS (SELECT CAST({start} AS bigint) AS n),
+                page AS (
+                    SELECT * FROM chat_messages WHERE session_id=:sid
+                        AND (SELECT n FROM start) IS NOT NULL ORDER BY {order}
+                    OFFSET (SELECT n FROM start) LIMIT :limit
+                )
+                SELECT page.*, (SELECT n FROM start) + row_number() OVER (ORDER BY {order})-1 AS position
+                FROM page ORDER BY {order}
+            """
+            if latest and not around:
+                query = f"""
+                    WITH page AS (
+                        SELECT * FROM chat_messages WHERE session_id=:sid
+                        ORDER BY created_at DESC,turn_id DESC,role LIMIT :limit
+                    )
+                    SELECT page.*,(SELECT n FROM chat_activity WHERE session_id=:sid)
+                        - count(*) OVER () + row_number() OVER (ORDER BY {order})-1 AS position
+                    FROM page ORDER BY {order}
+                """
+            if q.strip():
+                query = f"""
+                    WITH ordered AS (
+                        SELECT *,row_number() OVER (ORDER BY {order})-1 AS position
+                        FROM chat_messages WHERE session_id=:sid
+                    )
+                    SELECT * FROM ordered WHERE position>=:offset AND
+                        (strpos(lower(content),lower(:q))>0 OR strpos(lower(coalesce(asr_text,'')),lower(:q))>0)
+                    ORDER BY position LIMIT :limit
+                """
+            query = f"""
+                SELECT page.*, r.status AS turn_status,
+                    (r.status IN ('failed','interrupted') AND r.payload::jsonb->>'routing'='local_only'
+                     AND r.payload::jsonb->>'session_id' IS NOT NULL) AS retryable
+                FROM ({query}) page JOIN records r ON r.id=page.turn_id
+                ORDER BY page.position
+            """
+            return [dict(row) for row in s.execute(text(query), {
+                "sid":sid, "limit":limit, "offset":offset, "around":around, "q":q.strip(),
+            }).mappings()]
+
+    @router.get("/{sid}/export")
+    def export(sid: str):
+        with db.sessions() as s:
+            check_topic(s, sid)
+            record = s.get(Record, sid)
+            title = json.loads(record.payload)["title"] if record else "历史对话"
+
+        def archive():
+            yield title
+            with db.sessions() as session:
+                query = text("""
+                    SELECT role,created_at,content,media_ref,asr_text FROM chat_messages
+                    WHERE session_id=:sid ORDER BY created_at,turn_id,role DESC
+                """).execution_options(yield_per=128)
+                rows = session.execute(query, {"sid":sid}).mappings()
+                for batch in rows.partitions(128):
+                    lines = []
+                    for message in batch:
+                        role = "我" if message["role"] == "user" else "Fairy"
+                        lines.append(f"\n\n{message['created_at']}  {role}\n{message['content']}")
+                        if message["asr_text"] and message["asr_text"] != message["content"]:
+                            lines.append("\n转写　" + message["asr_text"])
+                        if message["media_ref"]:
+                            lines.append("\n附件　" + message["media_ref"])
+                    yield "".join(lines)
+
+        return StreamingResponse(archive(), media_type="text/plain; charset=utf-8",
+                                 headers={"Cache-Control":"private, no-store"})
+
+    def edit(sid, mid, action, value):
+        with db.tx() as s:
+            message = s.execute(text("""
+                SELECT turn_id,role,type FROM chat_messages WHERE session_id=:sid AND msg_id=:mid
+            """), {"sid":sid, "mid":mid}).mappings().first()
+            if not message:
+                fail(404,"message_not_found")
+            row = service.get(s, message["turn_id"], "turn")
+            data = json.loads(row.payload)
+            if action == "asr_text":
+                if message["type"] != "audio":
+                    fail(422,"audio_message_required")
+                data[action] = value
+            else:
+                roles = set(data.get(action, []))
+                if value:
+                    roles.add(message["role"])
+                else:
+                    roles.discard(message["role"])
+                data[action] = sorted(roles)
+            row.payload = json.dumps(data)
+            row.revision += 1
+            if action == "hidden_roles":
+                db.emit(s, "owner", "message.deleted", {"session_id":sid, "msg_id":mid, "at": now()})
+        return {"msg_id":mid, "favorite":value} if action == "favorite_roles" else {"msg_id":mid}
+
+    @router.patch("/{sid}/messages/{mid}")
+    def favorite(sid: str, mid: str, body: Favorite):
+        return edit(sid, mid, "favorite_roles", body.favorite)
+
+    @router.delete("/{sid}/messages/{mid}")
+    def delete(sid: str, mid: str):
+        return edit(sid, mid, "hidden_roles", True)
+
+    @router.post("/{sid}/messages/{mid}/asr")
+    def transcription(sid: str, mid: str, body: Transcription):
+        return edit(sid, mid, "asr_text", body.asr_text)
+
+    return router

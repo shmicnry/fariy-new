@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import tempfile
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 import secrets
@@ -34,6 +35,8 @@ from .assessments import (
     QuizInput,
     RunInput,
 )
+from .mobile_files import register_mobile_files
+from .mobile_attachments import attachment_context
 from .link_fetch import fetch_text, validate_url
 from .mac_bridge import MacBridge
 from .skills import SkillGrantInput, SkillInvokeInput, SkillService
@@ -45,6 +48,8 @@ from . import web_search
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
 from .duplex import DuplexRuntime, DuplexSession
+from .mobile_stream import mobile_turn_response
+from .mobile_status import register_mobile_status, video_room
 from .web_login import COOKIE, WebLogin, matching_origin
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -63,6 +68,12 @@ class PublicSearch(Strict):
 
 
 class TurnInput(Text):
+    retry_of: str | None = Field(default=None, min_length=1, max_length=64)
+    session_id: str | None = Field(default=None, max_length=64)
+    media_type: Literal["text", "image", "video", "audio", "file"] = "text"
+    media_ref: str | None = Field(default=None, max_length=2000)
+    asr_text: str | None = Field(default=None, max_length=16000)
+
     routing: Literal["auto", "local_only", "cloud_assist"] = "auto"
 
 
@@ -400,8 +411,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "retrieval_mode": "ollama_semantic_rerank_with_local_character_fallback",
             "semantic_available": True,
         }
-    async def run_turn(text, key, routing="auto"):
-        r = service.start_turn(text, key, routing)
+    async def run_turn(text, key, routing="auto", preview=None, **metadata):
+        r = service.start_turn(text, key, routing, **metadata)
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
@@ -420,12 +431,17 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             requested = explicit_recall(text) or cue != text
             recalled = (await recall_memories(cue, lookup=True))["results"]
             recalled = accessible_memories(recalled, r["created_at"], requested, text)
-            context, snapshot = service.model_context(text, recalled=recalled)
+            context, snapshot = service.model_context(text, recalled=recalled, session_id=metadata.get("session_id"))
             verified = any(entry.get("recall_mode") == "source_lookup" for entry in context["entries"])
             if requested or any(item["recall_mode"] == "source_lookup" for item in recalled):
                 context["source_check"] = "verified" if verified else "no_matching_original"
             focus = service.select_focus(text, context, snapshot, requested or verified)
-            result = await router.answer(r, text, routing, context, snapshot)
+            if metadata.get("media_ref") and metadata.get("media_type") in ("image", "file"):
+                context["attachment"] = await asyncio.to_thread(
+                    attachment_context, file_root, metadata["media_ref"], metadata["media_type"]
+                )
+                routing = "local_only"
+            result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)
             raise
@@ -499,6 +515,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             authorization.encode(), ("Bearer " + secret).encode()
         ):
             return {"principal": "owner", "device_id": None}
+        if mobile := web_login.bearer_session(authorization):
+            return {"principal": "owner", "device_id": None, "web_session": mobile}
         if authorization.startswith("Bearer fd_"):
             device_id = devices.authenticate(authorization[7:])
             if device_id:
@@ -514,6 +532,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         return idempotency_key
 
     api = FastAPI(dependencies=[Depends(auth)])
+    register_mobile_status(api, db, app.state.worker_state_dir)
     api.add_exception_handler(RequestValidationError, validation_error)
 
     @app.get("/healthz")
@@ -533,6 +552,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "storage": db.engine.dialect.name,
             "data_directory": os.getenv("FAIRY_DATA_ROOT"),
             "web_search": bool(web_search.search_url()),
+            "mobile_inbox": True,
+            "session_history": True,
             "identity_portrait": bool(os.getenv("FAIRY_DATA_ROOT") and (Path(os.environ["FAIRY_DATA_ROOT"]) / "identity/avatar/portrait.png").is_file()),
             "text_model": bool(model_settings.runtime()["ollama_model"]),
             "primary_provider": "ollama",
@@ -585,7 +606,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if config.get("mac_file_write")
                 else "disabled"
             ),
-            "video": False,
+            "video": bool(video_room()),
             "automatic_mastery": False,
             "vector_search": True,
             "vector_search_mode": (
@@ -621,17 +642,40 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def model_budget():
         return router.cloud_budget()
 
+    from .sessions import session_routes
+
+    api.include_router(session_routes(service))
+
     @api.post("/turns")
-    async def turn(body: TurnInput, k=Depends(key)):
-        return await run_turn(body.text, k, body.routing)
+    async def turn(body: TurnInput, k=Depends(key), principal=Depends(auth)):
+        if body.media_ref or body.retry_of:
+            owner_only(principal)
+        return await run_turn(key=k, **body.model_dump())
+
+    @api.post("/turns/stream")
+    async def streamed_turn(body: TurnInput, k=Depends(key), principal=Depends(auth)):
+        if body.media_ref or body.retry_of:
+            owner_only(principal)
+        return mobile_turn_response(lambda preview: run_turn(key=k, preview=preview, **body.model_dump()))
 
     @api.post("/turns/{id}/practice-feedback")
     def practice_feedback(id: str, body: PracticeFeedback, k=Depends(key)):
         return record_feedback(service, id, body.outcome, k)
 
+    @api.get("/ping")
+    def ping():
+        return {"status": "ok"}
+
     @api.get("/turns")
-    def turns():
-        return service.list("turn")
+    def turns(limit: int | None = Query(None, ge=1, le=100)):
+        if limit is None:
+            return service.list("turn")
+        with db.sessions() as s:
+            recent = s.scalars(select(Record).where(
+                Record.scope == "owner", Record.kind == "turn",
+                Record.status.not_in(("deleted", "invalidated")),
+            ).order_by(Record.created_at.desc(), Record.id.desc()).limit(limit)).all()
+            return [view(row) for row in reversed(recent)]
 
     @api.get("/turns/{id}/receipt", response_model=TurnReceipt)
     def turn_receipt(id: str, response: Response):
@@ -1333,6 +1377,24 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         if session["device_id"]:
             fail(403, "master_token_required")
 
+    def file_owner(session=Depends(auth)):
+        owner_only(session)
+
+    file_root = Path(os.environ.get("FAIRY_FILES_ROOT") or
+                     Path(os.environ.get("FAIRY_DATA_ROOT") or state_dir) / "files")
+    @contextmanager
+    def audit_file_delete(path, is_dir, operation):
+        # Keep owner file paths outside the general device-readable event stream.
+        details = {"actor": "owner", "path": path, "is_dir": is_dir, "operation": operation}
+        with db.tx() as tx:
+            db.emit(tx, "file_audit", "file.delete_requested", details)
+        with db.tx() as tx:
+            db.emit(tx, "file_audit", "file.deleted", details)
+            tx.flush()
+            yield
+
+    register_mobile_files(api, file_root, file_owner, audit_file_delete)
+
     @api.get("/devices")
     def device_list():
         return devices.list()
@@ -1422,6 +1484,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def calls():
         fail(501, "media_transport_not_implemented")
 
+    @app.websocket("/ws/v1/chat")
     @app.websocket("/v2/duplex/ws")
     async def duplex_ws(websocket: WebSocket):
         await websocket.accept()
@@ -1455,13 +1518,18 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             hello = json.loads(first.get("text") or "")
         except ValueError:
             hello = {}
-        supplied = hello.get("token", "") if isinstance(hello, dict) and hello.get("type") == "auth" else ""
+        if not isinstance(hello, dict) or hello.get("type") != "auth":
+            await websocket.close(code=4401)
+            return
+        supplied = hello.get("token", "")
         device_id = None
         web_session = None
         if not secret or not isinstance(supplied, str):
             await websocket.close(code=4401)
             return
         if not secrets.compare_digest(supplied.encode(), secret.encode()):
+            if supplied.startswith("fs_"):
+                web_session = web_login.bearer_session("Bearer " + supplied)
             if supplied.startswith("fd_"):
                 device_id = devices.authenticate(supplied)
             if not supplied and same_origin and web_login.authenticated(websocket.cookies.get(COOKIE)):
@@ -1469,11 +1537,27 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if not device_id and not web_session:
                 await websocket.close(code=4401)
                 return
-        session = DuplexSession(websocket, duplex, "dx-" + secrets.token_hex(8))
+        turn_options = {}
+        if "topic_id" in hello or "routing" in hello:
+            topic = hello.get("topic_id")
+            if not isinstance(topic, str) or not 1 <= len(topic) <= 64 or hello.get("routing") != "local_only":
+                await websocket.close(code=4400)
+                return
+            if topic != "legacy":
+                try:
+                    with db.sessions() as s:
+                        service.get(s, topic, "chat_session")
+                except HTTPException:
+                    await websocket.close(code=4404)
+                    return
+            turn_options = {"session_id": topic, "routing": "local_only"}
+        session = DuplexSession(websocket, duplex, "dx-" + secrets.token_hex(8), turn_options)
         duplex.sessions.add(session)
         await session.send({
             "type": "ready",
             "session_id": session.session_id,
+            "topic_id": turn_options.get("session_id"),
+            "routing": turn_options.get("routing", "auto"),
             "state": "idle",
             "voice": voice.status(),
             "capabilities": {"barge_in": True, "backchannel_ignore": True, "delegation": True},
@@ -1518,6 +1602,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 await asyncio.gather(watcher, return_exceptions=True)
 
     app.mount("/v2", api)
+    app.mount("/api/v1", api, name="mobile_v1")
     root = Path(
         os.getenv(
             "FAIRY_WEB_ROOT", str(Path(__file__).resolve().parents[2] / "apps/web")

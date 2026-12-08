@@ -211,6 +211,36 @@ def test_text_turn_speech_and_ack(factory):
             drain(ws, is_state("idle"))
 
 
+def test_mobile_pcm_call_stays_local_in_selected_topic(factory):
+    app, client = factory()
+    fake_voice(app)
+    with client:
+        topic = post(client, "sessions", {"title": "语音话题"}, key="topic").json()["session_id"]
+        with client.websocket_connect("/v2/duplex/ws") as ws:
+            ws.send_json({"type": "auth", "token": "test", "routing": "local_only", "topic_id": topic})
+            ready = ws.receive_json()
+            assert ready["type"] == "ready" and ready["routing"] == "local_only" and ready["topic_id"] == topic
+            ws.send_bytes(LOUD * 15)
+            ws.send_bytes(SILENT * 35)
+            reply, _ = drain(ws, lambda message: message["type"] == "reply")
+            assert reply["text"] == "本地回答"
+            turn = next(row for row in client.get("/v2/turns").json() if row["id"] == reply["turn_id"])
+            assert turn["routing"] == "local_only" and turn["session_id"] == topic
+            assert [message["content"] for message in client.get(f"/v2/sessions/{topic}/messages").json()] == [
+                "我喜欢温水", "本地回答"
+            ]
+
+
+@pytest.mark.parametrize("topic,routing,code", [("missing", "local_only", 4404), ("legacy", "auto", 4400)])
+def test_mobile_call_rejects_invalid_topic_or_routing(factory, topic, routing, code):
+    _, client = factory()
+    with client, client.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "routing": routing, "topic_id": topic})
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == code
+
+
 def test_tts_failure_falls_back_to_text(factory):
     app, c = factory()
     fake_voice(app)

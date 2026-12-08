@@ -2,7 +2,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone, timedelta
-from sqlalchemy import select
+from sqlalchemy import select, text as sql_text
 from fastapi import HTTPException
 from .store import Record, Request, view, now, uid
 from .cognition import relevance, rrf
@@ -176,7 +176,7 @@ class Service:
                 "retrieval_mode": "local_character_vector_hybrid",
             }
 
-    def model_context(self, query, recalled=None):
+    def model_context(self, query, recalled=None, session_id=None):
         """Whole entries, bounded by characters; snapshot fences writes after source changes."""
         if recalled is None:
             recalled = self.recall(query)["results"]
@@ -204,27 +204,31 @@ class Service:
                     )
                 )
             checking = {item["id"] for item in recalled if item.get("recall_mode") == "source_lookup"}
-            for turn in self.rows(s, "turn")[-6:]:
-                if turn.status == "completed":
-                    d = json.loads(turn.payload)
-                    # A previous answer derived from this memory cannot corroborate its original.
-                    if checking.intersection(d.get("source_ids", [])):
-                        continue
-                    if d.get("practice") or datetime.fromisoformat(
-                        turn.created_at
-                    ) < datetime.now(timezone.utc) - timedelta(days=7):
-                        continue
-                    candidates.append(
-                        (
-                            turn,
-                            {
-                                "kind": "recent_dialogue",
-                                "source_ids": d.get("source_ids", []),
-                                "user": d["text"],
-                                "assistant": d.get("reply", ""),
-                            },
-                        )
+            recent = s.scalars(select(Record).where(
+                Record.scope == "owner", Record.kind == "turn", Record.status == "completed",
+                sql_text("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic")
+                .bindparams(topic=session_id or "legacy"),
+            ).order_by(Record.created_at.desc(), Record.id.desc()).limit(6)).all()
+            for turn in reversed(recent):
+                d = json.loads(turn.payload)
+                # A previous answer derived from this memory cannot corroborate its original.
+                if checking.intersection(d.get("source_ids", [])):
+                    continue
+                if d.get("hidden_roles") or d.get("practice"):
+                    continue
+                if not session_id and datetime.fromisoformat(turn.created_at) < datetime.now(timezone.utc) - timedelta(days=7):
+                    continue
+                candidates.append(
+                    (
+                        turn,
+                        {
+                            "kind": "recent_dialogue",
+                            "source_ids": d.get("source_ids", []),
+                            "user": d["text"],
+                            "assistant": d.get("reply", ""),
+                        },
                     )
+                )
             for row, entry in candidates:
                 data = json.loads(row.payload)
                 ids = [row.id] + data.get("source_ids", [])
@@ -307,20 +311,51 @@ class Service:
             "provider_and_backup_erasure": False,
         }
 
-    def start_turn(self, text, key, routing="auto"):
+    def start_turn(self, text, key, routing="auto", session_id=None, media_type="text",
+                   media_ref=None, asr_text=None, retry_of=None):
         with self.db.tx() as s:
-            body = {"text": text, "routing": routing}
+            metadata = {}
+            if session_id:
+                if session_id != "legacy":
+                    self.get(s, session_id, "chat_session")
+                metadata["session_id"] = session_id
+            if media_type != "text":
+                metadata.update(media_type=media_type, media_ref=media_ref)
+            if asr_text is not None:
+                metadata["asr_text"] = asr_text
+            body = {"text": text, "routing": routing, **metadata}
+            if retry_of is not None:
+                body["retry_of"] = retry_of
             cached = self.replay(s, key, body)
             if cached is not None:
                 return dict(cached, _replayed=True)
-            if any(r.status == "pending" for r in self.rows(s, "turn")):
+            if s.scalar(select(Record.id).where(Record.scope == "owner", Record.kind == "turn",
+                                                Record.status == "pending").limit(1)):
                 fail(409, "scope_has_pending_turn")
-            ev = self.db.add(
-                s,
-                "owner",
-                "evidence",
-                {"text": text, "speaker": "owner", "source_type": "user_statement"},
-            )
+            original = None
+            if retry_of is not None:
+                original = self.get(s, retry_of, "turn")
+                prior = json.loads(original.payload)
+                allowed = (
+                    original.status in ("failed", "interrupted")
+                    and routing == prior.get("routing") == "local_only"
+                    and session_id and session_id == prior.get("session_id")
+                    and text == prior.get("text") and media_type == prior.get("media_type", "text")
+                    and media_ref == prior.get("media_ref") and asr_text == prior.get("asr_text")
+                    and not prior.get("retried_by") and "user" not in prior.get("hidden_roles", [])
+                )
+                if not allowed:
+                    fail(409, "turn_retry_conflict")
+                ev = self.get(s, prior["evidence_id"], "evidence")
+                if not self.source_eligible(ev):
+                    fail(409, "source_invalidated")
+                metadata["retry_of"] = retry_of
+                metadata["favorite_roles"] = prior.get("favorite_roles", [])
+            else:
+                ev = self.db.add(
+                    s, "owner", "evidence",
+                    {"text": text, "speaker": "owner", "source_type": "user_statement"},
+                )
             r = self.db.add(
                 s,
                 "owner",
@@ -331,9 +366,15 @@ class Service:
                     "source_ids": [ev.id],
                     "generation": 1,
                     "routing": routing,
+                    **metadata,
                 },
                 "pending",
             )
+            if original is not None:
+                prior.update(retried_by=r.id, hidden_roles=["user", "assistant"])
+                original.payload = json.dumps(prior, ensure_ascii=False)
+                original.revision += 1
+                self.db.emit(s, "owner", "turn.retried", {"turn_id": r.id, "previous_turn_id": original.id})
             self.db.emit(
                 s, "owner", "input.received", {"turn_id": r.id, "evidence_id": ev.id}
             )
@@ -376,7 +417,7 @@ class Service:
                 dict.fromkeys(data.get("source_ids", []) + list(snapshot or {}))
             )
             r.status = "failed" if error else "completed"
-            data.update(reply=text, error=error)
+            data.update(reply=text, error=error, finished_at=now())
             if metadata:
                 data["model_route"] = metadata
             if not error:

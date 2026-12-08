@@ -27,7 +27,7 @@ def test_concurrent_bootstrap_and_migration(tmp_path):
     with stores[0].engine.connect() as connection:
         assert (
             connection.execute(text("SELECT version FROM schema_version")).scalar()
-            == 2
+            == 3
         )
         assert (
             connection.execute(text("SELECT count(*) FROM scope_locks")).scalar() == 1

@@ -53,6 +53,13 @@ class WebLogin:
         except OSError:
             return False
 
+    def bearer_session(self, authorization: str) -> str | None:
+        prefix = "Bearer fs_"
+        if not authorization.startswith(prefix):
+            return None
+        session = authorization[len(prefix):]
+        return session if self.authenticated(session) else None
+
     @staticmethod
     def password_hash(password: str, salt: bytes) -> str:
         return scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024**2).hex()
@@ -94,6 +101,7 @@ class WebLogin:
                 "authenticated": self.authenticated(session),
             }, headers={"Cache-Control": "no-store"})
 
+        @app.post("/api/v1/auth/login")
         @app.post("/auth/login")
         async def login(body: PasswordInput, request: Request):
             self.require_origin(request)
@@ -119,12 +127,34 @@ class WebLogin:
                 self.sessions.pop(next(iter(self.sessions)))
             session = secrets.token_urlsafe(32)
             self.sessions[session] = (moment + SESSION_SECONDS, version)
+            if request.url.path == "/api/v1/auth/login":
+                return JSONResponse({"access_token": "fs_" + session,
+                                     "token_type": "Bearer", "expires_in": SESSION_SECONDS},
+                                    headers={"Cache-Control": "no-store"})
             response = JSONResponse({"authenticated": True}, headers={"Cache-Control": "no-store"})
             response.set_cookie(
                 COOKIE, session, max_age=SESSION_SECONDS, httponly=True,
                 samesite="strict", secure=request.url.scheme == "https",
             )
             return response
+
+        @app.post("/api/v1/auth/refresh")
+        async def refresh_mobile(request: Request):
+            old = self.bearer_session(request.headers.get("authorization", ""))
+            if not old:
+                fail(401, "unauthorized")
+            _, version = self.sessions.pop(old)
+            new = secrets.token_urlsafe(32)
+            self.sessions[new] = (time.monotonic() + SESSION_SECONDS, version)
+            return JSONResponse({"access_token": "fs_" + new, "token_type": "Bearer",
+                                 "expires_in": SESSION_SECONDS}, headers={"Cache-Control": "no-store"})
+
+        @app.post("/api/v1/auth/logout")
+        async def logout_mobile(request: Request):
+            session = self.bearer_session(request.headers.get("authorization", ""))
+            if session:
+                self.sessions.pop(session, None)
+            return JSONResponse({"authenticated": False}, headers={"Cache-Control": "no-store"})
 
         @app.post("/auth/logout")
         async def logout(request: Request):

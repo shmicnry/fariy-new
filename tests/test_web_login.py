@@ -64,3 +64,22 @@ def test_password_brute_force_rate_limited(client):
     for _ in range(6):
         assert web.post("/auth/login", json={"password": "wrong"}, headers=origin).status_code == 401
     assert web.post("/auth/login", json={"password": "wrong"}, headers=origin).status_code == 429
+
+
+def test_mobile_token_rotation_and_revocation(client):
+    web, password_file = client
+    WebLogin(str(password_file)).set_password("test-fixture")
+    response = web.post("/api/v1/auth/login", json={"password":"test-fixture"},
+                        headers={"Origin":"http://testserver"})
+    response.raise_for_status()
+    assert "set-cookie" not in response.headers
+    auth = {"Authorization":"Bearer " + response.json()["access_token"]}
+    assert web.get("/api/v1/health", headers=auth).status_code == 200
+    new = web.post("/api/v1/auth/refresh", headers=auth).json()["access_token"]
+    assert web.get("/api/v1/health", headers=auth).status_code == 401
+    auth = {"Authorization":"Bearer " + new}
+    with web.websocket_connect("/ws/v1/chat") as ws:
+        ws.send_json({"type":"auth","token":new})
+        assert ws.receive_json()["type"] == "ready"
+    assert web.post("/api/v1/auth/logout", headers=auth).status_code == 200
+    assert web.get("/api/v1/health", headers=auth).status_code == 401

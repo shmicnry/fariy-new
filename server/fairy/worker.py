@@ -376,6 +376,14 @@ def run_cycle(db, autonomy, state_dir, started_at, cycle):
             "source_refresh_status": None,
         }
         error = type(exc).__name__
+        previous = read_status(state_dir) or {}
+        if previous.get("error") != error:
+            try:
+                with db.tx() as session:
+                    db.emit(session, "owner", "worker.degraded", {"error": error})
+            except Exception:
+                # A database outage must not prevent writing the worker heartbeat.
+                pass
     write_status(
         state_dir,
         {

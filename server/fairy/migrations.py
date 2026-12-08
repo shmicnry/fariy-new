@@ -2,7 +2,7 @@
 
 from sqlalchemy import text
 
-CURRENT_VERSION = 2
+CURRENT_VERSION = 3
 
 
 def migrate(engine, metadata):
@@ -29,6 +29,10 @@ def migrate(engine, metadata):
                     "CREATE INDEX IF NOT EXISTS ix_records_work_queue ON records(scope, kind, status, created_at)"
                 )
             )
+        if version < 3:
+            from .sessions import install_history
+
+            install_history(conn)
         conn.execute(
             text(
                 "INSERT INTO schema_version(id,version) VALUES(1,:v) ON CONFLICT(id) DO UPDATE SET version=excluded.version"

@@ -40,7 +40,8 @@ def postgres_database():
 def cleanup_schemas():
     base = make_url(base_postgres_url())
     if CREATED_SCHEMAS:
-        with create_engine(base, pool_pre_ping=True).begin() as connection:
+        # Release PostgreSQL catalog locks after each disposable schema.
+        with create_engine(base, isolation_level="AUTOCOMMIT").connect() as connection:
             for schema in CREATED_SCHEMAS:
                 connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
     if CREATED_DATABASES:

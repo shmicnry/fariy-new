@@ -73,6 +73,14 @@ def view(r):
         "created_at": r.created_at,
     }
     result.update(json.loads(r.payload))
+    if r.kind == "turn":
+        hidden = result.get("hidden_roles", [])
+        if "user" in hidden:
+            result["text"] = ""
+            for field in ("asr_text", "media_ref", "media_type"):
+                result.pop(field, None)
+        if "assistant" in hidden:
+            result["reply"] = None
     return result
 
 

@@ -239,3 +239,12 @@ docs/implementation/ v4.3 方案、P1 最新交付与运行证据
 在已选数据根的 `integrations/searxng.port` 填本机 SearXNG 的回环端口（须启用 JSON 格式）。网页端在「世界模型 → 来源管理」提交联网搜索；对话工具提供直达入口。iPhone 在资料库搜索中可显式查询公开网页。正文与个人对话不会附在查询中。
 
 将原肖像放入 `identity/avatar/portrait.png`。参考录音和逐字稿位于 `identity/voice/reference.wav` 和 `reference.txt`，Qwen3-TTS MLX Base 权重放入 `models/fairy-tts`，包含 MLX Audio 的本机 Python 环境位于 `models/mlx-env`。这些私有资源由所选数据根承载。配置参考音后，语音服务使用可复用的本机模型进程；资源缺失会返回具体错误。未配置参考音的安装可以使用原有 macOS 系统语音。
+
+### iOS 移动工作区
+
+移动端沿用现有的登录、会话 Cookie、设备吊销与本地模型设置。安装新版 API 并重启后，数据库会在事务中为既有对话建立可检索的消息索引。升级前请使用项目的备份流程。新版原生客户端访问 `/v2`；同一 REST API 也挂载在 `/api/v1`。
+
+- 文件中心默认开放 `$FAIRY_DATA_ROOT/files`，未设置数据目录时使用状态目录下的 `files`。可用 `FAIRY_FILES_ROOT` 指向专门授权的目录。上传、预览和下载使用同一文件路径，支持 HTTP Range。
+- 会话列表、搜索和逐页回放位于 `/v2/sessions`。旧客户端的对话仍可在「历史对话」查看。发送文档或图片时，支持的文档摘录或图片数据随请求交给已配置的本地模型。图片理解依赖支持视觉输入的模型。
+- `/v2/notifications` 返回后台任务异常、待确认操作与到期提醒，`/v2/health` 返回主机资源及工作进程状态。两者均需登录。
+- 语音识别与播报使用现有本地 ASR/TTS 服务。视频入口可通过 `FAIRY_VIDEO_ROOM_URL` 指向自建的 HTTPS 数字人通话页面。该页面负责 WebRTC 媒体和字幕，按自身要求鉴权；App 独立加载它，不向房间转交 Fairy 密码。未配置时用户可切换到语音。

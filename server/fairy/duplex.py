@@ -121,10 +121,11 @@ def wav_wrap(pcm: bytes, rate: int = 16000) -> bytes:
 class DuplexSession:
     """One WebSocket conversation: VAD -> ASR -> turn -> chunked TTS playback."""
 
-    def __init__(self, ws, runtime: "DuplexRuntime", session_id: str) -> None:
+    def __init__(self, ws, runtime: "DuplexRuntime", session_id: str, turn_options=None) -> None:
         self.ws = ws
         self.runtime = runtime
         self.session_id = session_id
+        self.turn_options = turn_options or {}
         self.state = "idle"
         self.closed = False
         self.vad = EnergyVad()
@@ -234,7 +235,7 @@ class DuplexSession:
         await self._set_state("thinking")
         try:
             async with self.runtime.turn_gate:
-                result = await self.runtime.run_turn(text, "duplex-" + uuid4().hex)
+                result = await self.runtime.run_turn(text, "duplex-" + uuid4().hex, **self.turn_options)
         except asyncio.CancelledError:
             raise
         except HTTPException as exc:
@@ -359,7 +360,7 @@ class DuplexSession:
             if not text:
                 await self.send({"type": "error", "detail": "empty_text"})
                 return
-            work = self.runtime.delegate(text, self.session_id)
+            work = self.runtime.delegate(text, self.session_id, self.turn_options)
             await self.send({"type": "work", "work": work})
         elif kind == "ping":
             await self.send({"type": "pong"})
@@ -435,17 +436,17 @@ class DuplexRuntime:
         with self.db.sessions() as s:
             return view(self.service.get(s, work_id, "duplex_work"))
 
-    def delegate(self, text: str, session_id: str) -> dict:
+    def delegate(self, text: str, session_id: str, turn_options=None) -> dict:
         with self.db.tx() as s:
             row = self.db.add(s, "owner", "duplex_work", {
                 "text": text, "state": "QUEUED", "origin_session": session_id,
             })
             self.db.emit(s, "owner", "duplex.work_created", {"id": row.id})
             work = view(row)
-        self.works[row.id] = asyncio.create_task(self._work(row.id, text))
+        self.works[row.id] = asyncio.create_task(self._work(row.id, text, turn_options))
         return work
 
-    async def _work(self, work_id: str, text: str) -> None:
+    async def _work(self, work_id: str, text: str, turn_options=None) -> None:
         try:
             self._set_work_state(work_id, "RUNNING", expect="QUEUED")
             loop = asyncio.get_running_loop()
@@ -453,7 +454,7 @@ class DuplexRuntime:
             while True:
                 try:
                     async with self.turn_gate:
-                        result = await self.run_turn(text, "duplex-work-" + work_id)
+                        result = await self.run_turn(text, "duplex-work-" + work_id, **(turn_options or {}))
                     break
                 except HTTPException as exc:
                     busy = exc.status_code == 409 and str(exc.detail) == "scope_has_pending_turn"

@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import JSON
 
 from .store import Record, now
 from .identity import ground_personal_answer
+from .mobile_stream import ollama_stream
 from .model_settings import TASKS, classify_task, resolve_route
 
 
@@ -462,7 +463,12 @@ class ModelRouter:
         minimum = len((instruction + text + "参考记录：[]").encode())
         if minimum > budget:
             raise ModelError("local_input_too_large")
-        for entry in context["entries"]:
+        entries = context["entries"]
+        attachment = context.get("attachment")
+        if attachment:
+            evidence = {k: v for k, v in attachment.items() if k != "image"}
+            entries = [{"kind": "user_attachment", **evidence}] + entries
+        for entry in entries:
             trial = selected + [entry]
             if minimum + len(json.dumps(trial, ensure_ascii=False).encode()) > budget:
                 omitted += 1
@@ -477,30 +483,33 @@ class ModelRouter:
             },
             {"role": "user", "content": text},
         ]
+        if attachment and attachment.get("image"):
+            messages[-1]["images"] = [attachment["image"]]
         return messages, omitted
 
-    async def local(self, turn_id, text, context, conf, snapshot):
+    async def local(self, turn_id, text, context, conf, snapshot, preview=None):
         if not conf["ollama_model"]:
             raise ModelError("model_not_configured")
         messages, omitted = self.local_messages(text, context, conf)
         invocation = self.reserve(turn_id, "local", conf, snapshot, "primary")
         try:
-            data = await self._json(
-                conf["ollama_base_url"] + "/api/chat",
-                conf["local_timeout_seconds"],
-                {
-                    "model": conf["ollama_model"],
-                    "messages": messages,
-                    "stream": False,
-                    "think": False,
-                    "format": LocalAnswer.model_json_schema(),
-                    "options": {
-                        "temperature": 0.2,
-                        "num_ctx": conf["local_context_window"],
-                        "num_predict": conf["local_max_output_tokens"],
-                    },
-                },
-            )
+            url = conf["ollama_base_url"] + "/api/chat"
+            timeout = conf["local_timeout_seconds"]
+            payload = {"model": conf["ollama_model"], "messages": messages, "stream": False,
+                       "think": False, "format": LocalAnswer.model_json_schema(),
+                       "options": {"temperature": 0.2, "num_ctx": conf["local_context_window"],
+                                   "num_predict": conf["local_max_output_tokens"]}}
+            if preview is None:
+                data = await self._json(url, timeout, payload)
+            else:
+                try:
+                    data = await ollama_stream(url, timeout, payload, self.transport, preview)
+                except (httpx.TimeoutException, TimeoutError):
+                    raise ModelError("timeout")
+                except httpx.HTTPError:
+                    raise ModelError("unavailable")
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    raise ModelError("invalid_response")
             try:
                 if data.get("done") is not True or data.get("done_reason") == "length":
                     raise ValueError()
@@ -658,7 +667,7 @@ class ModelRouter:
         except (ModelError, KeyError, TypeError, AttributeError):
             return None
 
-    async def answer(self, turn, text, routing, context, snapshot):
+    async def answer(self, turn, text, routing, context, snapshot, preview=None):
         conf = self.settings.runtime()
         snapshot[conf["id"]] = conf["revision"]
         task = classify_task(text)
@@ -693,8 +702,11 @@ class ModelRouter:
         reason = None
         grounded = ground_personal_answer(context)
         try:
+            # Sources that might be revised or invalidated must pass final snapshot validation
+            # before any of their contents are displayed on a device.
+            can_preview = preview and not grounded and routing == "local_only" and not context["entries"]
             answer, omitted, invocation = await self.local(
-                turn["id"], text, context, conf, snapshot
+                turn["id"], text, context, conf, snapshot, **({"preview": preview} if can_preview else {})
             )
             result.reply = answer.reply
             result.route.update(

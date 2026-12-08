@@ -171,14 +171,14 @@ class MemoryService(Service):
         context["focus"] = focus
         return focus
 
-    def model_context(self, query, recalled=None):
+    def model_context(self, query, recalled=None, session_id=None):
         with self.db.sessions() as s:
             policy = self.policy(s)
             policy_id, policy_revision = policy.id, policy.revision
             suppressed = set(json.loads(policy.payload)["suppressed_source_ids"])
         target = personal_question(query)
         context, snapshot = super().model_context(
-            self.recall_query(query), recalled=recalled
+            self.recall_query(query), recalled=recalled, session_id=session_id
         )
         context["entries"] = [
             entry
