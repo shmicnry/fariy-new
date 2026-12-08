@@ -1,6 +1,13 @@
 name: Core regression
 on: [push, pull_request]
 jobs:
+  duplex-player:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - run: node --test scripts/test_duplex_player.mjs
   core:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

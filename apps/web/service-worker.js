@@ -1,4 +1,4 @@
-const CACHE = 'fairy-shell-v55';
+const CACHE = 'fairy-shell-v56';
 const SHELL = [
   '/',
   '/assets/style.css',
@@ -22,6 +22,7 @@ const SHELL = [
   '/assets/p3.js',
   '/assets/p5.js',
   '/assets/duplex.js',
+  '/assets/duplex-player.js',
   '/assets/manifest.webmanifest',
   '/assets/fairy-icon.svg',
   '/assets/fairy-icon-192.png',

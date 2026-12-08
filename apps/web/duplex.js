@@ -1,5 +1,6 @@
 import {panelPair, character, trackMouth} from './workspace.js';
 import {explain} from './p1.js';
+import {createDuplexPlayer} from './duplex-player.js';
 
 const workStateLabels = {
     QUEUED: '排队中',
@@ -34,10 +35,8 @@ export async function renderDuplex(ui) {
     let worksTimer = null;
     let flashTimer = null;
     let stopMouth;
-    let playing = null;
     let worksSnapshot = '';
-    const queue = [];
-    const items = new Map();
+    const workBubbles = new Map();
     const works = new Map();
     const stale = () => disposed || (location.hash.slice(1) || 'overview') !== 'duplex';
 
@@ -67,8 +66,27 @@ export async function renderDuplex(ui) {
         const next = orbLabels[state] ? state : 'idle';
         stage.dataset.state = next;
         stateLabel.textContent = orbLabels[next];
-        actor.updateInteraction(next === 'disconnected' ? 'idle' : playing ? 'speaking' : next);
+        actor.updateInteraction(next === 'disconnected' ? 'idle' : player.playing ? 'speaking' : next);
     };
+
+    const player = createDuplexPlayer({
+        context: () => audioCtx,
+        ack: (msg, played, outcome) => send({
+            type: 'playback_ack', item_id: msg.item_id, playback_id: msg.playback_id,
+            seq: msg.seq, played, outcome
+        }),
+        onPlaying: (segment) => {
+            stopMouth?.();
+            if (segment) {
+                actor.updateInteraction('speaking');
+                stopMouth = trackMouth(actor, segment.buffer, segment.elapsed);
+            } else {
+                setOrb(stage.dataset.state);
+            }
+        },
+        onFailure: () => showToast('音频播放失败，文字已保留。', 'error')
+    });
+    let interruptPending = false;
 
     const controls = el('div', undefined, 'button-row duplex-controls');
     const connectBtn = el('button', '开始对话', 'button button-primary');
@@ -88,6 +106,8 @@ export async function renderDuplex(ui) {
     const interruptBtn = button('中断', async () => {
         if (!connected) throw new Error('请先开始对话');
         if (!send({type: 'interrupt'})) throw Error('连接已断开，请重新连接。');
+        interruptPending = true;
+        player.clear();
     });
     const delegateBtn = el('button', '委派后台任务', 'button button-secondary');
     delegateBtn.type = 'button';
@@ -320,6 +340,7 @@ export async function renderDuplex(ui) {
                 showToast('已连接，可以直接说话');
                 break;
             case 'state':
+                if (msg.state === 'idle') interruptPending = false;
                 setOrb(msg.state);
                 break;
             case 'vad':
@@ -340,7 +361,7 @@ export async function renderDuplex(ui) {
                 onSpeech(msg);
                 break;
             case 'stop_playback':
-                stopItem(msg.playback_id ?? msg.item_id);
+                player.stop(msg.playback_id ?? msg.item_id);
                 break;
             case 'backchannel':
                 orbWrap.classList.add('is-backchannel');
@@ -358,91 +379,15 @@ export async function renderDuplex(ui) {
         }
     }
 
-    const itemFor = (id) => {
-        if (!items.has(id)) items.set(id, {cancelled: false, acked: new Set(), bubble: null});
-        return items.get(id)
-    };
-    function ack(item, seq, played, outcome) {
-        if (item.acked.has(seq)) return;
-        item.acked.add(seq);
-        send({type: 'playback_ack', item_id: item.id, playback_id: item.playbackId, seq, played, outcome});
-    }
     function onSpeech(msg) {
-        const playbackKey = msg.playback_id ?? msg.item_id;
-        const item = itemFor(playbackKey);
-        item.id = msg.item_id;
-        item.playbackId = msg.playback_id;
         if (msg.kind === 'work') {
-            if (!item.bubble) item.bubble = addBubble('assistant', msg.text || '', '后台任务结果');
-            else if (msg.text) item.bubble.textContent += msg.text;
+            const key = msg.playback_id ?? msg.item_id;
+            const bubble = workBubbles.get(key);
+            if (!bubble) workBubbles.set(key, addBubble('assistant', msg.text || '', '后台任务结果'));
+            else if (msg.text) bubble.textContent += msg.text;
             scroll.scrollTop = scroll.scrollHeight;
         }
-        if (item.cancelled) {
-            ack(item, msg.seq, false);
-            return
-        }
-        if (!msg.audio_base64) {
-            ack(item, msg.seq, false, 'displayed');
-            return
-        }
-        let bytes;
-        try {
-            const raw = atob(msg.audio_base64);
-            bytes = new Uint8Array(raw.length);
-            for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-        } catch {
-            ack(item, msg.seq, false, 'failed');
-            return
-        }
-        audioCtx.decodeAudioData(bytes.buffer.slice(0)).then((buffer) => {
-            if (disposed || item.cancelled) {
-                ack(item, msg.seq, false);
-                return
-            }
-            queue.push({playbackKey, seq: msg.seq, buffer, item});
-            pump();
-        }).catch(() => ack(item, msg.seq, false, 'failed'));
-    }
-    function pump() {
-        if (playing || !queue.length || disposed) return;
-        const next = queue.shift();
-        if (next.item.cancelled) {
-            ack(next.item, next.seq, false);
-            pump();
-            return
-        }
-        const src = audioCtx.createBufferSource();
-        src.buffer = next.buffer;
-        src.connect(audioCtx.destination);
-        playing = {src, playbackKey: next.playbackKey, seq: next.seq, item: next.item};
-        const started = audioCtx.currentTime;
-        actor.updateInteraction('speaking');
-        stopMouth?.();
-        stopMouth = trackMouth(actor, next.buffer, () => playing?.src === src ? audioCtx.currentTime - started : null);
-        src.onended = () => {
-            if (playing?.src !== src) return;
-            playing = null;
-            stopMouth?.();
-            ack(next.item, next.seq, !next.item.cancelled && !disposed);
-            pump();
-            if (!playing) setOrb(stage.dataset.state);
-        };
-        src.start();
-    }
-    function stopItem(playbackKey) {
-        const item = itemFor(playbackKey);
-        item.cancelled = true;
-        if (playing && playing.playbackKey === playbackKey) {
-            try {
-                playing.src.stop();
-            } catch { /* 已停止 */ }
-        }
-        for (let i = queue.length - 1; i >= 0; i -= 1) {
-            if (queue[i].playbackKey === playbackKey) {
-                const [entry] = queue.splice(i, 1);
-                ack(entry.item, entry.seq, false);
-            }
-        }
+        if (!interruptPending) player.receive(msg);
     }
 
     function stopMic() {
@@ -478,14 +423,9 @@ export async function renderDuplex(ui) {
                 socket.close();
             } catch { /* 已关闭 */ }
         }
-        queue.length = 0;
-        stopMouth?.();
-        if (playing) {
-            try {
-                playing.src.stop();
-            } catch { /* 已停止 */ }
-            playing = null;
-        }
+        player.clear();
+        workBubbles.clear();
+        interruptPending = false;
         setOrb('disconnected');
         restoreConnect();
         if (reason && !disposed) showToast(reason, tone);
