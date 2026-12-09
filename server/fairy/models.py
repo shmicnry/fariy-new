@@ -69,8 +69,11 @@ class LocalAnswer(BaseModel):
 
     @model_validator(mode="after")
     def consistent(self):
-        if (self.outcome == "needs_cloud") != (self.escalation_reason != "none"):
-            raise ValueError("inconsistent escalation")
+        if self.outcome != "needs_cloud":
+            # Some Ollama models describe a limitation even in a complete local answer.
+            self.escalation_reason = "none"
+        elif self.escalation_reason == "none":
+            raise ValueError("missing escalation reason")
         if not self.reply.strip():
             raise ValueError("empty answer")
         return self

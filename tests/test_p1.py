@@ -128,6 +128,22 @@ def test_local_native_and_no_unnecessary_cloud(factory):
     assert c.get("/v2/models/invocations").json()[0]["status"] == "succeeded"
 
 
+def test_answered_turn_with_unused_escalation_reason_keeps_local_reply(factory):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return local("请告诉我你在哪个城市。", "answered", "capability_limit")
+
+    _, client = factory(handler)
+    enable(client)
+    turn = post(client, "turns", {"text": "帮我查询今天天气"}).json()
+    assert turn["status"] == "completed"
+    assert turn["reply"] == "请告诉我你在哪个城市。"
+    assert turn["model_route"]["cloud_used"] is False
+    assert len(requests) == 1
+
+
 def test_local_needs_cloud_escalates_once_and_is_idempotent(factory):
     seen = []
 
