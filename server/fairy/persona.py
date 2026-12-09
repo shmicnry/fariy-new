@@ -1,5 +1,6 @@
 """Read the descriptive fields of the owner's confirmed, single-line persona format."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,34 @@ def _description(value):
             or not value.isprintable()):
         return ""
     return value
+
+
+def _original_dialogue(folder):
+    path = folder / "dialogue-profile.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return {}
+        with path.open("rb") as stream:
+            raw = stream.read(8193)
+        if len(raw) > 8192:
+            return {}
+        record = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(record, dict) or record.get("format") != 1:
+        return {}
+    checksum = record.get("source_sha256")
+    fields = record.get("expression")
+    if (record.get("source") != "orchestrator/code/persona_profile.py"
+            or not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum)
+            or not isinstance(fields, dict)):
+        return {}
+    output = {}
+    for key in ("temperament", "music_taste", "conversation_style", "work_style"):
+        value = fields.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 800 and value.isprintable():
+            output[key] = value
+    return output
 
 
 def read_persona():
@@ -37,6 +66,7 @@ def read_persona():
     profile = {}
     seeds = []
     avoid = []
+    boundaries = []
     section = seed = style_key = ""
     statuses = []
     started = False
@@ -78,6 +108,9 @@ def read_persona():
                         avoid.append(value)
             elif section == "toggles" and key in ("roleplay", "embodiment_metaphor") and value in ("true", "false"):
                 profile[key] = value == "true"
+        elif section == "boundaries" and line.startswith("  - "):
+            if value := _description(line.removeprefix("  - ")):
+                boundaries.append(value)
         elif section == "seeds":
             seed_id = re.fullmatch(r"  - id: +(.+)", line)
             if seed_id:
@@ -91,8 +124,13 @@ def read_persona():
             item = re.fullmatch(r" {4,6}- +(.+)", line)
             if item:
                 avoid.append(_description(item[1]))
+    if boundaries:
+        profile["boundaries"] = boundaries[:8]
     if any(seeds):
         profile["seeds"] = [item for item in seeds if item][:3]
     if any(avoid):
         profile["avoid"] = [item for item in avoid if item][:6]
-    return profile if statuses == ["confirmed"] else {}
+    if statuses != ["confirmed"]:
+        return {}
+    profile.update(_original_dialogue(folder))
+    return profile

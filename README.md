@@ -132,7 +132,7 @@ export FAIRY_ALLOWED_HOSTS='你的精确HTTPS主机名'
 
 数据库、状态、身份形象与音色、语音模型、文件中心、传输文件及备份分别存放在数据根的 `database`、`state`、`identity`、`models`、`files`、`transfers`、`backups`。Ollama 的权重位置由运行 `ollama serve` 的进程决定。如果使用专用 Ollama 服务，可在该服务启动配置中将 `OLLAMA_MODELS` 指向数据根的 `models/ollama`。既有权重需在停写、复制并校验后切换。共享 Ollama 实例应先确认其他调用方的模型需求。
 
-本机所有者对话从数据根的 `identity/persona.yaml` 读取已确认的人设（`status: confirmed`）。维护这个文件即可更新说话方式；读取器识别原版的单行身份字段、性格种子、语气和简单列表。旧版资料位于所选目录的 `orchestrator/identity`。首次沿用旧设定时，应核对并保全原件。人格资料仅供本机模型使用。已确认的个人偏好和经历由 PostgreSQL 保存，涉及 Fairy 本人时按记忆主体区分。
+本机所有者对话从数据根的 `identity/persona.yaml` 读取已确认的人设（`status: confirmed`）。维护这个文件即可更新说话方式；读取器识别原版的单行身份字段、性格种子、语气和简单列表。旧版资料位于所选目录的 `orchestrator/identity`。旧后端还通过 `orchestrator/code/persona_profile.py` 定义了气质、音乐喜好、闲聊和工作风格。已核实的四项文本可保存在数据根的 `identity/dialogue-profile.json`，随主档一起读取。首次沿用旧设定时，应核对并保全原件。人格资料仅供本机模型使用。已确认的个人偏好和经历由 PostgreSQL 保存，涉及 Fairy 本人时按记忆主体区分。
 
 同目录升级沿用原数据。另选目录迁移时，安装器预估容量、停止 Fairy 写入服务、导出并恢复数据库、核对表记录数，对复制的普通文件逐一核对 SHA-256，再切换绑定。原数据保留。已绑定的外置盘离线时请接回原盘；服务启动会核对挂载、卷 UUID（升级旧绑定后记录）和数据标识。
 
