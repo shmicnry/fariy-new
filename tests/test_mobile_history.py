@@ -1,6 +1,8 @@
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+import pytest
 from fairy.app import create_app
 from tests.db import postgres_url
 
@@ -76,3 +78,58 @@ def test_upgrade_indexes_existing_turns_and_honors_later_invalidation(tmp_path):
     assert not c.get("/v2/sessions/legacy/messages").json()
     assert not c.get("/v2/sessions", params={"q":"迁移前"}).json()
     assert "迁移前" not in c.get("/v2/sessions/legacy/export").text
+
+
+def test_delete_topic_hides_history_and_blocks_stale_clients(tmp_path):
+    app = create_app(postgres_url(tmp_path), token="test")
+    c = TestClient(app, headers={"Authorization": "Bearer test"})
+    service = app.state.service
+    sid = c.post("/v2/sessions", json={"title": "删除的会话"}).json()["session_id"]
+    other = c.post("/v2/sessions", json={"title": "保留的会话"}).json()["session_id"]
+    turn = service.start_turn("话题中的消息", "deleted-first", session_id=sid)
+    path = "/v2/sessions/" + sid
+    assert c.delete(path).status_code == 200
+    service.finish_turn(turn["id"], text="删除后才到达的回复")
+    assert c.delete(path).status_code == 200
+    assert [row["session_id"] for row in c.get("/v2/sessions").json()] == [other]
+    assert c.get("/v2/sessions", params={"q": "话题中的消息"}).json() == []
+    assert c.get(path + "/messages").status_code == 410
+    assert c.get(path + "/export").status_code == 410
+    assert c.patch(path, json={"title": "回复"}).status_code == 410
+    assert c.patch(path + "/messages/" + turn["id"] + "-user", json={"favorite": True}).status_code == 410
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with c.websocket_connect("/v2/duplex/ws") as ws:
+            ws.send_json({"type": "auth", "token": "test", "routing": "local_only", "topic_id": sid})
+            ws.receive_json()
+    assert closed.value.code == 4404
+    assert c.post("/v2/sessions", json={"session_id": sid}).status_code == 409
+    assert c.post("/v2/turns", json={"session_id": sid, "text": "继续"}, headers={"Idempotency-Key": "stale"}).status_code == 410
+    for url in ("/v2/turns", "/v2/turns?limit=5"):
+        assert turn["id"] not in [item["id"] for item in c.get(url).json()]
+    with service.db.sessions() as s:
+        assert service.get(s, turn["evidence_id"], "evidence").status == "active"
+    assert c.delete("/v2/sessions/" + turn["evidence_id"]).status_code == 404
+
+
+def test_delete_legacy_history_starts_fresh_for_unscoped_clients(tmp_path):
+    app = create_app(postgres_url(tmp_path), token="test")
+    c = TestClient(app, headers={"Authorization": "Bearer test"})
+    service = app.state.service
+    turn = service.start_turn("旧版记录", "old-legacy")
+    service.finish_turn(turn["id"], text="旧版回复")
+    replay = c.post("/v2/turns", json={"session_id": "legacy", "text": "旧版记录"},
+                    headers={"Idempotency-Key": "old-legacy"})
+    assert replay.status_code == 200 and replay.json()["id"] == turn["id"]
+    assert c.delete("/v2/sessions/legacy").status_code == 200
+    assert c.get("/v2/sessions/legacy/messages").status_code == 410
+    assert c.get("/v2/sessions").json() == []
+    assert c.post("/v2/turns", json={"session_id": "legacy", "text": "继续"},
+                  headers={"Idempotency-Key": "stale-legacy"}).status_code == 410
+    assert c.post("/v2/turns", json={"text": "旧版记录"}, headers={"Idempotency-Key": "old-legacy"}).status_code == 410
+    for key in ["first-new", "second-new"]:
+        fresh = service.start_turn("新消息", key)
+        service.finish_turn(fresh["id"], text="新回复")
+    topics = c.get("/v2/sessions").json()
+    assert len(topics) == 1 and topics[0]["session_id"] != "legacy"
+    assert topics[0]["message_count"] == 4
+    assert all("旧版" not in row["content"] for row in c.get("/v2/sessions/" + topics[0]["session_id"] + "/messages").json())

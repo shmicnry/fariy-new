@@ -184,3 +184,38 @@ def test_delete_audit_records_success_only(tmp_path, monkeypatch):
     assert len(deleted.pop("operation")) == 32
     assert deleted == {"actor": "owner", "path": "notes.txt", "is_dir": False}
     assert all(e["type"] != "file.deleted" for e in client.get("/v2/events").json())
+
+
+def test_second_mac_share_uses_its_own_root_and_keeps_stale_paths_invalid(files, tmp_path, monkeypatch):
+    root, client = files
+    assert client.get("/files/roots").json() == [{"path": "", "name": "Fairy 共享目录"}]
+    root.mkdir()
+    mac_folder = tmp_path / "项目文件"
+    mac_folder.mkdir()
+    monkeypatch.setattr("fairy.mac_file_shares.sources", lambda: {"disk": (tmp_path, "测试磁盘", False)})
+    assert client.get("/files/locations").json() == [{"name": "测试磁盘", "path": "disk", "can_select": False}]
+    assert client.get("/files/locations", params={"path": "disk"}).json() == [
+        {"name": "项目文件", "path": "disk/项目文件", "can_select": True}]
+    assert client.post("/files/location", json={"path": "disk"}).status_code == 422
+    assert client.post("/files/location", json={"path": "disk/项目文件"}).status_code == 200
+    shared = client.get("/files/roots").json()[1]
+    assert shared["name"] == "项目文件"
+    base = shared["path"]
+    assert client.post("/files/folder", json={"path": base + "/资料"}).status_code == 200
+    path = base + "/资料/测试 +.txt"
+    params = {"path": path}
+    assert client.put("/files/content", params=params, content=b"roundtrip").json()["path"] == path
+    assert (mac_folder / "资料" / "测试 +.txt").read_bytes() == b"roundtrip"
+    assert client.get("/files", params={"path": base + "/资料"}).json()[0]["path"] == path
+    assert client.get("/files/preview", params=params).content == b"roundtrip"
+    assert client.get("/files/download", params=params).content == b"roundtrip"
+    assert client.delete("/files/item", params={"path": base}).status_code >= 400
+    assert client.get("/files/roots", headers={"Authorization": "Bearer device"}).status_code == 403
+    assert client.get("/files").json() == []
+    assert client.get("/files", params={"path": base + "/../"}).status_code >= 400
+    renamed = client.post("/files/rename", json={"path": path, "name": "新.txt"}).json()["path"]
+    assert client.delete("/files/item", params={"path": renamed}).status_code == 200
+    (tmp_path / "换一个目录").mkdir()
+    assert client.post("/files/location", json={"path": "disk/换一个目录"}).status_code == 200
+    assert client.put("/files/content", params=params, content=b"stale").status_code == 404
+    assert list((tmp_path / "换一个目录").iterdir()) == []

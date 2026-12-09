@@ -35,12 +35,37 @@ class Service:
             fail(404, "record_not_found")
         return r
 
-    def replay(self, s, key, body):
+    def active_topic(self, s, sid):
+        row = s.get(Record, sid)
+        if sid == "legacy" and row is None:
+            return
+        if not row or row.kind != "chat_session" or row.scope != "owner":
+            fail(404, "record_not_found")
+        if row.status != "active":
+            fail(410, "session_deleted")
+
+    def default_topic(self, s):
+        legacy = s.get(Record, "legacy")
+        if not legacy or legacy.status != "deleted":
+            return None
+        # Older clients cannot select a new topic. Allocate one lazily after deletion
+        # and keep all subsequent unscoped messages together.
+        data = json.loads(legacy.payload)
+        sid = data.get("default_session_id")
+        topic = s.get(Record, sid) if sid else None
+        if not topic or topic.status != "active":
+            topic = self.db.add(s, "owner", "chat_session", {"title": "历史对话"})
+            data["default_session_id"] = topic.id
+            legacy.payload = json.dumps(data, ensure_ascii=False)
+            legacy.revision += 1
+        return topic.id
+
+    def replay(self, s, key, body, compatible_body=None):
         r = s.scalar(
             select(Request).where(Request.scope == "owner", Request.key == key)
         )
         if r:
-            if r.digest != digest(body):
+            if r.digest != digest(body) and (compatible_body is None or r.digest != digest(compatible_body)):
                 fail(409, "idempotency_key_reused_with_different_body")
             return self.resolve_cached(s, json.loads(r.result))
 
@@ -351,8 +376,7 @@ class Service:
         with self.db.tx() as s:
             metadata = {}
             if session_id:
-                if session_id != "legacy":
-                    self.get(s, session_id, "chat_session")
+                self.active_topic(s, session_id)
                 metadata["session_id"] = session_id
             if media_type != "text":
                 metadata.update(media_type=media_type, media_ref=media_ref)
@@ -363,9 +387,17 @@ class Service:
                 body["device_location"] = device_location  # Included in the request digest only.
             if retry_of is not None:
                 body["retry_of"] = retry_of
-            cached = self.replay(s, key, body)
+            # Previous iPhone versions omitted session_id when retrying legacy turns.
+            compatible = {k: v for k, v in body.items() if k != "session_id"} if session_id == "legacy" else None
+            cached = self.replay(s, key, body, compatible_body=compatible)
             if cached is not None:
+                if cached.get("kind") == "turn":
+                    self.active_topic(s, cached.get("session_id") or "legacy")
                 return dict(cached, _replayed=True)
+            if not session_id:
+                session_id = self.default_topic(s)
+                if session_id:
+                    metadata["session_id"] = session_id
             if s.scalar(select(Record.id).where(Record.scope == "owner", Record.kind == "turn",
                                                 Record.status == "pending").limit(1)):
                 fail(409, "scope_has_pending_turn")

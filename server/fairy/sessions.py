@@ -185,12 +185,11 @@ def session_routes(service):
     router = APIRouter(prefix="/sessions")
     db = service.db
 
-    def check_topic(s, sid):
-        if sid != "legacy":
-            service.get(s, sid, "chat_session")
-
     def summary(sid):
-        return index_sessions(db, topic=sid)[0]
+        rows = index_sessions(db, topic=sid)
+        if not rows:
+            fail(410, "session_deleted")
+        return rows[0]
 
     @router.post("")
     def create(body: NewTopic):
@@ -220,7 +219,7 @@ def session_routes(service):
     def rename(sid: str, body: TopicTitle):
         title = topic_title(body.title)
         with db.tx() as s:
-            check_topic(s, sid)
+            service.active_topic(s, sid)
             row = s.get(Record, sid)
             if not row:
                 row = db.add(s, "owner", "chat_session", {"title": title})
@@ -230,12 +229,29 @@ def session_routes(service):
                 row.revision += 1
         return summary(sid)
 
+    @router.delete("/{sid}")
+    def delete_session(sid: str):
+        with db.tx() as s:
+            row = s.get(Record, sid)
+            if sid == "legacy" and not row:
+                if not s.execute(text("SELECT 1 FROM chat_activity WHERE session_id='legacy'")).scalar():
+                    fail(404, "record_not_found")
+                row = db.add(s, "owner", "chat_session", {"title": "历史对话"})
+                row.id = sid
+            elif not row or row.scope != "owner" or row.kind != "chat_session":
+                fail(404, "record_not_found")
+            if row.status != "deleted":
+                row.status = "deleted"
+                row.revision += 1
+                db.emit(s, "owner", "session.deleted", {"session_id": sid})
+        return {"session_id": sid}
+
     @router.get("/{sid}/messages")
     def messages(sid: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
                  around: str | None = Query(None, max_length=96), latest: bool = False,
                  q: str = Query("", max_length=500)):
         with db.sessions() as s:
-            check_topic(s, sid)
+            service.active_topic(s, sid)
             order = "created_at,turn_id,role DESC"
             start = ":offset"
             if around:
@@ -291,7 +307,7 @@ def session_routes(service):
     @router.get("/{sid}/export")
     def export(sid: str):
         with db.sessions() as s:
-            check_topic(s, sid)
+            service.active_topic(s, sid)
             record = s.get(Record, sid)
             title = json.loads(record.payload)["title"] if record else "历史对话"
 
@@ -319,6 +335,7 @@ def session_routes(service):
 
     def edit(sid, mid, action, value):
         with db.tx() as s:
+            service.active_topic(s, sid)
             message = s.execute(text("""
                 SELECT turn_id,role,type FROM chat_messages WHERE session_id=:sid AND msg_id=:mid
             """), {"sid":sid, "mid":mid}).mappings().first()

@@ -1,6 +1,7 @@
 """Owner's file center. All user path components are opened relative to directory fds."""
 
 import errno
+import ctypes
 import fcntl
 import logging
 import mimetypes
@@ -8,6 +9,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from email.utils import formatdate
@@ -17,6 +19,8 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from .mac_file_shares import MacFileShares
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -24,6 +28,19 @@ from starlette.concurrency import run_in_threadpool
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 CHUNK = 256 * 1024
 MAX_UPLOAD = 512 * 1024 * 1024
+
+
+def publish_upload(fd, staged, name):
+    if sys.platform == "darwin":
+        # RENAME_EXCL works on Mac volumes that do not implement hard links.
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        if rename(fd, os.fsencode(staged), fd, os.fsencode(name), 0x00000004) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+    else:
+        os.link(staged, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        os.unlink(staged, dir_fd=fd)
 
 
 class FilePath(BaseModel):
@@ -123,10 +140,60 @@ def byte_range(header, size):
 def register_mobile_files(api, root: Path, require_owner, audit_delete):
     router = APIRouter(prefix="/files", dependencies=[Depends(require_owner)])
 
+    shares = MacFileShares(root)
+
+    def path_parts(path, *, allow_root=False):
+        if path.startswith(".shares/"):
+            key, _, relative = path[len(".shares/"):].partition("/")
+            if not re.fullmatch("[0-9a-f]{24}", key):
+                raise HTTPException(404, "file_not_found")
+            return [".shares", key, *parts(relative, allow_root=allow_root)]
+        return parts(path, allow_root=allow_root)
+
+    @contextmanager
+    def mac_errors():
+        try:
+            yield
+        except PermissionError:
+            raise HTTPException(403, "mac_folder_permission_denied")
+        except (FileNotFoundError, NotADirectoryError):
+            raise HTTPException(404, "file_not_found")
+        except FileExistsError:
+            raise HTTPException(409, "file_already_exists")
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EISDIR):
+                raise HTTPException(409, "folder_not_empty")
+            if error.errno == errno.ELOOP:
+                raise HTTPException(404, "file_not_found")
+            raise
+
+    @contextmanager
+    def opened(names):
+        if names[:1] == [".shares"]:
+            with mac_errors(), shares.open_selected("/".join(names[:2]), names[2:]) as fd:
+                yield fd
+        else:
+            with directory(root, names) as fd:
+                yield fd
+
+    @router.get("/roots")
+    def shared_roots():
+        return shares.roots()
+
+    @router.get("/locations")
+    def available_folders(path: str = ""):
+        with mac_errors():
+            return shares.choices(parts(path, allow_root=True))
+
+    @router.post("/location")
+    def choose_folder(body: FilePath):
+        with mac_errors():
+            return shares.select(parts(body.path))
+
     @router.get("")
     def listing(path: str = ""):
-        names = parts(path, allow_root=True)
-        with directory(root, names) as fd:
+        names = path_parts(path, allow_root=True)
+        with opened(names) as fd:
             rows = []
             for name in os.listdir(fd):
                 try:
@@ -138,24 +205,24 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
 
     @router.get("/info")
     def info(path: str):
-        names = parts(path)
-        with directory(root, names[:-1]) as fd:
+        names = path_parts(path)
+        with opened(names[:-1]) as fd:
             return entry(names, info_at(fd, names[-1]))
 
     @router.post("/folder")
     def create_folder(body: FilePath):
-        names = parts(body.path)
-        with directory(root, names[:-1]) as fd:
+        names = path_parts(body.path)
+        with opened(names[:-1]) as fd:
             fcntl.flock(fd, fcntl.LOCK_EX)
             os.mkdir(names[-1], mode=0o700, dir_fd=fd)
             return entry(names, info_at(fd, names[-1]))
 
     @router.post("/rename")
     def rename(body: Rename):
-        names, target = parts(body.path), parts(body.name)
+        names, target = path_parts(body.path), parts(body.name)
         if len(target) != 1:
             raise HTTPException(422, "invalid_filename")
-        with directory(root, names[:-1]) as fd:
+        with opened(names[:-1]) as fd:
             # Serialize check + rename against other file-center writers in this folder.
             fcntl.flock(fd, fcntl.LOCK_EX)
             info_at(fd, names[-1])
@@ -170,8 +237,8 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
 
     @router.delete("/item")
     def delete(path: str):
-        names = parts(path)
-        with directory(root, names[:-1]) as fd:
+        names = path_parts(path)
+        with opened(names[:-1]) as fd:
             fcntl.flock(fd, fcntl.LOCK_EX)
             info = info_at(fd, names[-1])
             is_dir = stat.S_ISDIR(info.st_mode)
@@ -203,8 +270,8 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
 
     @router.put("/content")
     async def upload(path: str, request: Request):
-        names = parts(path)
-        with directory(root, names[:-1]) as fd:
+        names = path_parts(path)
+        with opened(names[:-1]) as fd:
             staged = ".upload-" + secrets.token_hex(16)
             tmp = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             try:
@@ -217,8 +284,7 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
                         await run_in_threadpool(output.write, chunk)
                 def publish():
                     fcntl.flock(fd, fcntl.LOCK_EX)
-                    os.link(staged, names[-1], src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                    os.unlink(staged, dir_fd=fd)
+                    publish_upload(fd, staged, names[-1])
                     return entry(names, info_at(fd, names[-1]))
                 return await run_in_threadpool(publish)
             finally:
@@ -232,8 +298,8 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
     @router.head("/content", operation_id="head_mobile_file")
     @router.get("/content", operation_id="read_mobile_file")
     def content(path: str, request: Request):
-        names = parts(path)
-        with directory(root, names[:-1]) as fd:
+        names = path_parts(path)
+        with opened(names[:-1]) as fd:
             fh = os.open(names[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
         try:
             metadata = os.fstat(fh)

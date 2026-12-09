@@ -15,7 +15,7 @@ from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request, Web
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import select, text as sql_text
 from .store import Store, Event, Record, now, view
 from .service import fail
 from .memories import MemoryService
@@ -454,6 +454,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
+        if r.get("session_id"):
+            metadata["session_id"] = r["session_id"]
         question = chat_voice.voice_answer_question(text) if owner_chat and metadata.get("media_type", "text") in ("audio", "text") else None
         if camera_image is not None and owner_chat and routing == "local_only":
             try:
@@ -824,10 +826,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @api.get("/turns")
     def turns(limit: int | None = Query(None, ge=1, le=100)):
-        if limit is None:
-            return service.list("turn")
         with db.sessions() as s:
             recent = s.scalars(select(Record).where(
+                sql_text("""NOT EXISTS (SELECT FROM records topic WHERE topic.scope='owner'
+                    AND topic.kind='chat_session' AND topic.status='deleted'
+                    AND topic.id=coalesce(records.payload::jsonb->>'session_id','legacy'))"""),
                 Record.scope == "owner", Record.kind == "turn",
                 Record.status.not_in(("deleted", "invalidated")),
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(limit)).all()
@@ -1642,13 +1645,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if not isinstance(topic, str) or not 1 <= len(topic) <= 64 or hello.get("routing") != "local_only":
                 await websocket.close(code=4400)
                 return
-            if topic != "legacy":
-                try:
-                    with db.sessions() as s:
-                        service.get(s, topic, "chat_session")
-                except HTTPException:
-                    await websocket.close(code=4404)
-                    return
+            try:
+                with db.sessions() as s:
+                    service.active_topic(s, topic)
+            except HTTPException:
+                await websocket.close(code=4404)
+                return
             turn_options = {"session_id": topic, "routing": "local_only"}
         turn_options["owner_chat"] = device_id is None
         if isinstance(hello.get("timezone"), str):
