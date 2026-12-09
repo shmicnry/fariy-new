@@ -36,7 +36,9 @@ from .assessments import (
     RunInput,
 )
 from .mobile_files import register_mobile_files
-from .mobile_attachments import attachment_context
+from .mobile_attachments import direct_attachment_reply, turn_attachment
+from .chat_reminders import finish_chat_reminder
+from . import chat_voice
 from .link_fetch import fetch_text, validate_url
 from .mac_bridge import MacBridge
 from .skills import SkillGrantInput, SkillInvokeInput, SkillService
@@ -44,7 +46,7 @@ from .autonomy import AutonomyService
 from .evolution import EvolutionService, ExperimentInput
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
-from . import chat_search, web_search
+from . import chat_capabilities, chat_search, web_search
 from .weather import CityForecasts
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
@@ -109,7 +111,7 @@ class ReceiptMemory(Strict):
 
 
 class ReceiptExecution(Strict):
-    status: Literal["no_receipt"]
+    status: Literal["no_receipt", "reminder_created"]
 
 
 class TurnReceipt(Strict):
@@ -431,41 +433,107 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "retrieval_mode": "ollama_semantic_rerank_with_local_character_fallback",
             "semantic_available": True,
         }
-    async def run_turn(text, key, routing="auto", preview=None, **metadata):
+    def chat_actions(owner):
+        return chat_capabilities.available_actions(
+            owner=owner, voice=owner and voice.status()["local_tts"], search=bool(web_search.search_url()),
+            reviewed_memory=owner and model_settings.runtime()["memory_mode"] == "review",
+        )
+
+    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, **metadata):
         r = service.start_turn(text, key, routing, **metadata)
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
-        snapshot = {}
+        question = chat_voice.voice_answer_question(text) if owner_chat and metadata.get("media_type", "text") in ("audio", "text") else None
+        finished = await reply_to_turn(r, question or text, routing, preview, owner_chat, timezone_name, metadata)
+        if not question or finished["status"] != "completed" or not finished.get("reply"):
+            return finished
+        # Speak the committed answer, including any source validation or action receipt.
+        _, route = await chat_voice.render_voice_answer(finished["reply"], r["id"], voice, file_root)
+        media_ref = route.get("reply_media_ref")
         try:
-            mode = practice_mode(text)
-            if mode:
-                return service.finish_turn(r["id"], practice=mode)
-            if current_balance_question(text):
-                return service.finish_turn(
-                    r["id"],
-                    text="我没有实时账户数据，当前余额需要查看账户。",
-                    focus="核对余额的时效",
-                )
-            if not metadata.get("media_ref") and metadata.get("media_type", "text") == "text":
-                found = await chat_search.chat_reply(text, metadata.get("session_id"), r["id"], db, router, forecasts)
-                if found is not None:
-                    reply, route = found
-                    return service.finish_turn(r["id"], text=reply, metadata=route)
+            updated = chat_voice.attach_voice_receipt(service, finished, route)
+        except Exception:
+            if media_ref:
+                chat_voice.discard_chat_voice(file_root, media_ref)
+            raise
+        if media_ref and (updated.get("model_route") or {}).get("reply_media_ref") != media_ref:
+            chat_voice.discard_chat_voice(file_root, media_ref)
+        return updated
+
+    async def reply_to_turn(r, text, routing, preview, owner_chat, timezone_name, metadata):
+        snapshot = {}
+        attachment_route = {}
+        try:
+            media_type = metadata.get("media_type", "text")
+            conversational = media_type in ("text", "audio")
+            feature = chat_capabilities.feature_inquiry(text) if conversational else None
+            if feature and owner_chat:
+                return service.finish_turn(r["id"], text=chat_actions(owner_chat)[feature],
+                                           metadata={"provider": "capabilities"})
+            if conversational and chat_capabilities.asking_for_overview(text):
+                actions = chat_actions(owner_chat)
+                reply = "你可以这样用我：\n\n" + "\n\n".join(actions.values())
+                return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities"})
+            if conversational and owner_chat:
+                reminder = finish_chat_reminder(service, {**r, "text": text}, timezone_name=timezone_name)
+                if reminder is not None:
+                    return reminder
+                spoken = await chat_voice.chat_voice_reply(text, r["id"], voice, file_root)
+                if spoken is not None:
+                    reply, route = spoken
+                    media_ref = route.get("reply_media_ref")
+                    try:
+                        finished = service.finish_turn(r["id"], text=reply, metadata=route)
+                    except Exception:
+                        if media_ref:
+                            chat_voice.discard_chat_voice(file_root, media_ref)
+                        raise
+                    if media_ref and finished["status"] != "completed":
+                        chat_voice.discard_chat_voice(file_root, media_ref)
+                    return finished
+            attachment = await asyncio.to_thread(
+                turn_attachment, db, file_root, text, r, metadata, owner_chat
+            )
+            if attachment is not None:
+                snapshot.update(attachment.pop("_source_revisions", {}))
+                attachment_route = attachment.pop("_source_route", {})
+                reply = direct_attachment_reply(text, attachment)
+                if reply is not None:
+                    return service.finish_turn(r["id"], text=reply, snapshot=snapshot,
+                                               metadata={"provider": "local_file", "cloud_used": False, **attachment_route})
+            else:
+                mode = practice_mode(text)
+                if mode:
+                    return service.finish_turn(r["id"], practice=mode)
+                if current_balance_question(text):
+                    return service.finish_turn(
+                        r["id"], text="我没有实时账户数据，当前余额需要查看账户。",
+                        focus="核对余额的时效",
+                    )
+                if not metadata.get("media_ref") and media_type == "text":
+                    found = await chat_search.chat_reply(text, metadata.get("session_id"), r["id"], db, router, forecasts)
+                    if found is not None:
+                        reply, route = found
+                        return service.finish_turn(r["id"], text=reply, metadata=route)
             cue = service.recall_query(text)
             requested = explicit_recall(text) or cue != text
             budget = EXPLICIT_RECALL_TIMEOUT if requested else CHAT_RECALL_TIMEOUT
             recalled = (await recall_memories(cue, lookup=True, timeout=budget))["results"]
             recalled = accessible_memories(recalled, r["created_at"], requested, text)
-            context, snapshot = service.model_context(text, recalled=recalled, session_id=metadata.get("session_id"))
+            context, context_snapshot = service.model_context(
+                text, recalled=recalled, session_id=metadata.get("session_id"),
+                attachment_source=attachment_route.get("attachment_source_turn_id")
+            )
+            snapshot = {**context_snapshot, **snapshot}
+            if attachment is None and chat_capabilities.describes_tools(text):
+                context["chat_capabilities"] = list(chat_actions(owner_chat).values())
             verified = any(entry.get("recall_mode") == "source_lookup" for entry in context["entries"])
             if requested or any(item["recall_mode"] == "source_lookup" for item in recalled):
                 context["source_check"] = "verified" if verified else "no_matching_original"
             focus = service.select_focus(text, context, snapshot, requested or verified)
-            if metadata.get("media_ref") and metadata.get("media_type") in ("image", "file"):
-                context["attachment"] = await asyncio.to_thread(
-                    attachment_context, file_root, metadata["media_ref"], metadata["media_type"]
-                )
+            if attachment is not None:
+                context["attachment"] = attachment
                 routing = "local_only"
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
         except asyncio.CancelledError:
@@ -479,7 +547,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             text=result.reply,
             error=result.error,
             snapshot=snapshot,
-            metadata=result.route,
+            metadata={**result.route, **attachment_route},
             proposals=result.proposals,
             focus=focus,
         )
@@ -674,16 +742,20 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     api.include_router(session_routes(service))
 
     @api.post("/turns")
-    async def turn(body: TurnInput, k=Depends(key), principal=Depends(auth)):
-        if body.media_ref or body.retry_of:
+    async def turn(body: TurnInput, request: Request, k=Depends(key), principal=Depends(auth)):
+        if body.media_ref or body.retry_of or chat_voice.voice_reply_text(body.text) or chat_voice.voice_answer_question(body.text):
             owner_only(principal)
-        return await run_turn(key=k, **body.model_dump())
+        return await run_turn(key=k, owner_chat=principal["principal"] == "owner",
+                              timezone_name=request.headers.get("x-fairy-timezone"), **body.model_dump())
 
     @api.post("/turns/stream")
-    async def streamed_turn(body: TurnInput, k=Depends(key), principal=Depends(auth)):
-        if body.media_ref or body.retry_of:
+    async def streamed_turn(body: TurnInput, request: Request, k=Depends(key), principal=Depends(auth)):
+        if body.media_ref or body.retry_of or chat_voice.voice_reply_text(body.text) or chat_voice.voice_answer_question(body.text):
             owner_only(principal)
-        return streams.response(lambda preview: run_turn(key=k, preview=preview, **body.model_dump()))
+        return streams.response(lambda preview: run_turn(
+            key=k, preview=preview, owner_chat=principal["principal"] == "owner",
+            timezone_name=request.headers.get("x-fairy-timezone"), **body.model_dump()
+        ))
 
     @api.post("/turns/{id}/practice-feedback")
     def practice_feedback(id: str, body: PracticeFeedback, k=Depends(key)):
@@ -1572,6 +1644,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     await websocket.close(code=4404)
                     return
             turn_options = {"session_id": topic, "routing": "local_only"}
+        turn_options["owner_chat"] = device_id is None
+        if isinstance(hello.get("timezone"), str):
+            turn_options["timezone_name"] = hello["timezone"]
         session = DuplexSession(websocket, duplex, "dx-" + secrets.token_hex(8), turn_options)
         duplex.sessions.add(session)
         await session.send({

@@ -11,6 +11,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 MAX_TEXT = 256000
+MAX_WORKBOOK_BYTES = 8 * 1024 * 1024
 
 
 def join_segments(parts):
@@ -194,7 +195,7 @@ def extract_image(raw, suffix):
     return result
 
 
-def extract(raw, suffix):
+def extract(raw, suffix, *, question=""):
     if suffix in (".txt", ".md"):
         value = raw.decode("utf-8-sig")
         if "\x00" in value:
@@ -202,11 +203,13 @@ def extract(raw, suffix):
         return join_segments([("text", value)])
     if suffix in (".png", ".jpg", ".jpeg", ".heic", ".tiff"):
         return extract_image(raw, suffix)
-    if suffix not in (".pdf", ".docx"):
+    if suffix not in (".pdf", ".docx", ".xlsx"):
         raise ValueError("unsupported_file_format")
+    if suffix == ".xlsx" and len(raw) > MAX_WORKBOOK_BYTES:
+        raise ValueError("workbook_expansion_limit")
     # No inherited provider credentials, shell, external document resources, or output files.
     payload = json.dumps(
-        {"suffix": suffix, "data": __import__("base64").b64encode(raw).decode()}
+        {"suffix": suffix, "question": question[:2000], "data": __import__("base64").b64encode(raw).decode()}
     ).encode()
     import tempfile, time
     import psutil
@@ -253,7 +256,7 @@ def extract(raw, suffix):
 def main():
     import resource
 
-    request = json.loads(sys.stdin.buffer.read(1_500_000))
+    request = json.loads(sys.stdin.buffer.read(MAX_WORKBOOK_BYTES * 4 // 3 + 32_768))
     resource.setrlimit(
         resource.RLIMIT_CPU,
         (60, 60) if request["suffix"] == ".pdf" else (10, 10),
@@ -265,7 +268,12 @@ def main():
 
     raw = base64.b64decode(request["data"], validate=True)
     try:
-        data = extract_pdf(raw) if request["suffix"] == ".pdf" else extract_docx(raw)
+        if request["suffix"] == ".xlsx":
+            from .workbook_extract import extract_workbook
+
+            data = extract_workbook(raw, request.get("question", ""))
+        else:
+            data = extract_pdf(raw) if request["suffix"] == ".pdf" else extract_docx(raw)
     except ValueError as e:
         data = {
             "error": (
@@ -277,6 +285,7 @@ def main():
                     "pdf_content_limit",
                     "no_extractable_text_ocr_not_available",
                     "docx_expansion_limit",
+                    "workbook_expansion_limit",
                     "docx_xml_too_large",
                     "macro_documents_not_supported",
                     "xml_entities_not_allowed",

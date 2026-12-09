@@ -3,7 +3,7 @@ import json
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from fairy import mobile_stream
 from fairy.app import TurnInput, create_app
@@ -20,7 +20,9 @@ def stream_app(tmp_path, monkeypatch, answer):
 
 
 async def open_stream(stream, key="k", text="请描述今天"):
-    response = await stream(TurnInput(text=text, routing="local_only"), key, {"device_id": None})
+    request = Request({"type": "http", "headers": []})
+    response = await stream(TurnInput(text=text, routing="local_only"), request=request, k=key,
+                            principal={"principal": "owner", "device_id": None})
     return response.body_iterator
 
 

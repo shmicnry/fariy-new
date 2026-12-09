@@ -75,12 +75,17 @@ def view(r):
     result.update(json.loads(r.payload))
     if r.kind == "turn":
         hidden = result.get("hidden_roles", [])
+        if hidden:
+            result.pop("reminder", None)
         if "user" in hidden:
             result["text"] = ""
             for field in ("asr_text", "media_ref", "media_type"):
                 result.pop(field, None)
         if "assistant" in hidden:
             result["reply"] = None
+            for key in ("reply_type", "reply_media_ref"):
+                if result.get("model_route"):
+                    result["model_route"].pop(key, None)
     return result
 
 

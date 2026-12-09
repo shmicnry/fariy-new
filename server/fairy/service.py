@@ -127,6 +127,17 @@ class Service:
             # Malformed retention metadata must fail closed instead of breaking every read path.
             return False
 
+    def snapshot_source_valid(self, record, revision):
+        if not record or record.revision != revision:
+            return False
+        if record.kind == "turn" and record.status in ("failed", "interrupted"):
+            # A model failure does not retract the owner's successfully uploaded file.
+            data = json.loads(record.payload)
+            return bool(record.scope == "owner" and data.get("media_type") in ("file", "image")
+                        and data.get("media_ref") and "user" not in data.get("hidden_roles", [])
+                        and not data.get("retried_by"))
+        return self.source_eligible(record)
+
     def _memory_candidates(self, s, query):
         items = []
         for r in self.rows(s, "memory"):
@@ -176,7 +187,7 @@ class Service:
                 "retrieval_mode": "local_character_vector_hybrid",
             }
 
-    def model_context(self, query, recalled=None, session_id=None):
+    def model_context(self, query, recalled=None, session_id=None, attachment_source=None):
         """Whole entries, bounded by characters; snapshot fences writes after source changes."""
         if recalled is None:
             recalled = self.recall(query)["results"]
@@ -211,6 +222,11 @@ class Service:
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(6)).all()
             for turn in reversed(recent):
                 d = json.loads(turn.payload)
+                origin = (d.get("model_route") or {}).get("attachment_source_turn_id")
+                if not origin and d.get("media_type") in ("image", "file"):
+                    origin = turn.id
+                if origin and origin != attachment_source:
+                    continue
                 # A previous answer derived from this memory cannot corroborate its original.
                 if checking.intersection(d.get("source_ids", [])):
                     continue
@@ -392,6 +408,8 @@ class Service:
         proposals=None,
         focus=None,
         practice=None,
+        reminder=None,
+        reminder_draft_id=None,
     ):
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
@@ -406,21 +424,30 @@ class Service:
                 focus = decision["focus"]
             for source_id, revision in (snapshot or {}).items():
                 source = s.get(Record, source_id)
-                if (
-                    not source
-                    or not self.source_eligible(source)
-                    or source.revision != revision
-                ):
+                if not self.snapshot_source_valid(source, revision):
                     error = "context_snapshot_invalidated"
                     text = None
             data["source_ids"] = list(
                 dict.fromkeys(data.get("source_ids", []) + list(snapshot or {}))
             )
+            if reminder_draft_id and not error:
+                from .chat_reminders import consume_draft
+                if not consume_draft(s, reminder_draft_id):
+                    text = "这条待确认提醒已失效。请重新告诉我提醒内容和时间。"
+                    reminder = None
             r.status = "failed" if error else "completed"
             data.update(reply=text, error=error, finished_at=now())
             if metadata:
                 data["model_route"] = metadata
             if not error:
+                if reminder:
+                    data["reminder"] = dict(reminder)
+                    if reminder["state"] == "created":
+                        payload = self.card_payload(reminder["title"][:160], reminder["title"],
+                                                    "reminder", reminder["remind_at"])
+                        card = self.db.add(s, "owner", "card", payload)
+                        self.db.emit(s, "owner", "card.created", {"id": card.id})
+                        data["reminder"]["card_id"] = card.id
                 if focus:
                     data["focus"] = focus
                 if practice:
@@ -467,7 +494,7 @@ class Service:
                 s,
                 "owner",
                 "turn." + r.status,
-                {"turn_id": id, "action_executed": False},
+                {"turn_id": id, "action_executed": bool((data.get("reminder") or {}).get("card_id"))},
             )
             return view(r)
 
@@ -494,7 +521,8 @@ class Service:
                 )
             return view(r)
 
-    def custom_card(self, title, text, subtype, remind_at, key, template_id=None, template_revision=None):
+    @staticmethod
+    def card_payload(title, text, subtype, remind_at):
         if subtype not in ("note", "todo", "reminder", "anniversary"):
             fail(422, "custom_card_cannot_authorize_actions")
         if remind_at:
@@ -503,7 +531,7 @@ class Service:
                     raise ValueError()
             except ValueError:
                 fail(422, "reminder_requires_timezone")
-        payload = {
+        return {
             "title": title,
             "text": text,
             "type": "custom",
@@ -512,6 +540,9 @@ class Service:
             "choices": [],
             "action_authority": False,
         }
+
+    def custom_card(self, title, text, subtype, remind_at, key, template_id=None, template_revision=None):
+        payload = self.card_payload(title, text, subtype, remind_at)
         if template_id is None:
             if template_revision is not None:
                 fail(422, "card_template_id_required")

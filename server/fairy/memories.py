@@ -64,7 +64,7 @@ class MemoryService(Service):
                 "input": {"status": "received" if received else "unverified"},
                 "processing": {"status": processing, "understanding_verified": False},
                 "memory": {"status": memory_status, "counts": counts},
-                "execution": {"status": "no_receipt"},
+                "execution": {"status": "reminder_created" if (data.get("reminder") or {}).get("card_id") else "no_receipt"},
             }
 
     def ground_memory_reply(self, text, proposal_ids, user_text=""):
@@ -171,14 +171,14 @@ class MemoryService(Service):
         context["focus"] = focus
         return focus
 
-    def model_context(self, query, recalled=None, session_id=None):
+    def model_context(self, query, recalled=None, session_id=None, attachment_source=None):
         with self.db.sessions() as s:
             policy = self.policy(s)
             policy_id, policy_revision = policy.id, policy.revision
             suppressed = set(json.loads(policy.payload)["suppressed_source_ids"])
         target = personal_question(query)
         context, snapshot = super().model_context(
-            self.recall_query(query), recalled=recalled, session_id=session_id
+            self.recall_query(query), recalled=recalled, session_id=session_id, attachment_source=attachment_source
         )
         context["entries"] = [
             entry

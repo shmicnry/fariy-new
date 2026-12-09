@@ -2,7 +2,7 @@
 
 from sqlalchemy import text
 
-CURRENT_VERSION = 3
+CURRENT_VERSION = 4
 
 
 def migrate(engine, metadata):
@@ -33,6 +33,10 @@ def migrate(engine, metadata):
             from .sessions import install_history
 
             install_history(conn)
+        elif version < 4:
+            from .sessions import install_message_projection
+
+            install_message_projection(conn)
         conn.execute(
             text(
                 "INSERT INTO schema_version(id,version) VALUES(1,:v) ON CONFLICT(id) DO UPDATE SET version=excluded.version"

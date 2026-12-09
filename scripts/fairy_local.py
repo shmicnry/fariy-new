@@ -191,7 +191,7 @@ def prepare_runtime(source):
     python = venv / "bin/python"
     if not python.is_file():
         run(sys.executable, "-m", "venv", venv)
-    imports = "import fastapi, uvicorn, websockets, sqlalchemy, psycopg, httpx, pypdf, psutil"
+    imports = "import fastapi, uvicorn, websockets, sqlalchemy, psycopg, httpx, pypdf, psutil, openpyxl"
     if subprocess.run([python, "-c", imports], stderr=subprocess.DEVNULL).returncode:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt") as lock:
             lines = (source / "requirements.lock").read_text().splitlines()

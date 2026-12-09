@@ -1,0 +1,45 @@
+"""Describe actions available through this chat using the current service configuration."""
+import re
+import unicodedata
+
+
+OVERVIEW = re.compile(
+    r"(?:fairy[,，、 ]*)?(?:请问|告诉我)?(?:你|fairy)?(?:现在|目前|具体|到底|一般)?"
+    r"(?:都)?(?:能|会|可以|能够)(?:帮我|帮忙|为我)?(?:都)?(?:做|干|做些|做点|干点)?(?:什么|啥)"
+    r"|(?:你|fairy)?(?:现在|目前)?(?:都)?(?:有|具备|支持)(?:哪些|什么|啥)(?:功能|能力)"
+    r"|(?:介绍一下|说说)(?:你|fairy)的(?:功能|能力)"
+    r"|what can you do(?: for me)?", re.IGNORECASE
+)
+
+
+def asking_for_overview(text):
+    text = unicodedata.normalize("NFKC", text).strip().rstrip("。?!！").strip()
+    return OVERVIEW.fullmatch(text.removesuffix("呢").removesuffix("啊")) is not None
+
+
+def describes_tools(text):
+    return (any(q in text for q in ("能不能", "你能", "你会", "你可以", "你支持", "可以帮我"))
+            and any(word in text for word in ("语音", "提醒", "表格", "文件", "文档", "联网", "搜索")))
+
+
+def feature_inquiry(text):
+    phrase = unicodedata.normalize("NFKC", text).strip().lower().rstrip("。?!！").strip()
+    match = re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?你(?:现在)?(?:能|会|可以|支持)"
+                         r"(?:查看|解析|分析|读取|读懂|处理)(?:哪些|什么)?\s*"
+                         r"(?:excel\s*)?(?:文件|表格|文档|电子表格)(?:文件)?(?:吗|么|呢)?", phrase)
+    return "documents" if match else None
+
+
+def available_actions(*, owner, voice, search, reviewed_memory):
+    actions = {}
+    if owner:
+        actions["documents"] = "发来表格或文档，然后在这个话题里追问。比如发一张 Excel 表，再问「帮我分析这个文档」。"
+        actions["reminders"] = "告诉我提醒的时间和事项，比如「明天下午三点提醒我喝水」。时间有歧义时，我会先和你确认。"
+        if voice:
+            actions["voice"] = "想听我的声音，可以说「给我发语音」，收到后点气泡播放。"
+    if search:
+        actions["search"] = "要查公开资料或天气，可以直接说「联网查上海今天的天气」。"
+    if reviewed_memory:
+        actions["memory"] = "想让我记住一项偏好，可以说「请记住……」。你确认记忆提案后，它才会写入长期记忆。"
+    actions["history"] = "要接着聊以前的话题，可以从「历史」打开那段对话。"
+    return actions

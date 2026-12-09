@@ -1,0 +1,124 @@
+"""Explicit voice replies in the owner's chat, synthesized with the selected local voice."""
+import asyncio
+import fcntl
+import io
+import json
+import os
+import re
+import secrets
+import wave
+from uuid import UUID
+
+from fastapi import HTTPException
+
+from .mobile_files import directory
+from .store import view
+
+_REQUEST = re.compile(
+    r"(?:Fairy[，,\s]*)?(?:你)?(?:可不可以|能不能|可以|能|请)?(?:给我|帮我)?"
+    r"(?:发(?:给我)?(?:一?[条段个])?语音(?:消息)?(?:给我)?|用语音(?:回[复答]我?|说))",
+    re.IGNORECASE,
+)
+_ANSWER = re.compile(
+    r"(?:Fairy[，,\s]*)?(?:你)?(?:可不可以|能不能|可以|能|请)?(?:帮我)?"
+    r"用语音(?:回答我?|回复我?|告诉我)[，,：:\s]*",
+    re.IGNORECASE | re.DOTALL,
+)
+VOICE_TIMEOUT_SECONDS = 90
+_GREETING = "你好，我是 Fairy。我在这里，很高兴和你聊天。"
+
+
+def voice_answer_question(text):
+    text = text.strip()
+    match = _ANSWER.match(text)
+    if not match:
+        return None
+    question = text[match.end():].strip()
+    if not question or re.fullmatch(r"(?:吗|么|吧|好吗|可以吗)?[，,：:\s。？！?!]*", question):
+        return None
+    return question
+
+
+def voice_reply_text(text):
+    text = text.strip()
+    if voice_answer_question(text) is not None:
+        return None
+    match = _REQUEST.match(text)
+    if not match:
+        return None
+    tail = text[match.end():].strip()
+    if re.fullmatch(r"(?:吗|么|吧|好吗|可以吗)?[？?。！!]*", tail):
+        return _GREETING
+    # Only speak supplied words after an explicit content marker.
+    if match.group().endswith("用语音说"):
+        words = tail.lstrip("：: ").strip()
+    else:
+        content = re.fullmatch(r"[，,\s]*(?:内容是|说一下|就说|说|[：:])[：:\s]*(.+)", tail, re.DOTALL)
+        words = content.group(1).strip() if content else ""
+    return words or None
+
+
+def _publish(file_root, name, audio):
+    if len(audio) > 8_000_000:
+        raise ValueError("oversized_voice")
+    with wave.open(io.BytesIO(audio)) as wav:
+        frames = wav.getnframes()
+        if frames < 1 or len(wav.readframes(frames)) != frames * wav.getnchannels() * wav.getsampwidth():
+            raise ValueError("incomplete_voice")
+    with directory(file_root, []) as fd:
+        staged = ".voice-" + secrets.token_hex(16)
+        handle = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(handle, "wb") as output:
+                output.write(audio)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.link(staged, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        finally:
+            os.unlink(staged, dir_fd=fd)
+
+
+def discard_chat_voice(file_root, media_ref):
+    if not re.fullmatch(r"Fairy-语音-[a-f0-9-]{36}\.wav", media_ref):
+        return
+    with directory(file_root, []) as fd:
+        try:
+            os.unlink(media_ref, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+
+
+async def render_voice_answer(answer, turn_id, voice, file_root):
+    if len(answer) > 8000:
+        return answer, {"voice_error": "voice_too_long"}
+    name = f"Fairy-语音-{UUID(turn_id)}.wav"
+    try:
+        async with asyncio.timeout(VOICE_TIMEOUT_SECONDS):
+            audio = await asyncio.to_thread(voice.speak, answer)
+        # A late result after timeout or cancellation must never publish a file.
+        _publish(file_root, name, audio)
+    except TimeoutError:
+        return answer, {"voice_error": "voice_timeout"}
+    except (HTTPException, OSError, ValueError, wave.Error, EOFError):
+        return answer, {"voice_error": "voice_unavailable"}
+    return answer, {"reply_type": "audio", "reply_media_ref": name}
+
+
+def attach_voice_receipt(service, finished, route):
+    """Attach audio only while the committed version of the answer is still visible."""
+    with service.db.tx() as session:
+        row = service.get(session, finished["id"], "turn")
+        current = view(row)
+        if row.status != "completed" or row.revision != finished["revision"] or not current.get("reply"):
+            return current
+        data = json.loads(row.payload)
+        data["model_route"] = {**(data.get("model_route") or {}), **route}
+        row.payload = json.dumps(data, ensure_ascii=False)
+        row.revision += 1
+        return view(row)
+
+
+async def chat_voice_reply(text, turn_id, voice, file_root):
+    words = voice_reply_text(text)
+    if words is None:
+        return None
+    return await render_voice_answer(words, turn_id, voice, file_root)

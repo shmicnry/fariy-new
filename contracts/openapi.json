@@ -8528,7 +8528,10 @@
         "properties": {
           "status": {
             "type": "string",
-            "const": "no_receipt",
+            "enum": [
+              "no_receipt",
+              "reminder_created"
+            ],
             "title": "Status"
           }
         },

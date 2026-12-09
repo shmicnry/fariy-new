@@ -14,14 +14,9 @@ from .service import fail
 from .store import Record, now
 
 
-def install_history(connection):
+def install_message_projection(connection):
     connection.execute(text("""
-        CREATE INDEX IF NOT EXISTS ix_turns_topic_time ON records
-            ((coalesce(payload::jsonb->>'session_id','legacy')), created_at, id)
-            WHERE scope = 'owner' AND kind = 'turn' AND status NOT IN ('deleted','invalidated')
-    """))
-    connection.execute(text("""
-        CREATE VIEW turn_message_projection AS
+        CREATE OR REPLACE VIEW turn_message_projection AS
         SELECT id || '-' || m.role AS msg_id, id AS turn_id,
             coalesce(p->>'session_id','legacy') AS session_id, m.role,
             m.type, m.content, m.media_ref, m.asr_text, m.created_at,
@@ -32,10 +27,20 @@ def install_history(connection):
         CROSS JOIN LATERAL (VALUES
             ('user', coalesce(p->>'media_type','text'), p->>'text',
              p->>'media_ref', p->>'asr_text', created_at),
-            ('assistant', 'text', p->>'reply', NULL, NULL, coalesce(p->>'finished_at',created_at))
+            ('assistant', coalesce(p#>>'{model_route,reply_type}','text'), p->>'reply',
+             p#>>'{model_route,reply_media_ref}', NULL, coalesce(p->>'finished_at',created_at))
         ) AS m(role,type,content,media_ref,asr_text,created_at)
         WHERE m.content IS NOT NULL AND NOT coalesce((p->'hidden_roles') @> jsonb_build_array(m.role), false)
     """))
+
+
+def install_history(connection):
+    connection.execute(text("""
+        CREATE INDEX IF NOT EXISTS ix_turns_topic_time ON records
+            ((coalesce(payload::jsonb->>'session_id','legacy')), created_at, id)
+            WHERE scope = 'owner' AND kind = 'turn' AND status NOT IN ('deleted','invalidated')
+    """))
+    install_message_projection(connection)
 
     # Materialize only the searchable/display fields. A legacy turn write, cancellation,
     # privacy invalidation, or worker update changes the projection in the same transaction.
@@ -270,6 +275,10 @@ def session_routes(service):
                 """
             query = f"""
                 SELECT page.*, r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
+                    CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{{model_route,voice_error}}' END AS voice_error,
+                    r.payload::jsonb->'reminder'->>'state' AS reminder_state,
+                    CASE WHEN coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
+                         THEN r.payload::jsonb->'reminder'->'options' END AS reminder_options,
                     (r.status IN ('failed','interrupted') AND r.payload::jsonb->>'routing'='local_only'
                      AND r.payload::jsonb->>'session_id' IS NOT NULL) AS retryable
                 FROM ({query}) page JOIN records r ON r.id=page.turn_id
@@ -318,7 +327,7 @@ def session_routes(service):
             row = service.get(s, message["turn_id"], "turn")
             data = json.loads(row.payload)
             if action == "asr_text":
-                if message["type"] != "audio":
+                if message["type"] != "audio" or message["role"] != "user":
                     fail(422,"audio_message_required")
                 data[action] = value
             else:
