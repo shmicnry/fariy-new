@@ -30,24 +30,11 @@ class CityForecasts:
                 answer = self.format(city, day, *cached[1:])
                 if answer:
                     return answer
-            async with asyncio.timeout(6), httpx.AsyncClient(
-                transport=self.transport, trust_env=False, timeout=4
-            ) as client:
-                found = await client.get("https://geocoding-api.open-meteo.com/v1/search",
-                                         params={"name": city, "language": "zh", "count": 5})
-                found.raise_for_status()
-                place = next((p for p in found.json().get("results", []) if
-                              p.get("name", "").removesuffix("市").casefold() == city.casefold()
-                              and p.get("feature_code", "").startswith(("PPL", "ADM"))), None)
-                if not place:
-                    return None
-                lat, lon = float(place["latitude"]), float(place["longitude"])
-                response = await client.get("https://api.open-meteo.com/v1/forecast", params={
-                    "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 3,
-                    "daily": "weather_code,temperature_2m_min,temperature_2m_max",
-                })
-                response.raise_for_status()
-                data = response.json()
+            async with asyncio.timeout(6):
+                forecast = await asyncio.to_thread(self.fetch, city)
+            if forecast is None:
+                return None
+            data, lat, lon = forecast
             answer = self.format(city, day, data, lat, lon)
             if answer:
                 self.cache.pop(city, None)
@@ -57,6 +44,24 @@ class CityForecasts:
             return answer
         except (TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, AttributeError):
             return None
+
+    def fetch(self, city):
+        with httpx.Client(transport=self.transport, trust_env=False, timeout=4) as client:
+            found = client.get("https://geocoding-api.open-meteo.com/v1/search",
+                                     params={"name": city, "language": "zh", "count": 5})
+            found.raise_for_status()
+            place = next((p for p in found.json().get("results", []) if
+                          p.get("name", "").removesuffix("市").casefold() == city.casefold()
+                          and p.get("feature_code", "").startswith(("PPL", "ADM"))), None)
+            if not place:
+                return None
+            lat, lon = float(place["latitude"]), float(place["longitude"])
+            response = client.get("https://api.open-meteo.com/v1/forecast", params={
+                "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 3,
+                "daily": "weather_code,temperature_2m_min,temperature_2m_max",
+            })
+            response.raise_for_status()
+            return response.json(), lat, lon
 
     @staticmethod
     def format(city, day, data, lat, lon):
