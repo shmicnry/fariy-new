@@ -45,6 +45,7 @@ from .evolution import EvolutionService, ExperimentInput
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
 from . import chat_search, web_search
+from .weather import CityForecasts
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
 from .duplex import DuplexRuntime, DuplexSession
@@ -373,6 +374,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     evolution = EvolutionService(db)
     voice = VoiceService()
     streams = MobileTurnStreams()
+    forecasts = CityForecasts(transport)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -446,7 +448,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     focus="核对余额的时效",
                 )
             if not metadata.get("media_ref") and metadata.get("media_type", "text") == "text":
-                found = await chat_search.chat_reply(text, metadata.get("session_id"), r["id"], db, router)
+                found = await chat_search.chat_reply(text, metadata.get("session_id"), r["id"], db, router, forecasts)
                 if found is not None:
                     reply, route = found
                     return service.finish_turn(r["id"], text=reply, metadata=route)

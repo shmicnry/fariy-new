@@ -236,7 +236,7 @@ docs/implementation/ v4.3 方案、P1 最新交付与运行证据
 
 ### 本机搜索、肖像和专属音色
 
-在已选数据根的 `integrations/searxng.port` 填本机 SearXNG 的回环端口（须启用 JSON 格式）。网页端在「世界模型 → 来源管理」提交联网搜索；对话工具提供直达入口。在 iPhone 对话里发送“帮我查上海今天天气”或“联网查 SwiftUI 文档”，Fairy 会通过 SearXNG 检索并显示网页摘要与来源链接。天气查询缺少城市时，Fairy 会在当前话题中询问城市。通用查询在本机提取公开关键词；历史对话、记忆和附件不会附在发往搜索引擎的请求中。
+在已选数据根的 `integrations/searxng.port` 填本机 SearXNG 的回环端口（须启用 JSON 格式）。网页端在「世界模型 → 来源管理」提交联网搜索；对话工具提供直达入口。在 iPhone 对话里发送“联网查 SwiftUI 文档”，Fairy 会在本机整理 SearXNG 的搜索结果，并附上支持回答的来源。“鄂尔多斯的天气”和“帮我查上海今天天气”等城市天气问题使用 Open-Meteo 的地名及逐日预报接口，仅查询公开城市和城市坐标，按当地日期给出状况和气温范围。天气查询缺少城市时，Fairy 会在当前话题中询问城市。通用查询在本机提取公开关键词；历史对话、记忆和附件不会附在发往搜索引擎的请求中。
 
 将原肖像放入 `identity/avatar/portrait.png`。参考录音和逐字稿位于 `identity/voice/reference.wav` 和 `reference.txt`，Qwen3-TTS MLX Base 权重放入 `models/fairy-tts`，包含 MLX Audio 的本机 Python 环境位于 `models/mlx-env`。这些私有资源由所选数据根承载。配置参考音后，语音服务使用可复用的本机模型进程；资源缺失会返回具体错误。未配置参考音的安装可以使用原有 macOS 系统语音。
 

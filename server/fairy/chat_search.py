@@ -2,6 +2,7 @@
 import json
 import re
 import unicodedata
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from sqlalchemy import select, text as sql
@@ -14,7 +15,7 @@ from .store import Record
 CITIES = frozenset("""
 北京 上海 天津 重庆 广州 深圳 成都 杭州 武汉 南京 苏州 西安 长沙 郑州 青岛 宁波 东莞
 无锡 佛山 合肥 福州 厦门 济南 大连 沈阳 长春 哈尔滨 石家庄 太原 南昌 昆明 贵阳 南宁
-海口 三亚 兰州 西宁 银川 拉萨 乌鲁木齐 呼和浩特 珠海 香港 澳门 台北 东京 首尔 新加坡
+海口 三亚 兰州 西宁 银川 拉萨 乌鲁木齐 呼和浩特 鄂尔多斯 珠海 香港 澳门 台北 东京 首尔 新加坡
 伦敦 巴黎 纽约 洛杉矶 悉尼 柏林 多伦多 温哥华
 """.split())
 COMMAND = re.compile(
@@ -48,46 +49,54 @@ def previous_weather_day(db, session_id, turn_id):
     return None
 
 
-async def chat_reply(message, session_id, turn_id, db, router):
+async def chat_reply(message, session_id, turn_id, db, router, forecasts):
     phrase = unicodedata.normalize("NFKC", message).strip().rstrip("。?？!！").strip()
     city = phrase.removesuffix("市")
     command = COMMAND.match(phrase)
+    subject = phrase[command.end():].strip() if command else phrase
+    weather = WEATHER_DAY_FIRST.fullmatch(subject) or WEATHER.fullmatch(subject)
+    if (command or weather) and re.search(r"(?:不要|不用|禁止|勿|别|不允许|不).{0,4}(?:联网|上网|搜索|外传|发给)", phrase):
+        return "好的，这次查询会留在本机。", {}
+    configured = web_search.search_url() if command or weather else None
+    if weather and configured and not PRIVATE.search(subject):
+        place, day = weather["city"] or "", weather["day"] or "今天"
+        if place in ("今天", "今日", "明天", "后天"):
+            day, place = place, ""
+        if not place:
+            return "你想查哪个城市的天气？", {"weather_day": day}
+        if place in CITIES or await router.public_search_keywords(place, city_only=True) == place:
+            return await weather_reply(place, day, forecasts, router)
     if not command:
         if not re.fullmatch(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z -]{1,24}", city) or PRIVATE.search(city):
             return None
         day = previous_weather_day(db, session_id, turn_id)
         if day and (city in CITIES or await router.public_search_keywords(city, city_only=True) == city):
-            return await search_reply(f"{city} {day} 天气", router.transport)
+            return await weather_reply(city, day, forecasts, router)
         return None
-    subject = phrase[command.end():].strip()
-    if re.search(r"(?:不要|不用|禁止|勿|别|不允许).{0,4}(?:联网|上网|搜索|外传|发给)", subject):
-        return "好的，这次查询会留在本机。", {}
     if not command["web"] and any(word in subject for word in ("记忆", "资料库", "聊天记录", "历史对话", "我的文件")):
         return None
-    if not web_search.search_url() and not command["web"]:
+    if not configured and not command["web"]:
         return None
     if not subject or len(subject) > 120 or PRIVATE.search(subject) or re.search(r"[，,。；;!?！？]", subject):
         return CLARIFY, {}
-    weather = WEATHER_DAY_FIRST.fullmatch(subject) or WEATHER.fullmatch(subject)
-    if weather:
-        city, day = weather["city"] or "", weather["day"] or "今天"
-        if city in ("今天", "今日", "明天", "后天"):
-            day, city = city, ""
-        if not city:
-            return "你想查哪个城市的天气？", {"weather_day": day}
-        if city in CITIES:
-            return await search_reply(f"{city} {day} 天气", router.transport)
-    if not web_search.search_url():
+    if not configured:
         return "这台 Fairy 尚未配置联网搜索服务。", {}
     keywords = await router.public_search_keywords(subject)
     if not keywords:
         return CLARIFY, {}
-    return await search_reply(keywords, router.transport)
+    return await search_reply(keywords, router)
 
 
-async def search_reply(keywords, transport):
+async def weather_reply(city, day, forecasts, router):
+    answer = await forecasts.reply(city, day)
+    if answer:
+        return answer, {"provider": "open-meteo"}
+    return await search_reply(f"{city} {day} 天气", router, weather=True)
+
+
+async def search_reply(keywords, router, weather=False):
     try:
-        response = await web_search.search(keywords, transport)
+        response = await web_search.search(keywords, router.transport)
     except HTTPException as exc:
         if exc.status_code != 503:
             raise
@@ -96,11 +105,20 @@ async def search_reply(keywords, transport):
     if not hits:
         reply = "搜索引擎暂未返回可用网页。"
     else:
-        lines = [f"「{keywords}」的公开网页搜索结果："]
-        for hit in hits:
-            snippet = " ".join(hit["snippet"].split())[:240]
-            lines.append("\n".join(filter(None, (hit["title"], snippet, hit["url"]))))
-        reply = "\n\n".join(lines)
+        if weather:
+            reply = f"暂时未能核实{keywords}的预报数据。可查看最新预报："
+            used = [0]
+        else:
+            summary = await router.summarize_search(keywords, hits)
+            if summary:
+                reply, used = summary
+            else:
+                reply, used = "目前的网页摘要不足以给出可靠结论。可查看这个来源：", [0]
+        links = []
+        for i in used:
+            url = hits[i]["url"].replace("(", "%28").replace(")", "%29").replace(" ", "%20")
+            links.append(f"[{urlsplit(url).hostname}]({url})")
+        reply += "\n\n来源：" + " · ".join(links)
     if response["partial"]:
         reply += "\n\n部分搜索引擎暂未响应。"
     return reply, {"provider": "searxng", "result_count": len(hits)}

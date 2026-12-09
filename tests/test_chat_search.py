@@ -12,7 +12,12 @@ def test_explicit_web_chat_is_query_only_and_replayable(tmp_path, monkeypatch):
     sent = []
 
     def upstream(request):
+        if request.url.host == "geocoding-api.open-meteo.com":
+            return httpx.Response(503)
         if request.url.path == "/api/chat":
+            if "answer" in json.loads(request.content)["format"]["properties"]:
+                return httpx.Response(200, json={"message": {"content": json.dumps(
+                    {"answer": "整理后的回答。", "sources": [1]})}})
             return httpx.Response(200, json={"message": {"content": json.dumps(
                 {"keywords": ["SwiftUI", "文档"], "public": True}
             )}})
@@ -38,7 +43,8 @@ def test_explicit_web_chat_is_query_only_and_replayable(tmp_path, monkeypatch):
         assert first["status"] == "completed" and "https://example.org/result" in first["reply"]
         assert send("上海", "b")["id"] == first["id"]
         send("帮我查上海今天天气", "c")
-        send("请联网查一下 SwiftUI 文档", "d")
+        result = send("请联网查一下 SwiftUI 文档", "d")
+        assert result["reply"].startswith("整理后的回答。") and "公开摘要" not in result["reply"]
         assert sent == ["上海 今天 天气", "上海 今天 天气", "SwiftUI 文档"]
         private = send("帮我上网搜索我的账号 alice@example.com", "e")
         assert private["status"] == "completed" and len(sent) == 3
@@ -49,6 +55,8 @@ def test_unsafe_terms_and_lookup_failures_do_not_escape_as_model_answers(tmp_pat
     sent = []
 
     def upstream(req):
+        if req.url.host == "geocoding-api.open-meteo.com":
+            return httpx.Response(503)
         if req.url.path == "/api/chat":
             return httpx.Response(200, json={"message": {"content": json.dumps(
                 {"public": True, "keywords": ["不在提问中的关键词"]}
@@ -58,9 +66,47 @@ def test_unsafe_terms_and_lookup_failures_do_not_escape_as_model_answers(tmp_pat
 
     with TestClient(create_app(postgres_url(tmp_path), token="t", transport=httpx.MockTransport(upstream))) as c:
         c.headers["Authorization"] = "Bearer t"
-        for n, text in enumerate(["帮我上网搜公开资料但不要联网", "请联网搜索某个研究主题",
+        for n, text in enumerate(["不要联网查上海天气", "帮我上网搜公开资料但不要联网", "请联网搜索某个研究主题",
                                   "联网查询联系电话13800000000", "帮我查上海今天天气"]):
             turn = c.post("/v2/turns", json={"text": text}, headers={"Idempotency-Key": str(n)}).json()
             assert turn["status"] == "completed" and turn["reply"]
+            if "不要联网" in text:
+                assert "留在本机" in turn["reply"]
         assert "暂时不可用" in turn["reply"]
         assert sent == ["上海 今天 天气"]
+
+
+def test_weather_questions_return_dated_forecast_without_command(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    monkeypatch.setenv("FAIRY_SEARXNG_PORT", "8081")
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    requests = []
+
+    def upstream(req):
+        requests.append(req.url.host)
+        if req.url.host == "geocoding-api.open-meteo.com":
+            city = req.url.params["name"]
+            return httpx.Response(200, json={"results": [{"name": city + "市", "feature_code": "PPLA",
+                "latitude": 39.6, "longitude": 109.8, "timezone": "Asia/Shanghai"}]})
+        if req.url.host == "api.open-meteo.com":
+            return httpx.Response(200, json={"timezone": "Asia/Shanghai", "daily": {
+                "time": [today.isoformat(), (today + timedelta(days=1)).isoformat()],
+                "weather_code": [2, 71], "temperature_2m_min": [-8, -10], "temperature_2m_max": [1, -2]}})
+        return httpx.Response(503)
+
+    with TestClient(create_app(postgres_url(tmp_path), token="t", transport=httpx.MockTransport(upstream))) as c:
+        c.headers["Authorization"] = "Bearer t"
+        for key, question, required in [("s", "帮我查上海今天天气", "多云"), ("e", "鄂尔多斯的天气", "多云"),
+                                         ("m", "鄂尔多斯明天天气", "雪")]:
+            turn = c.post("/v2/turns", json={"text": question}, headers={"Idempotency-Key": key}).json()
+            assert required in (turn["reply"] or "") and "°C" in turn["reply"]
+            assert "公开网页搜索结果" not in turn["reply"]
+        assert requests.count("api.open-meteo.com") == 2
+
+
+def test_stale_forecast_is_never_presented_as_today():
+    from fairy.weather import CityForecasts
+    old = {"timezone": "Asia/Shanghai", "daily": {"time": ["2020-01-01"],
+           "weather_code": [0], "temperature_2m_min": [1], "temperature_2m_max": [2]}}
+    assert CityForecasts.format("上海", "今天", old, 31, 121) is None
