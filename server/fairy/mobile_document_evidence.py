@@ -26,6 +26,13 @@ CONTINUATION = re.compile(
     r"[呢吗？?！!。\s]*", re.I)
 
 
+# A valid model envelope can still contain an unfinished answer to a document question.
+MISSING_VALUE = re.compile(
+    r"(?:截止(?:时间|日期)?|提交(?:时间|日期)|交付(?:时间|日期)|最后期限|负责人|责任人|行动项|结论|结果|要点)"
+    r"(?:应为|分别为|是|为|如下|包括)[：:，,。.!！\s]*$"
+    r"|\b(?:the deadline|the due date|the assignee|the owner|action items?) (?:is|are|include)[.:\s]*$", re.I)
+
+
 def passages(result):
     source = result["text"]
     ocr = set(result.get("pdf_ocr_pages", ()))

@@ -160,3 +160,21 @@ def test_reupload_at_same_path_does_not_reactivate_original_reference(tmp_path, 
     reply = ask("提取行动项")
     assert document in reply["reply"]
     assert reply["model_route"]["attachment_source_turn_id"] == new["id"] != original["id"]
+
+
+def test_completed_model_reply_missing_deadline_uses_cited_passage(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAIRY_FILES_ROOT", str(tmp_path / "files"))
+    monkeypatch.setenv("FAIRY_OLLAMA_MODEL", "test-local")
+    def local(request):
+        answer = {"reply": "根据《会议.txt》第 2 行，截止时间为", "outcome": "answered", "escalation_reason": "none"}
+        return httpx.Response(200, json={"done": True, "message": {"content": json.dumps(answer)}})
+
+    with TestClient(create_app(postgres_url(), token="owner", transport=httpx.MockTransport(local)),
+                    headers={"Authorization": "Bearer owner"}) as client:
+        client.put("/v2/files/content", params={"path": "会议.txt"},
+                   content="演示会议纪要。\n由林青负责复核预算，周五前提交结果。".encode()).raise_for_status()
+        response = client.post("/v2/turns/stream", headers={"Idempotency-Key": str(uuid4())},
+                               json={"text": "何时截止？", "media_type": "file", "media_ref": "会议.txt"})
+        turn = json.loads(response.text.splitlines()[-1])["turn"]
+        assert turn["status"] == "completed"
+        assert "周五" in turn["reply"] and "第 2 行" in turn["reply"]

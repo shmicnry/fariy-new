@@ -19,6 +19,7 @@ from sqlalchemy.dialects.postgresql import JSON
 
 from .store import Record, now
 from .identity import ground_personal_answer
+from .mobile_document_evidence import MISSING_VALUE
 from .mobile_attachments import direct_attachment_reply
 from .mobile_stream import TURN_DEADLINE_SECONDS, ollama_stream
 from .web_search import search_url
@@ -574,6 +575,9 @@ class ModelRouter:
                 if data.get("done") is not True or data.get("done_reason") == "length":
                     raise ValueError()
                 answer = LocalAnswer.model_validate_json(data["message"]["content"])
+                if ((context.get("attachment") or {}).get("format") == "document"
+                        and MISSING_VALUE.search(answer.reply)):
+                    raise ValueError("incomplete_document_answer")
             except (KeyError, TypeError, ValueError, ValidationError, AttributeError):
                 raise ModelError("invalid_response")
             self.settle(
