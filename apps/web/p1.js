@@ -1126,6 +1126,11 @@ export async function renderConversation(ui) {
 }
 
 // SSE uses the same session as the API and resumes from the last event cursor.
+export function resumeEventCursor(saved, head) {
+    const cursor = Number(saved);
+    return Number.isSafeInteger(cursor) && cursor > 0 ? Math.min(cursor, head) : head;
+}
+
 export function watchEvents(onEvent, onConnection, initialCursor = 0) {
     const abort = new AbortController();
     let cursor = Math.max(0, Number(initialCursor) || 0);
@@ -1174,7 +1179,7 @@ export function watchEvents(onEvent, onConnection, initialCursor = 0) {
                         const data = frame.split('\n').find(x => x.startsWith('data: '));
                         if (data) {
                             const event = JSON.parse(data.slice(6));
-                            if (['device.revoked', 'session.expired'].includes(event.type)) {
+                            if (event.type === 'session.expired' || (event.type === 'device.revoked' && event.seq == null)) {
                                 onEvent(event);
                                 stopped = true;
                                 abort.abort();

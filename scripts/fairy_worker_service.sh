@@ -16,11 +16,6 @@ dry_run="${FAIRY_LAUNCHD_DRY_RUN:-0}"
 source_python="${FAIRY_PYTHON:-$repo_root/.venv/bin/python}"
 installed_python="$runtime/.venv/bin/python"
 
-if [ ! -x "$source_python" ]; then
-    printf '%s\n' "Python environment not found: $source_python" >&2
-    exit 1
-fi
-
 sync_runtime() {
     mkdir -p "$runtime" "$state_dir"
     helper_binary="$repo_root/apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge"
@@ -96,6 +91,10 @@ bootstrap() {
 
 case "$command_name" in
     install)
+        if [ ! -x "$source_python" ]; then
+            printf '%s\n' "Python environment not found: $source_python" >&2
+            exit 1
+        fi
         if [ "$dry_run" != "1" ]; then
             launchctl bootout "$domain/$label" >/dev/null 2>&1 || true
             sync_runtime

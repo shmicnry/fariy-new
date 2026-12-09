@@ -26,5 +26,6 @@ jobs:
         with: {python-version: '3.12'}
       - run: pip install -r requirements.lock
       - run: pip install -e '.[test]'
+      - run: node --test tests/test_web_*.cjs
       - run: pytest -q
       - run: python scripts/export_contract.py

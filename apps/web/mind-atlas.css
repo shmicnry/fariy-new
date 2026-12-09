@@ -83,6 +83,7 @@ main[data-route="mind"]:has(#mind-section-0:not([hidden])) > .workspace-header {
     .atlas-expanded .atlas-viewport{flex:auto;}
     .atlas-expanded .atlas-viewport:not(.is-list){height:60dvh;}
     .mind-atlas :is(button,summary,input,select){min-height:44px}
+    .atlas-zoom button{min-width:44px}
     .mind-atlas .atlas-tools input{font-size:16px}
 }
 

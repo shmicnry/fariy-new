@@ -21,6 +21,7 @@ import {
     renderConversation,
     clearConversationDraft,
     explain,
+    resumeEventCursor,
     watchEvents
 } from './p1.js';
 import {
@@ -1488,10 +1489,7 @@ async function startSession() {
     document.body.classList.add('connected');
     document.body.classList.remove('offline');
     if (stopEvents) stopEvents();
-    const storedCursor = Number(readPreference(eventCursorKey) || '0');
-    const initialCursor = Number.isFinite(storedCursor) && storedCursor > 0
-        ? storedCursor
-        : head.seq || 0;
+    const initialCursor = resumeEventCursor(readPreference(eventCursorKey), head.seq || 0);
     savePreference(eventCursorKey, String(initialCursor));
     stopEvents = watchEvents(event => {
         if (!connected || session !== reminderSession) return;
@@ -1521,7 +1519,9 @@ async function startSession() {
         if (currentRoute === 'mind' && meta?.routes.includes('mind')) {
             clearTimeout(eventRefresh);
             eventRefresh = setTimeout(() => {
-                if (location.hash === '#mind') run(renderPreservingScroll);
+                if (location.hash !== '#mind') return;
+                if (document.querySelector('dialog[open]')) showSyncNotice(event, meta);
+                else run(renderPreservingScroll);
             }, 120);
             return;
         }

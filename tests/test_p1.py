@@ -672,6 +672,31 @@ def test_recovery_marks_expired_dispatch_unknown_without_retry(factory):
     assert len(svc.list("model_invocation")) == 1
 
 
+@pytest.mark.parametrize("phase", ["before_reserve", "after_settle", "active", "fresh"])
+def test_recover_pending_chat_across_dispatch_boundaries(factory, phase):
+    from datetime import datetime, timezone, timedelta
+
+    app, _ = factory()
+    svc = app.state.service
+    router = app.state.router
+    turn = svc.start_turn("恢复检查", "orphan-recovery")
+    if phase in ("after_settle", "active"):
+        invocation = router.reserve(turn["id"], "local", app.state.model_settings.runtime(), {}, "primary")
+        if phase == "after_settle":
+            router.settle(invocation, "completed")
+    if phase != "fresh":
+        with app.state.db.tx() as s:
+            s.get(Record, turn["id"]).created_at = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+
+    router.recover_stale()
+    current = next(row for row in svc.list("turn") if row["id"] == turn["id"])
+    if phase in ("active", "fresh"):
+        assert current["status"] == "pending"
+    else:
+        assert current["status"] == "failed" and current["error"] == "inference_outcome_unknown"
+        assert svc.start_turn("新消息", "after-recovery")["status"] == "pending"
+
+
 def test_worker_cycle_recovers_expired_dispatch_without_api_restart(factory, tmp_path):
     from datetime import datetime, timezone, timedelta
 

@@ -1,6 +1,7 @@
 """Durable extractive study worker with heartbeat, locking, and crash backoff."""
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -66,6 +67,18 @@ class WorkerLock:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Serialize stale-file recovery and PID publication on a stable inode.
+        directory_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("worker_already_running") from None
+            return self._claim_pid_file()
+        finally:
+            os.close(directory_fd)
+
+    def _claim_pid_file(self):
         for _ in range(2):
             try:
                 descriptor = os.open(

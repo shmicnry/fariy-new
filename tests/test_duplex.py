@@ -119,6 +119,17 @@ def test_split_sentences_and_wav():
 
 # ---------- WebSocket auth ----------
 
+def test_ws_accepts_private_client_on_configured_lan_host(factory, monkeypatch):
+    monkeypatch.setenv("FAIRY_ALLOW_LAN", "1")
+    monkeypatch.setenv("FAIRY_ALLOWED_HOSTS", "fairy.example")
+    app, _ = factory()
+    with TestClient(app, client=("192.168.1.24", 40000)) as client:
+        with client.websocket_connect("wss://fairy.example/ws/v1/chat",
+                                      headers={"origin": "https://fairy.example"}) as ws:
+            ws.send_json({"type": "auth", "token": "test"})
+            assert ws.receive_json()["type"] == "ready"
+
+
 def test_ws_rejects_wrong_token(factory):
     _, c = factory()
     with c:

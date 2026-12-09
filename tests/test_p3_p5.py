@@ -809,9 +809,8 @@ def test_pwa_shell_is_served_and_does_not_cache_api(env):
     worker = client.get("/service-worker.js")
     assert worker.status_code == 200
     assert worker.headers["service-worker-allowed"] == "/"
-    assert "url.pathname.startsWith('/v2/')" in worker.text
+    assert "!SHELL.includes(url.pathname)" in worker.text
     assert "response.ok" in worker.text
-    assert "event.request.mode === 'navigate'" in worker.text
     assert re.search(r"fairy-shell-v\d+", worker.text)
 
     shell = client.get("/").text

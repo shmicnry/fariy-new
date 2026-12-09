@@ -310,3 +310,8 @@ main[data-route="world"] .explorer-inspector > blockquote.source-excerpt,
 .download-file strong { overflow-wrap:anywhere; }
 .download-file small { flex:none; }
 main[data-route="cards"] .card-workspace { grid-template-columns:minmax(0,1fr); }
+
+@media (max-width: 780px) {
+    main[data-route="models"] .model-save-actions button,
+    .workspace-view .template-list > .flow-choice { min-height: 44px; }
+}

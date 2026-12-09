@@ -19,7 +19,7 @@ from sqlalchemy.dialects.postgresql import JSON
 
 from .store import Record, now
 from .identity import ground_personal_answer
-from .mobile_stream import ollama_stream
+from .mobile_stream import TURN_DEADLINE_SECONDS, ollama_stream
 from .web_search import search_url
 from .model_settings import TASKS, classify_task, resolve_route
 
@@ -98,32 +98,26 @@ class Result:
 def recover_stale_invocations(db, service):
     """Expired dispatches are unknown, never automatically replayed after a crash."""
     recovered = []
+    current_time = datetime.now(timezone.utc)
+    # Allow the entire turn budget, including retrieval and optional cloud fallback.
+    cutoff = (current_time - timedelta(seconds=TURN_DEADLINE_SECONDS + 60)).isoformat()
     with db.tx() as s:
-        for row in service.rows(s, "model_invocation"):
-            if row.status != "started":
-                continue
+        active_parents = set()
+        expired_parents = set()
+        started = select(Record).where(
+            Record.scope == "owner", Record.kind == "model_invocation", Record.status == "started"
+        )
+        for row in s.scalars(started):
             data = json.loads(row.payload)
             deadline = data.get("deadline_at")
-            if not deadline or datetime.fromisoformat(deadline) > datetime.now(
-                timezone.utc
-            ):
+            if not deadline or datetime.fromisoformat(deadline) > current_time:
+                active_parents.add(data["turn_id"])
                 continue
             row.status = "unknown"
             row.revision += 1
-            data.update(
-                error="process_interrupted_outcome_unknown", finished_at=now()
-            )
+            data.update(error="process_interrupted_outcome_unknown", finished_at=now())
             row.payload = json.dumps(data)
-            turn = s.get(Record, data["turn_id"])
-            if turn and turn.status == "pending":
-                turn.status = "failed"
-                turn.revision += 1
-                payload = json.loads(turn.payload)
-                if turn.kind == "assessment_attempt":
-                    payload.update(error="inference_outcome_unknown")
-                else:
-                    payload.update(reply=None, error="inference_outcome_unknown")
-                turn.payload = json.dumps(payload)
+            expired_parents.add(data["turn_id"])
             recovered.append(row.id)
             db.emit(
                 s,
@@ -131,6 +125,22 @@ def recover_stale_invocations(db, service):
                 "model.recovered_unknown",
                 {"invocation_id": row.id, "turn_id": data["turn_id"]},
             )
+        stale_chats = select(Record.id).where(
+            Record.scope == "owner", Record.kind == "turn",
+            Record.status == "pending", Record.created_at < cutoff,
+        )
+        for parent_id in (expired_parents | set(s.scalars(stale_chats))) - active_parents:
+            turn = s.get(Record, parent_id)
+            if not turn or turn.status != "pending":
+                continue
+            turn.status = "failed"
+            turn.revision += 1
+            payload = json.loads(turn.payload)
+            payload.update(error="inference_outcome_unknown", finished_at=now())
+            if turn.kind == "turn":
+                payload["reply"] = None
+                db.emit(s, "owner", "turn.failed", {"turn_id": turn.id, "action_executed": False})
+            turn.payload = json.dumps(payload)
     return recovered
 
 

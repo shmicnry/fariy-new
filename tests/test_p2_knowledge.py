@@ -271,6 +271,55 @@ def test_web_source_refresh_failure_keeps_current_source(env):
     assert len(current) == 1 and current[0]["id"] == source["id"]
 
 
+@pytest.mark.parametrize("collected", ["当前正文。", "更新后的正文。"])
+def test_review_during_source_refresh_preserves_review_and_queue(env, collected):
+    _, _, service = env
+    imported = service.link("https://example.com/guide", "指南", "import", lambda _: "当前正文。")
+    source_id = imported["material_id"]
+
+    def collect(_):
+        service.source_review(source_id, 1, "disputed", "需要复核", None)
+        return collected
+
+    result = service.refresh_source(source_id, 1, "refresh", collect)
+    assert result["status"] == "failed"
+    assert [row["id"] for row in service.list("material")] == [source_id]
+    assert [row["id"] for row in service.list("course")] == [imported["course_id"]]
+    assert [row["status"] for row in service.list("job")] == ["blocked"]
+    assert service.list("material")[0]["quality"]["rating"] == "disputed"
+
+
+def test_withdrawn_link_import_stays_withdrawn_after_collection(env):
+    _, _, service = env
+
+    def collect(_):
+        pending, = service.list("link_import")
+        service.invalidate(pending["id"], pending["revision"])
+        return "网页正文。"
+
+    result = service.link("https://example.com/guide", "指南", "withdraw", collect)
+    assert result["status"] == "deleted"
+    assert service.list("material") == service.list("course") == service.list("job") == []
+
+
+def test_failed_schedule_move_rolls_back_source_replacement(env, monkeypatch):
+    _, _, service = env
+    imported = service.link("https://example.com/guide", "指南", "import", lambda _: "原文")
+
+    def unavailable(*_):
+        raise RuntimeError("schedule unavailable")
+
+    monkeypatch.setattr(service, "_move_refresh_schedule", unavailable)
+    result = service.refresh_source(imported["material_id"], 1, "refresh", lambda _: "更新")
+    assert result["status"] == "failed"
+    assert result["error"] == "source_refresh_apply_failed"
+    assert [row["id"] for row in service.list("material")] == [imported["material_id"]]
+    assert [row["id"] for row in service.list("course")] == [imported["course_id"]]
+    assert len(service.list("job")) == 1
+    replay = service.refresh_source(imported["material_id"], 1, "refresh", unavailable)
+    assert replay == result
+
+
 def make_schedule_due(app, source_id):
     schedule = next(
         item

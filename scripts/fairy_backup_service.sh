@@ -16,11 +16,6 @@ log_dir="${FAIRY_LOG_DIR:-$HOME/Library/Logs/Fairy}"
 python_path="$runtime/.venv/bin/python"
 dry_run="${FAIRY_LAUNCHD_DRY_RUN:-0}"
 
-if [ ! -x "$python_path" ]; then
-    printf '%s\n' "Install the Fairy worker runtime first: scripts/fairy_worker_service.sh install" >&2
-    exit 1
-fi
-
 write_wrapper() {
     mkdir -p "$backup_dir" "$log_dir"
     cat >"$wrapper" <<EOF
@@ -61,6 +56,10 @@ PY
 
 case "$command_name" in
     install)
+        if [ ! -x "$python_path" ]; then
+            printf '%s\n' "Install the Fairy worker runtime first: scripts/fairy_worker_service.sh install" >&2
+            exit 1
+        fi
         write_wrapper
         write_plist
         if [ "$dry_run" = "1" ]; then

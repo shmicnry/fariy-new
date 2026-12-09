@@ -506,17 +506,18 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             status_code=422,
         )
 
+    local_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
+
+    def lan_hosts():
+        if os.getenv("FAIRY_ALLOW_LAN") != "1":
+            return set()
+        return {item.strip().casefold() for item in os.getenv("FAIRY_ALLOWED_HOSTS", "").split(",")
+                if item.strip()}
+
     @app.middleware("http")
     async def local_boundary(request, call_next):
         host = request.url.hostname
-        trusted_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
-        if os.getenv("FAIRY_ALLOW_LAN") == "1":
-            trusted_hosts.update(
-                item.strip().casefold()
-                for item in os.getenv("FAIRY_ALLOWED_HOSTS", "").split(",")
-                if item.strip()
-            )
-        if (host or "").casefold() not in trusted_hosts:
+        if (host or "").casefold() not in local_hosts | lan_hosts():
             return JSONResponse({"detail": "loopback_host_required"}, status_code=421)
         origin = request.headers.get("origin")
         if origin and not matching_origin(origin, host, request.url.port, request.url.scheme):
@@ -1514,15 +1515,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @app.websocket("/v2/duplex/ws")
     async def duplex_ws(websocket: WebSocket):
         await websocket.accept()
-        trusted = {"127.0.0.1", "localhost", "::1", "testclient", "testserver"}
-        if os.getenv("FAIRY_ALLOW_LAN") == "1":
-            trusted.update(
-                item.strip().casefold()
-                for item in os.getenv("FAIRY_ALLOWED_HOSTS", "").split(",")
-                if item.strip()
-            )
+        host = (websocket.url.hostname or "").casefold()
         client_host = (websocket.client.host if websocket.client else "").casefold()
-        if client_host not in trusted:
+        if host not in lan_hosts() and (host not in local_hosts or client_host not in local_hosts | {"testclient"}):
             await websocket.close(code=4421)
             return
         origin = websocket.headers.get("origin")

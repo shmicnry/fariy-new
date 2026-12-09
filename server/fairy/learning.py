@@ -62,41 +62,33 @@ class LearningService(Service):
                 else "document_extraction_failed"
             )
             fail(422, code)
-        # No file names or file content become executable paths or instructions.
-        result = self.material(
-            filename,
-            text,
-            key,
-            request_body={
-                "op": "file.ingest",
-                "filename": filename,
-                "content_base64": encoded,
-            },
-        )
+        body = {"op": "file.ingest", "filename": filename, "content_base64": encoded}
+        sha256 = hashlib.sha256(raw).hexdigest()
         with self.db.tx() as s:
-            source = self.get(s, result["material"]["id"], "material")
+            cached = self.replay(s, key, body)
+            if cached is None:
+                source, course = self._queue_material(s, filename, text)
+            else:
+                source = self.get(s, cached["material"]["id"], "material")
+                course = self.get(s, cached["course"]["id"], "course")
             if source.status == "active":
                 d = json.loads(source.payload)
                 if "extraction" not in d:
                     d.update(
-                        file_sha256=hashlib.sha256(raw).hexdigest(),
+                        file_sha256=sha256,
                         file_format=PurePath(filename).suffix.lower(),
                         extraction={k: v for k, v in extraction.items() if k != "text"},
                     )
                     source.payload = json.dumps(d)
-            result["material"] = view(source)
-            course = self.get(s, result["course"]["id"], "course")
             d = json.loads(course.payload)
             if course.status == "active" and not d.get("practice_required"):
                 d["practice_required"] = True
                 course.payload = json.dumps(d)
                 course.revision += 1
-            result["course"] = view(course)
-        return dict(
-            result,
-            file_sha256=hashlib.sha256(raw).hexdigest(),
-            chunk_count=len(chunks(text)),
-        )
+            result = {"material": view(source), "course": view(course)}
+            if cached is None:
+                self.remember_result(s, key, body, result)
+        return dict(result, file_sha256=sha256, chunk_count=len(chunks(text)))
 
     def practice(self, course_id, revision, answer, evidence, key):
         with self.db.tx() as s:

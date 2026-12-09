@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,39 @@ from fairy.maintenance import (
 )
 from fairy.service import Service
 from fairy.store import Store
-from fairy.worker import tick
+from fairy.worker import WorkerLock, tick
 from tests.db import postgres_database, postgres_url
+
+
+def test_second_worker_cannot_claim_pid_file_during_startup(tmp_path, monkeypatch):
+    import os
+    from threading import Event
+
+    created, resume = Event(), Event()
+    real_open = os.open
+
+    def pause_first_pid_write(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == tmp_path / "worker.pid" and not created.is_set():
+            created.set()
+            assert resume.wait(5)
+        return fd
+
+    def start_worker():
+        with WorkerLock(tmp_path):
+            assert (tmp_path / "worker.pid").read_text() == str(os.getpid())
+
+    monkeypatch.setattr(os, "open", pause_first_pid_write)
+    with ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(start_worker)
+        try:
+            assert created.wait(5)
+            with pytest.raises(RuntimeError, match="worker_already_running"):
+                with WorkerLock(tmp_path):
+                    pass
+        finally:
+            resume.set()
+        worker.result()
 
 
 def test_concurrent_bootstrap_and_migration(tmp_path):
@@ -113,6 +145,26 @@ def upload(client, text_value="第一段。" * 1000, key="upload", filename="知
         },
         headers={"Idempotency-Key": key},
     )
+
+
+def test_worker_sees_file_locations_when_job_first_becomes_visible(tmp_path, monkeypatch):
+    app, web = client(tmp_path)
+    db = app.state.db
+    worker_db = Store(db.engine.url.render_as_string(hide_password=False))
+    transaction = db.tx
+
+    @contextmanager
+    def tick_after_commit(*args):
+        with transaction(*args) as session:
+            yield session
+        tick(worker_db)
+
+    monkeypatch.setattr(db, "tx", tick_after_commit)
+    response = upload(web, text_value="文档正文")
+    response.raise_for_status()
+    course_id = response.json()["course"]["id"]
+    chunk, = web.get(f"/v2/learning/courses/{course_id}/chunks").json()
+    assert chunk["locations"] == [{"label": "text", "start": 0, "end": 4}]
 
 
 def test_file_chunks_restart_practice_and_delete(tmp_path):

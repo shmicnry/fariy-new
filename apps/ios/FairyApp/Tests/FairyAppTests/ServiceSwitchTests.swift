@@ -16,7 +16,11 @@ private final class SwitchFixture: URLProtocol {
             switch url.path {
             case "/v2/capabilities", "/auth/login": payload = "{}"
             case "/v2/turns":
-                payload = first ? #"[{"id":"old","text":"first host","status":"completed"}]"# : "[]"
+                if self.request.httpMethod == "POST" {
+                    payload = #"{"id":"new","text":"message","status":"completed"}"#
+                } else {
+                    payload = first ? #"[{"id":"old","text":"first host","status":"completed"}]"# : "[]"
+                }
             case "/v2/approvals":
                 if first { payload = #"[{"id":"old","text":"private","title":"request","revision":1,"digest":"digest","expires_at":"2030-01-01T12:00:00Z"}]"# }
                 else { status = 503 }
@@ -37,6 +41,26 @@ private final class SwitchFixture: URLProtocol {
 
 final class ServiceSwitchTests: XCTestCase {
     @MainActor
+    func testRefreshStartedBeforeSendPreservesNewTurn() async {
+        let model = FairyModel { url, password in
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [SwitchFixture.self]
+            return FairyAPI(baseURL: url, password: password, configuration: config)
+        }
+        defer { SwitchFixture.resumeRequest = nil }
+        await model.connect(baseURL: "https://first.invalid", password: "fixture", savePassword: false)
+        let waiting = expectation(description: "earlier snapshot is in flight")
+        SwitchFixture.onDelayedRequest = { waiting.fulfill() }
+        let refresh = Task { await model.refreshAll() }
+        await fulfillment(of: [waiting], timeout: 5)
+        let sent = await model.send("message")
+        XCTAssertTrue(sent)
+        SwitchFixture.resumeRequest?()
+        await refresh.value
+        XCTAssertEqual(model.turns.map(\.id), ["old", "new"])
+    }
+
+    @MainActor
     func testLateResponseAndFailedFetchAfterSwitch() async {
         let model = FairyModel { url, password in
             let config = URLSessionConfiguration.ephemeral
@@ -52,7 +76,7 @@ final class ServiceSwitchTests: XCTestCase {
         SwitchFixture.onDelayedRequest = { waiting.fulfill() }
         let late = Task { await model.refreshAll() }
         await fulfillment(of: [waiting], timeout: 5)
-        await model.connect(baseURL: "https://second.invalid", password: "fixture", savePassword: false)
+        await model.connect(baseURL: "  https://second.invalid  ", password: "fixture", savePassword: false)
         XCTAssertTrue(model.approvals.isEmpty)
         SwitchFixture.resumeRequest?()
         await late.value

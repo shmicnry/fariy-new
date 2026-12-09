@@ -687,14 +687,13 @@ actor FairyAPI {
 
 enum FairyCredential {
     private static let service = "io.fairy.owner"
-    private static let account = "local-api-password"
 
-    static func save(_ password: String) throws {
+    static func save(_ password: String, for address: String) throws {
         let data = Data(password.utf8)
         var query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account
+            kSecAttrAccount: "api-password:\(address)"
         ]
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
         if status == errSecItemNotFound {
@@ -705,12 +704,12 @@ enum FairyCredential {
         guard status == errSecSuccess else { throw URLError(.cannotCreateFile) }
     }
 
-    static func read() -> String? {
+    static func read(for address: String) -> String? {
         var result: CFTypeRef?
         let status = SecItemCopyMatching([
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account,
+            kSecAttrAccount: "api-password:\(address)",
             kSecReturnData: true,
             kSecMatchLimit: kSecMatchLimitOne,
         ] as CFDictionary, &result)

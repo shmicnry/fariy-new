@@ -17,11 +17,6 @@ log_dir="${FAIRY_LOG_DIR:-$HOME/Library/Logs/Fairy}"
 dry_run="${FAIRY_LAUNCHD_DRY_RUN:-0}"
 python_path="$runtime/.venv/bin/python"
 
-if [ ! -x "$python_path" ]; then
-    printf '%s\n' "Install the Fairy worker runtime first: scripts/fairy_worker_service.sh install" >&2
-    exit 1
-fi
-
 ensure_token() {
     mkdir -p "$(dirname "$token_file")"
     if [ -n "${FAIRY_TOKEN:-}" ]; then
@@ -80,6 +75,10 @@ PY
 
 case "$command_name" in
     install)
+        if [ ! -x "$python_path" ]; then
+            printf '%s\n' "Install the Fairy worker runtime first: scripts/fairy_worker_service.sh install" >&2
+            exit 1
+        fi
         ensure_token
         write_wrapper
         write_plist
@@ -105,6 +104,10 @@ case "$command_name" in
         printf '%s\n' "Stopped $label; the token and data files were retained"
         ;;
     status)
+        if [ ! -x "$python_path" ]; then
+            printf '%s\n' "Install the Fairy worker runtime first: scripts/fairy_worker_service.sh install" >&2
+            exit 1
+        fi
         launchctl print "$domain/$label" 2>/dev/null || true
         token="$(cat "$token_file")"
         curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:$port/v2/capabilities" \

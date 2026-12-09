@@ -22,7 +22,8 @@ const routes = [
     'cards',
     'approvals',
     'chat',
-    'more',
+    'devices',
+    'duplex',
 ];
 
 async function inspect(page, route, viewport) {
@@ -85,7 +86,9 @@ async function inspect(page, route, viewport) {
                 const minimum = innerWidth <= 780 ? 44 : 28;
                 return rect.width < minimum - 0.5 || rect.height < minimum - 0.5;
             }).map(info),
-            clipped: controls.filter(control => control.scrollWidth > control.clientWidth + 1).map(info),
+            // Star captions are positioned outside their hit targets and stay visible.
+            clipped: controls.filter(control => control.scrollWidth > control.clientWidth + 1
+                && !(control.matches('.atlas-star') && getComputedStyle(control).overflowX === 'visible')).map(info),
             details: controls.map(info),
             activeCurrent: [...document.querySelectorAll('nav a.active')]
                 .every(link => link.getAttribute('aria-current') === 'page'),
@@ -94,17 +97,21 @@ async function inspect(page, route, viewport) {
         };
     });
     let dialog = null;
-    if (route === 'mind' && await page.locator('.star').count()) {
-        await page.locator('.star').first().click();
-        const detail = page.locator('#detailDialog');
+    if (route === 'mind') {
+        await page.getByRole('button', {name: '铺满窗口'}).click();
+        const detail = page.getByRole('dialog', {name: '识海星图'});
         await detail.waitFor({state: 'visible'});
-        await page.waitForTimeout(220);
+        const material = await page.context().request.post(base + '/v2/learning/materials', {
+            headers: {Authorization: 'Bearer ' + token, 'Idempotency-Key': 'audit-atlas-' + viewport},
+            data: {title: '星图同步 ' + viewport, text: '展开星图时保留正在浏览的位置。'},
+        });
+        assert.ok(material.ok(), 'seed a live update while the atlas is expanded');
+        await page.waitForFunction(() => !document.querySelector('#syncNotice').hidden);
         dialog = await detail.evaluate(element => {
-            const surface = element.querySelector('.dialog-surface');
-            const rect = surface.getBoundingClientRect();
+            const rect = element.getBoundingClientRect();
             return {
                 open: element.open,
-                title: element.querySelector('#dialogTitle')?.textContent,
+                title: element.getAttribute('aria-label'),
                 width: Math.round(rect.width),
                 height: Math.round(rect.height),
                 backdrop: getComputedStyle(element, '::backdrop').backgroundColor,
@@ -114,7 +121,7 @@ async function inspect(page, route, viewport) {
             path: path.join(output, `${viewport}-dialog.png`),
             fullPage: false,
         });
-        await detail.getByRole('button', {name: '关闭详情'}).click();
+        await detail.getByRole('button', {name: '退出大图'}).click();
     }
     await page.screenshot({
         path: path.join(output, `${viewport}-${route}.png`),

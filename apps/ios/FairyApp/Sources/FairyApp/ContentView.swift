@@ -42,6 +42,7 @@ final class FairyModel: ObservableObject {
     @Published var lastError: String?
     @Published private(set) var connectionID = UUID()
     private var connectAttempt = UUID()
+    private var latestTurnsUpdate = UUID()
     private let makeClient: (URL, String) -> FairyAPI
     init(makeClient: @escaping (URL, String) -> FairyAPI = { FairyAPI(baseURL: $0, password: $1) }) {
         self.makeClient = makeClient
@@ -63,7 +64,8 @@ final class FairyModel: ObservableObject {
     }()
 
     func connect(baseURL: String, password: String, savePassword: Bool = true) async {
-        guard let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let address = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: address),
               let host = url.host?.lowercased(), url.user == nil, url.password == nil,
               url.query == nil, url.fragment == nil,
               url.scheme == "https" || (url.scheme == "http" && ["127.0.0.1", "localhost", "::1"].contains(host)) else {
@@ -80,8 +82,10 @@ final class FairyModel: ObservableObject {
             credentialNotice = nil
             if savePassword {
                 do {
-                    if FairyCredential.read() != password { try FairyCredential.save(password) }
-                    UserDefaults.standard.set(baseURL, forKey: "fairy.base-url")
+                    if FairyCredential.read(for: address) != password {
+                        try FairyCredential.save(password, for: address)
+                    }
+                    UserDefaults.standard.set(address, forKey: "fairy.base-url")
                 } catch {
                     credentialNotice = "本次已连接。钥匙串未能保存密码，下次连接此服务时请重新输入。"
                 }
@@ -105,7 +109,7 @@ final class FairyModel: ObservableObject {
             portraitData = nil
             webSearchAvailable = capabilities.webSearch == true
             dataDirectory = capabilities.dataDirectory
-            savedAddress = baseURL
+            savedAddress = address
             status = "已连接本机 Fairy"
             showConnection = false
             if capabilities.identityPortrait == true {
@@ -126,9 +130,11 @@ final class FairyModel: ObservableObject {
         guard api == nil, !restoringConnection else { return }
         restoringConnection = true
         defer { restoringConnection = false }
-        let password = await Task.detached { FairyCredential.read() }.value
-        guard api == nil, let password else { return }
-        await connect(baseURL: savedAddress, password: password, savePassword: false)
+        let address = savedAddress
+        let attempt = connectAttempt
+        let password = await Task.detached { FairyCredential.read(for: address) }.value
+        guard api == nil, attempt == connectAttempt, let password else { return }
+        await connect(baseURL: address, password: password, savePassword: false)
     }
 
     private func startPolling() {
@@ -142,6 +148,14 @@ final class FairyModel: ObservableObject {
         }
     }
 
+    private func reloadTurns(from client: FairyAPI) async throws {
+        let requestID = UUID()
+        latestTurnsUpdate = requestID
+        let result = try await client.turns()
+        guard self.api === client, latestTurnsUpdate == requestID else { return }
+        turns = result
+    }
+
     func refreshAll() async {
         guard let api, !isLoading else { return }
         isLoading = true
@@ -152,9 +166,8 @@ final class FairyModel: ObservableObject {
             }
         }
         do {
-            let result = try await api.turns()
+            try await reloadTurns(from: api)
             guard self.api === api else { return }
-            turns = result
             status = "已连接本机 Fairy"
         } catch {
             guard self.api === api else { return }
@@ -188,6 +201,7 @@ final class FairyModel: ObservableObject {
         do {
             let turn = try await api.send(text, routing: routing)
             guard self.api === api else { return false }
+            latestTurnsUpdate = UUID()
             turns.removeAll { $0.id == turn.id }
             turns.append(turn)
             return true
@@ -202,9 +216,8 @@ final class FairyModel: ObservableObject {
         guard let api else { return }
         do {
             try await api.cancelTurn(turn.id)
-            let result = try await api.turns()
             guard self.api === api else { return }
-            turns = result
+            try await reloadTurns(from: api)
         } catch {
             guard self.api === api else { return }
             lastError = error.localizedDescription

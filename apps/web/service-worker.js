@@ -1,4 +1,4 @@
-const CACHE = 'fairy-shell-v55';
+const CACHE = 'fairy-shell-v56';
 const SHELL = [
   '/',
   '/assets/style.css',
@@ -30,34 +30,40 @@ const SHELL = [
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)));
-  self.skipWaiting();
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    await cache.addAll(SHELL);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key))))
-  );
-  self.clients.claim();
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter(key => key.startsWith('fairy-shell-v') && key !== CACHE).map(key => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || (url.pathname.startsWith('/v2/') || url.pathname.startsWith('/auth/'))) return;
-  event.respondWith(
-    fetch(event.request)
-      .then(response => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE).then(cache => cache.put(event.request, copy));
-        }
-        return response;
-      })
-      .catch(async () => {
-        const cached = await caches.match(event.request);
-        if (cached) return cached;
-        if (event.request.mode === 'navigate') return caches.match('/');
-        return Response.error();
-      })
-  );
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.search || !SHELL.includes(url.pathname)) return;
+  event.respondWith((async () => {
+    let response;
+    try {
+      response = await fetch(event.request);
+    } catch {
+      const cache = await caches.open(CACHE);
+      return await cache.match(event.request) || Response.error();
+    }
+    if (response.ok && !response.redirected) {
+      try {
+        const cache = await caches.open(CACHE);
+        await cache.put(event.request, response.clone());
+      } catch {
+        // Storage may be full. The network response is still usable.
+      }
+    }
+    return response;
+  })());
 });

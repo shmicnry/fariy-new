@@ -562,43 +562,47 @@ class Service:
             cached = self.replay(s, key, body)
             if cached is not None:
                 return cached
-            material = self.db.add(
-                s,
-                "owner",
-                "material",
-                {"title": title, "text": text, "source_type": "user_upload"},
-            )
-            course = self.db.add(
-                s,
-                "owner",
-                "course",
-                {
-                    "title": title,
-                    "source_ids": [material.id],
-                    "stage": "queued",
-                    "mastered": False,
-                    "steps_verified": 0,
-                    "steps_total": 3,
-                },
-            )
-            self.db.add(
-                s,
-                "owner",
-                "job",
-                {
-                    "type": "study_text",
-                    "course_id": course.id,
-                    "source_ids": [material.id],
-                    "checkpoint": 0,
-                    "attempts": 0,
-                    "lease_until": None,
-                },
-                "queued",
-            )
-            self.db.emit(s, "owner", "learning.queued", {"course_id": course.id})
+            material, course = self._queue_material(s, title, text)
             result = {"material": view(material), "course": view(course)}
             self.remember_result(s, key, body, result)
             return result
+
+    def _queue_material(self, s, title, text):
+        material = self.db.add(
+            s,
+            "owner",
+            "material",
+            {"title": title, "text": text, "source_type": "user_upload"},
+        )
+        course = self.db.add(
+            s,
+            "owner",
+            "course",
+            {
+                "title": title,
+                "source_ids": [material.id],
+                "stage": "queued",
+                "mastered": False,
+                "steps_verified": 0,
+                "steps_total": 3,
+            },
+        )
+        self.db.add(
+            s,
+            "owner",
+            "job",
+            {
+                "type": "study_text",
+                "course_id": course.id,
+                "source_ids": [material.id],
+                "checkpoint": 0,
+                "attempts": 0,
+                "lease_until": None,
+            },
+            "queued",
+        )
+        self.db.emit(s, "owner", "learning.queued", {"course_id": course.id})
+        return material, course
 
     def acquire(self, course_id, key):
         with self.db.tx() as s:

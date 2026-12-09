@@ -135,14 +135,18 @@ class KnowledgeService(LearningService):
         except Exception:
             with self.db.tx() as s:
                 r = self.get(s, reservation.id)
+                if r.status != "pending":
+                    return view(r)
                 r.status = "failed"
                 r.revision += 1
                 r.payload = json.dumps({"url": url, "error": "link_collection_failed"})
                 self.db.emit(s, "owner", "learning.link_failed", {"id": r.id})
                 return view(r)
-        result = self.material(title, content, "link-material-" + reservation.id)
         with self.db.tx() as s:
-            r = self.get(s, result["material"]["id"])
+            imp = self.get(s, reservation.id, "link_import")
+            if imp.status != "pending":
+                return view(imp)
+            r, course = self._queue_material(s, title, content)
             d = json.loads(r.payload)
             d.update(
                 source_type="web_link",
@@ -151,16 +155,14 @@ class KnowledgeService(LearningService):
                 quality={"rating": "unreviewed", "reason": "尚未复核"},
             )
             r.payload = json.dumps(d)
-            course = self.get(s, result["course"]["id"])
             c = json.loads(course.payload)
             c["practice_required"] = True
             course.payload = json.dumps(c)
             course.revision += 1
-            imp = self.get(s, reservation.id)
             imp.status = "completed"
             imp.revision += 1
             imp.payload = json.dumps(
-                {"url": url, "material_id": r.id, "course_id": result["course"]["id"]}
+                {"url": url, "material_id": r.id, "course_id": course.id}
             )
             self.db.add(
                 s,
@@ -256,118 +258,71 @@ class KnowledgeService(LearningService):
             if not isinstance(content, str) or not content.strip() or len(content) > 256000:
                 raise ValueError("invalid_collected_text")
         except Exception:
-            with self.db.tx() as s:
-                current = self.get(s, refresh.id, "source_refresh")
-                payload = json.loads(current.payload)
-                payload.update(error="source_refresh_fetch_failed")
-                current.status = "failed"
-                current.revision += 1
-                current.payload = json.dumps(payload)
-                self.db.emit(
-                    s,
-                    "owner",
-                    "learning.source_refresh_failed",
-                    {"id": current.id, "source_id": id},
-                )
-                return view(current)
+            content = None
 
-        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        if digest == hashlib.sha256(data["text"].encode("utf-8")).hexdigest():
-            with self.db.tx() as s:
-                current = self.get(s, refresh.id, "source_refresh")
-                payload = json.loads(current.payload)
-                payload.update(
-                    status="unchanged",
-                    changed=False,
-                    checked_at=now(),
-                    content_sha256=digest,
-                )
-                current.status = "completed"
-                current.revision += 1
-                current.payload = json.dumps(payload)
-                self.db.emit(
-                    s,
-                    "owner",
-                    "learning.source_refresh_unchanged",
-                    {"id": current.id, "source_id": id},
-                )
-                return view(current)
-
-        material_result = self.material(
-            data["title"],
-            content,
-            "source-refresh-material-" + refresh.id,
-        )
-        new_material = material_result["material"]
-        diff = self.diff_summary(data["text"], content)
-        try:
-            with self.db.tx() as s:
-                row = self.get(s, new_material["id"], "material")
-                payload = json.loads(row.payload)
-                payload.update(
-                    source_type="web_link",
-                    url=data["url"],
-                    previous_source_id=id,
-                    source_version=int(data.get("source_version", 1)) + 1,
-                    refreshed_at=now(),
-                    previous_diff=diff,
-                    quality={"rating": "unreviewed", "reason": "来源已更新，等待复核"},
-                )
-                row.payload = json.dumps(payload)
-                row.revision += 1
-                course = self.get(s, material_result["course"]["id"], "course")
-                course_data = json.loads(course.payload)
-                course_data["practice_required"] = True
-                course.payload = json.dumps(course_data)
-                course.revision += 1
-            self.invalidate(id, revision)
-        except Exception:
-            try:
-                self.invalidate(new_material["id"], 1)
-            except Exception:
-                pass
-            with self.db.tx() as s:
-                current = self.get(s, refresh.id, "source_refresh")
-                payload = json.loads(current.payload)
-                payload.update(error="source_refresh_apply_failed")
-                current.status = "failed"
-                current.revision += 1
-                current.payload = json.dumps(payload)
-                self.db.emit(
-                    s,
-                    "owner",
-                    "learning.source_refresh_failed",
-                    {"id": current.id, "source_id": id},
-                )
-                return view(current)
-
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if content is not None else None
+        changed = content is not None and content != data["text"]
+        diff = self.diff_summary(data["text"], content) if changed else None
         with self.db.tx() as s:
             current = self.get(s, refresh.id, "source_refresh")
+            if current.status != "pending":
+                return view(current)
+            source = self.get(s, id, "material")
             payload = json.loads(current.payload)
-            payload.update(
-                status="changed",
-                changed=True,
-                checked_at=now(),
-                content_sha256=digest,
-                new_source_id=new_material["id"],
-                new_course_id=material_result["course"]["id"],
-                diff=diff,
-            )
-            self._move_refresh_schedule(s, id, new_material["id"])
-            current.status = "completed"
+            error = None
+            if content is None:
+                error = "source_refresh_fetch_failed"
+            elif source.status != "active" or source.revision != revision:
+                error = "source_refresh_apply_failed"
+            elif changed:
+                try:
+                    with s.begin_nested():
+                        replacement = self._replace_source(s, source, content, diff)
+                except Exception:
+                    error = "source_refresh_apply_failed"
+                else:
+                    payload.update(replacement, diff=diff)
+            if error:
+                payload["error"] = error
+                current.status = "failed"
+                event = "learning.source_refresh_failed"
+            else:
+                current.status = "completed"
+                payload.update(
+                    status="changed" if changed else "unchanged",
+                    changed=changed, checked_at=now(), content_sha256=digest,
+                )
+                event = "learning.source_refreshed" if changed else "learning.source_refresh_unchanged"
             current.revision += 1
             current.payload = json.dumps(payload)
-            self.db.emit(
-                s,
-                "owner",
-                "learning.source_refreshed",
-                {
-                    "id": current.id,
-                    "source_id": id,
-                    "new_source_id": new_material["id"],
-                },
-            )
+            event_data = {"id": current.id, "source_id": id}
+            if "new_source_id" in payload:
+                event_data["new_source_id"] = payload["new_source_id"]
+            self.db.emit(s, "owner", event, event_data)
             return view(current)
+
+    def _replace_source(self, s, source, content, diff):
+        previous = json.loads(source.payload)
+        self._invalidate(s, source.id, source.revision)
+        new_source, course = self._queue_material(s, previous["title"], content)
+        material_data = json.loads(new_source.payload)
+        material_data.update(
+            source_type="web_link",
+            url=previous["url"],
+            previous_source_id=source.id,
+            source_version=int(previous.get("source_version", 1)) + 1,
+            refreshed_at=now(),
+            previous_diff=diff,
+            quality={"rating": "unreviewed", "reason": "来源已更新，等待复核"},
+        )
+        new_source.payload = json.dumps(material_data)
+        new_source.revision += 1
+        course_data = json.loads(course.payload)
+        course_data["practice_required"] = True
+        course.payload = json.dumps(course_data)
+        course.revision += 1
+        self._move_refresh_schedule(s, source.id, new_source.id)
+        return {"new_source_id": new_source.id, "new_course_id": course.id}
 
     def source_review(self, id, revision, rating, reason, expires_at):
         if not reason.strip():
