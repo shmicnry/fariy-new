@@ -1,5 +1,7 @@
 import io
 import wave
+
+import pytest
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -121,7 +123,8 @@ def test_system_voice_reads_supplied_words_as_text(monkeypatch):
     assert VoiceService().speak("-10 度") == wav()
 
 
-def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recorded", [False, True])
+def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, monkeypatch, recorded):
     import json
     import httpx
 
@@ -144,6 +147,8 @@ def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, mo
     monkeypatch.setattr(app.state.voice, "speak", speak)
     c = TestClient(app, headers={"Authorization": "Bearer test", "Idempotency-Key": str(uuid4())})
     payload = {"text": question, "routing": "local_only"}
+    if recorded:
+        payload.update(text="为什么天空是蓝色的？", media_type="audio", media_ref="question.wav", asr_text="为什么天空是蓝色的？")
     first = c.post("/v2/turns", json=payload).json()
     retry = c.post("/v2/turns", json=payload).json()
     assert first["id"] == retry["id"]
@@ -152,7 +157,7 @@ def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, mo
     assert "为什么天空是蓝色的" in requests[0]
     assert retry["model_route"]["reply_media_ref"] == first["model_route"]["reply_media_ref"]
     history = c.get("/v2/sessions/legacy/messages").json()
-    assert [(m["type"], m["content"]) for m in history] == [("text", question), ("audio", answer)]
+    assert [(m["type"], m["content"]) for m in history] == [("audio" if recorded else "text", payload["text"]), ("audio", answer)]
 
 
 def test_requested_weather_voice_speaks_forecast_from_weather_tool(tmp_path, monkeypatch):

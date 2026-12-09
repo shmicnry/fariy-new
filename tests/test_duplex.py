@@ -649,3 +649,44 @@ def test_unplayed_work_keeps_result_without_audio_delivery(factory, outcome, exp
         ws.send_json({"type": "playback_ack", "item_id": work["id"], "playback_id": speech["playback_id"],
                       "seq": speech["seq"], "played": False, "outcome": outcome})
         assert wait_work(c, work["id"], expected)["result"]["reply"]
+
+
+def test_private_video_requests_current_frame_and_routes_it_to_local_vision(factory):
+    import base64
+    import json
+    image = base64.b64encode(b"\xff\xd8\xffcamera\xff\xd9").decode()
+    vision_calls = []
+    def model(request):
+        body = json.loads(request.content)
+        if body.get("messages", [{}])[-1].get("images"):
+            vision_calls.append(body)
+        return local("我看到红色。")
+    app, client = factory(model)
+    fake_voice(app)
+    with client.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy", "routing": "local_only"})
+        assert ws.receive_json()["capabilities"]["camera_frames"]
+        ws.send_json({"type": "camera_mode", "enabled": True})
+        ws.send_json({"type": "text", "text": "眼前是什么颜色？"})
+        request, _ = drain(ws, lambda m: m["type"] == "request_frame")
+        ws.send_json({"type": "camera_frame", "id": "stale", "jpeg": ""})
+        ws.send_json({"type": "camera_frame", "id": request["id"], "jpeg": image})
+        reply, _ = drain(ws, lambda m: m["type"] in ("reply", "error"))
+        assert reply.get("text") == "我看到红色。", reply
+        assert len(vision_calls) == 1
+        assert vision_calls[0]["model"] == "qwen3-vl:4b-instruct"
+        assert vision_calls[0]["messages"][-1]["images"] == [image]
+        assert image not in client.get("/v2/sessions/legacy/messages").text
+
+
+def test_video_rejects_missing_frame_instead_of_guessing(factory):
+    _, client = factory()
+    with client.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy", "routing": "local_only"})
+        ws.receive_json()
+        ws.send_json({"type": "camera_mode", "enabled": True})
+        ws.send_json({"type": "text", "text": "看看画面"})
+        req, _ = drain(ws, lambda m: m["type"] == "request_frame")
+        ws.send_json({"type": "camera_frame", "id": req["id"], "jpeg": "bad"})
+        error, _ = drain(ws, lambda m: m["type"] == "error")
+        assert error["detail"] == "camera_frame_unavailable"

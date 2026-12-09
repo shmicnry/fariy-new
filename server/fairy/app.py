@@ -440,18 +440,33 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "semantic_available": True,
         }
     def chat_actions(owner):
+        speech = voice.status()
+        calling = bool(speech.get("local_asr") and speech.get("local_tts"))
         return chat_capabilities.available_actions(
-            owner=owner, voice=owner and voice.status()["local_tts"], search=bool(web_search.search_url()),
+            owner=owner, voice=owner and speech["local_tts"], voice_call=calling,
+            video_call=calling or bool(video_room()), search=bool(web_search.search_url()),
             reviewed_memory=owner and model_settings.runtime()["memory_mode"] == "review",
         )
 
-    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, **metadata):
+    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, **metadata):
         location_body = device_location.model_dump(mode="json", exclude_none=True) if device_location else None
         r = service.start_turn(text, key, routing, device_location=location_body, **metadata)
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
         question = chat_voice.voice_answer_question(text) if owner_chat and metadata.get("media_type", "text") in ("audio", "text") else None
+        if camera_image is not None and owner_chat and routing == "local_only":
+            try:
+                context, snapshot = service.model_context(text, recalled=[], session_id=metadata.get("session_id"))
+                context["attachment"] = {"format": "camera", "name": "当前摄像头画面", "image": camera_image}
+                result = await router.answer(r, text, routing, context, snapshot)
+                return service.finish_turn(r["id"], text=result.reply, error=result.error,
+                                           metadata=result.route, snapshot=snapshot)
+            except asyncio.CancelledError:
+                service.finish_turn(r["id"], error="request_cancelled")
+                raise
+            except Exception:
+                return service.finish_turn(r["id"], error="camera_analysis_failed")
         if device_location is not None and owner_chat:
             try:
                 reply, route = await location_answer(device_location, question or text, forecasts)
@@ -463,7 +478,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return service.finish_turn(r["id"], error="location_unavailable")
         else:
             finished = await reply_to_turn(r, question or text, routing, preview, owner_chat, timezone_name, metadata)
-        if not question or finished["status"] != "completed" or not finished.get("reply"):
+        route = finished.get("model_route") or {}
+        voice_note = owner_chat and metadata.get("media_type") == "audio"
+        if (not (question or voice_note) or "reply_media_ref" in route or "voice_error" in route
+                or finished["status"] != "completed" or not finished.get("reply")):
             return finished
         # Speak the committed answer, including any source validation or action receipt.
         _, route = await chat_voice.render_voice_answer(finished["reply"], r["id"], voice, file_root)
@@ -487,7 +505,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             conversational = media_type in ("text", "audio")
             feature = chat_capabilities.feature_inquiry(text) if conversational else None
             if feature and owner_chat:
-                return service.finish_turn(r["id"], text=chat_actions(owner_chat)[feature],
+                actions = chat_actions(owner_chat)
+                reply = actions.get(feature) or "这台服务器的相关语音服务还没有就绪，请检查本地语音配置。"
+                return service.finish_turn(r["id"], text=reply,
                                            metadata={"provider": "capabilities"})
             if conversational and chat_capabilities.asking_for_overview(text):
                 actions = chat_actions(owner_chat)
@@ -1642,7 +1662,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "routing": turn_options.get("routing", "auto"),
             "state": "idle",
             "voice": voice.status(),
-            "capabilities": {"barge_in": True, "backchannel_ignore": True, "delegation": True},
+            "capabilities": {"barge_in": True, "backchannel_ignore": True, "delegation": True,
+                             "camera_frames": device_id is None and turn_options.get("routing") == "local_only"},
         })
         duplex.adopt_completed(session)
 

@@ -113,6 +113,8 @@ class DuplexSession:
         self.turn_task: asyncio.Task | None = None
         self.playback: dict | None = None
         self.speech_lock = asyncio.Lock()
+        self.camera_enabled = False
+        self.frame_request = None
 
     async def send(self, payload: dict) -> None:
         if self.closed:
@@ -213,8 +215,24 @@ class DuplexSession:
     async def _turn_body(self, text: str) -> None:
         await self._set_state("thinking")
         try:
+            options = dict(self.turn_options)
+            if self.camera_enabled:
+                request_id = uuid4().hex
+                frame = asyncio.get_running_loop().create_future()
+                self.frame_request = (request_id, frame)
+                try:
+                    await self.send({"type": "request_frame", "id": request_id})
+                    image = await asyncio.wait_for(frame, 4)
+                    if not image:
+                        raise HTTPException(422, "camera_frame_unavailable")
+                    options["camera_image"] = image
+                except TimeoutError:
+                    raise HTTPException(408, "camera_frame_unavailable")
+                finally:
+                    if self.frame_request and self.frame_request[0] == request_id:
+                        self.frame_request = None
             async with self.runtime.turn_gate:
-                result = await self.runtime.run_turn(text, "duplex-" + uuid4().hex, **self.turn_options)
+                result = await self.runtime.run_turn(text, "duplex-" + uuid4().hex, **options)
         except asyncio.CancelledError:
             raise
         except HTTPException as exc:
@@ -332,6 +350,27 @@ class DuplexSession:
                 if item:
                     await self.send(item)
             self._start_turn(text)
+        elif kind == "camera_mode":
+            if not self.turn_options.get("owner_chat") or self.turn_options.get("routing") != "local_only":
+                await self.send({"type": "error", "detail": "owner_camera_required"})
+                return
+            self.camera_enabled = msg.get("enabled") is True
+            if not self.camera_enabled and self.frame_request:
+                pending = self.frame_request[1]
+                if not pending.done():
+                    pending.set_result(None)
+        elif kind == "camera_frame":
+            if self.camera_enabled and self.frame_request and msg.get("id") == self.frame_request[0]:
+                future = self.frame_request[1]
+                if not future.done():
+                    image = msg.get("jpeg")
+                    raw = b""
+                    if isinstance(image, str) and 0 < len(image) <= 400_000:
+                        try:
+                            raw = base64.b64decode(image, validate=True)
+                        except ValueError:
+                            pass
+                    future.set_result(image if raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9") else None)
         elif kind == "interrupt":
             await self.interrupt()
         elif kind == "playback_ack":
