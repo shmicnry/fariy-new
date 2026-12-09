@@ -72,9 +72,9 @@ def test_mobile_stream_projects_reply_then_commits_one_turn(tmp_path, monkeypatc
     client = TestClient(app, headers={"Authorization": "Bearer test", "Idempotency-Key": "stream-1"})
     body = {"text": "hi", "routing": "local_only"}
     frames = [json.loads(line) for line in client.post("/v2/turns/stream", json=body).iter_lines()]
-    assert frames[0] == {"preview": "你"}
+    assert [frame for frame in frames[:-1] if frame != {"heartbeat": True}] == [{"preview": "你"}]
     assert frames[-1]["turn"]["reply"] == "你好"
     assert len(calls) == 1
-    replay = client.post("/v2/turns/stream", json=body).json()
-    assert replay["turn"]["id"] == frames[-1]["turn"]["id"]
+    replay = [json.loads(line) for line in client.post("/v2/turns/stream", json=body).iter_lines()]
+    assert replay[-1]["turn"]["id"] == frames[-1]["turn"]["id"]
     assert len(calls) == 1

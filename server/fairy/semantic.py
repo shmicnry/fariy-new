@@ -8,6 +8,7 @@ import math
 import os
 
 import httpx
+from sqlalchemy import select
 
 from .store import Record, now
 
@@ -52,17 +53,18 @@ class SemanticService:
 
     def _cached(self, session, keys):
         found = {}
-        for key in keys:
-            row = session.get(Record, self._cache_id(key))
-            if not row or row.status != "active":
-                continue
-            vector = json.loads(row.payload).get("vector")
+        ids = {self._cache_id(key): key for key in keys}
+        rows = session.execute(select(Record.id, Record.payload).where(
+            Record.id.in_(ids), Record.status == "active",
+        ))
+        for record_id, payload in rows:
+            vector = json.loads(payload).get("vector")
             if (
                 isinstance(vector, list)
                 and len(vector) <= 4096
                 and all(isinstance(value, (int, float)) for value in vector)
             ):
-                found[key] = vector
+                found[ids[record_id]] = vector
         return found
 
     async def embeddings(self, texts):
@@ -97,11 +99,15 @@ class SemanticService:
                     payload = response.json()
             except (httpx.HTTPError, ValueError):
                 return None
-            embeddings = payload.get("embeddings")
+            embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
             if (
                 not isinstance(embeddings, list)
                 or len(embeddings) != len(missing)
-                or any(not isinstance(vector, list) for vector in embeddings)
+                or any(
+                    not isinstance(v, list) or not 0 < len(v) <= 4096
+                    or any(type(x) not in (float, int) or not math.isfinite(x) for x in v)
+                    for v in embeddings
+                )
             ):
                 return None
             with self.db.tx() as session:
@@ -111,8 +117,6 @@ class SemanticService:
                     if keys[text] in existing:
                         vectors[text] = existing[keys[text]]
                         continue
-                    if len(vector) > 4096:
-                        return None
                     vectors[text] = vector
                     session.add(
                         Record(

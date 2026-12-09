@@ -1,0 +1,139 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from fairy import mobile_stream
+from fairy.app import TurnInput, create_app
+from fairy.models import Result
+from tests.db import postgres_url
+
+
+def stream_app(tmp_path, monkeypatch, answer):
+    app = create_app(postgres_url(tmp_path), token="test")
+    monkeypatch.setattr(app.state.router, "answer", answer)
+    api = next(route.app for route in app.routes if route.path == "/v2")
+    stream = next(route.endpoint for route in api.routes if getattr(route, "path", None) == "/turns/stream")
+    return app, stream
+
+
+async def open_stream(stream, key="k", text="请描述今天"):
+    response = await stream(TurnInput(text=text, routing="local_only"), key, {"device_id": None})
+    return response.body_iterator
+
+
+def test_disconnected_stream_commits_and_replays_once(tmp_path, monkeypatch):
+    async def scenario():
+        started, resumed, generated = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def answer(*args, preview):
+            calls.append(True)
+            await preview("你好")
+            started.set()
+            await resumed.wait()
+            generated.set()
+            return Result(reply="你好，世界")
+
+        app, _ = stream_app(tmp_path, monkeypatch, answer)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://testserver",
+            headers={"Authorization": "Bearer test", "Idempotency-Key": "same"},
+        ) as client:
+            body = {"text": "请描述今天", "routing": "local_only"}
+            path = "/v2/turns/stream"
+            request = asyncio.create_task(client.post(path, json=body))
+            await asyncio.wait_for(started.wait(), 1)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+
+            pending = await client.post(path, json=body)
+            pending_turn = json.loads(pending.text.splitlines()[-1])["turn"]
+            assert pending_turn["status"] == "pending"
+            resumed.set()
+            await asyncio.wait_for(generated.wait(), 1)
+            replay = await client.post(path, json=body)
+            turn = json.loads(replay.text.splitlines()[-1])["turn"]
+            assert turn["id"] == pending_turn["id"]
+            assert turn["status"] == "completed" and turn["reply"] == "你好，世界"
+            assert len(app.state.service.list("turn")) == len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_slow_reader_does_not_stall_generation(tmp_path, monkeypatch):
+    async def scenario():
+        generated = asyncio.Event()
+
+        async def answer(*args, preview):
+            for size in range(1, 50):
+                await preview("字" * size)
+            generated.set()
+            return Result(reply="完整回复")
+
+        app, stream = stream_app(tmp_path, monkeypatch, answer)
+        async with app.router.lifespan_context(app):
+            reader = await open_stream(stream)
+            await anext(reader)
+            try:
+                await asyncio.wait_for(generated.wait(), 1)
+                frames = [json.loads(line) async for line in reader]
+                assert frames[-1]["turn"]["reply"] == "完整回复"
+                assert len(frames) <= 3
+            finally:
+                await reader.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_silent_model_gets_heartbeats_and_shutdown_persists_failure(tmp_path, monkeypatch):
+    async def scenario():
+        started = asyncio.Event()
+
+        async def answer(*args, preview):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(mobile_stream, "HEARTBEAT_SECONDS", 0.02, raising=False)
+        app, stream = stream_app(tmp_path, monkeypatch, answer)
+        async with app.router.lifespan_context(app):
+            reader = await open_stream(stream)
+            for _ in range(2):
+                frame = await asyncio.wait_for(anext(reader), 1)
+                assert json.loads(frame) == {"heartbeat": True}
+            await started.wait()
+            await reader.aclose()
+        turn, = app.state.service.list("turn")
+        assert turn["status"] == "failed" and turn["error"] == "request_cancelled"
+
+    asyncio.run(scenario())
+
+
+def test_full_capacity_and_deadline_release_generation_slot(tmp_path, monkeypatch):
+    async def scenario():
+        started = asyncio.Event()
+
+        async def answer(*args, preview):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(mobile_stream, "MAX_STREAM_JOBS", 1)
+        monkeypatch.setattr(mobile_stream, "TURN_DEADLINE_SECONDS", 0.3)
+        app, stream = stream_app(tmp_path, monkeypatch, answer)
+        async with app.router.lifespan_context(app):
+            reader = await open_stream(stream)
+            await asyncio.wait_for(started.wait(), 1)
+            with pytest.raises(HTTPException) as exc:
+                await open_stream(stream, key="busy")
+            assert exc.value.status_code == 503
+            frames = [json.loads(line) async for line in reader]
+            assert frames[-1] == {"status": 504, "error": "turn_timed_out"}
+            turn, = app.state.service.list("turn")
+            assert turn["status"] == "failed"
+            replay = [json.loads(line) async for line in await open_stream(stream)]
+            assert replay[-1]["turn"]["id"] == turn["id"]
+
+    asyncio.run(scenario())

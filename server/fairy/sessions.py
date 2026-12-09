@@ -269,7 +269,7 @@ def session_routes(service):
                     ORDER BY position LIMIT :limit
                 """
             query = f"""
-                SELECT page.*, r.status AS turn_status,
+                SELECT page.*, r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
                     (r.status IN ('failed','interrupted') AND r.payload::jsonb->>'routing'='local_only'
                      AND r.payload::jsonb->>'session_id' IS NOT NULL) AS retryable
                 FROM ({query}) page JOIN records r ON r.id=page.turn_id

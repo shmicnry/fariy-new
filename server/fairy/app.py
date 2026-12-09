@@ -5,7 +5,7 @@ import binascii
 import hashlib
 import tempfile
 import json
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 import os
 import secrets
@@ -48,11 +48,16 @@ from . import web_search
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
 from .duplex import DuplexRuntime, DuplexSession
-from .mobile_stream import mobile_turn_response
+from .mobile_stream import MobileTurnStreams
 from .mobile_status import register_mobile_status, video_room
 from .web_login import COOKIE, WebLogin, matching_origin
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+
+
+# Interactive generation uses lexical recall when the optional embedding model is cold.
+CHAT_RECALL_TIMEOUT = 2.0
+EXPLICIT_RECALL_TIMEOUT = 8.0
 
 
 class Strict(BaseModel):
@@ -367,7 +372,16 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     autonomy = AutonomyService(db)
     evolution = EvolutionService(db)
     voice = VoiceService()
-    app = FastAPI(title="Fairy Core", version="0.3.0")
+    streams = MobileTurnStreams()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            await streams.shutdown()
+
+    app = FastAPI(title="Fairy Core", version="0.3.0", lifespan=lifespan)
     app.state.db = db
     app.state.service = service
     app.state.devices = devices
@@ -380,12 +394,16 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     app.state.voice = voice
     app.state.semantic = semantic
 
-    async def recall_memories(q, *, lookup=False):
+    async def recall_memories(q, *, lookup=False, timeout=None):
         """Semantic rerank over eligible memories; lexical recall remains the honest fallback."""
         candidates = service.recall_candidates(q, lookup=lookup)
-        reranked = await semantic.rerank(
-            q, [{"id": c["id"], "text": c["text"]} for c in candidates]
-        )
+        try:
+            async with asyncio.timeout(timeout):
+                reranked = await semantic.rerank(
+                    q, [{"id": c["id"], "text": c["text"]} for c in candidates]
+                )
+        except TimeoutError:
+            reranked = None
         if reranked is None:
             return service.recall(q)
         semantic_by_id = {
@@ -429,7 +447,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 )
             cue = service.recall_query(text)
             requested = explicit_recall(text) or cue != text
-            recalled = (await recall_memories(cue, lookup=True))["results"]
+            budget = EXPLICIT_RECALL_TIMEOUT if requested else CHAT_RECALL_TIMEOUT
+            recalled = (await recall_memories(cue, lookup=True, timeout=budget))["results"]
             recalled = accessible_memories(recalled, r["created_at"], requested, text)
             context, snapshot = service.model_context(text, recalled=recalled, session_id=metadata.get("session_id"))
             verified = any(entry.get("recall_mode") == "source_lookup" for entry in context["entries"])
@@ -656,7 +675,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     async def streamed_turn(body: TurnInput, k=Depends(key), principal=Depends(auth)):
         if body.media_ref or body.retry_of:
             owner_only(principal)
-        return mobile_turn_response(lambda preview: run_turn(key=k, preview=preview, **body.model_dump()))
+        return streams.response(lambda preview: run_turn(key=k, preview=preview, **body.model_dump()))
 
     @api.post("/turns/{id}/practice-feedback")
     def practice_feedback(id: str, body: PracticeFeedback, k=Depends(key)):

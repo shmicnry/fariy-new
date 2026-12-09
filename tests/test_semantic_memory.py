@@ -145,3 +145,55 @@ def test_embedding_cache_hit_by_primary_key(tmp_path, monkeypatch):
     key = "test-embedding:" + hashlib.sha256("我喜欢喝温水".encode("utf-8")).hexdigest()
     with app.state.db.sessions() as s:
         assert s.get(Record, "embed:" + key) is not None
+
+
+def test_chat_does_not_wait_for_stalled_optional_embeddings(semantic_app, monkeypatch):
+    import asyncio
+    from fairy.models import Result
+
+    app, client, _ = semantic_app
+    cancelled = False
+
+    async def slow_rerank(query, candidates):
+        nonlocal cancelled
+        assert candidates
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return None
+
+    async def answer(turn, text, routing, context, snapshot):
+        return Result(reply="ok")
+
+    monkeypatch.setattr("fairy.app.CHAT_RECALL_TIMEOUT", 0.01, raising=False)
+    monkeypatch.setattr(app.state.semantic, "rerank", slow_rerank)
+    monkeypatch.setattr(app.state.router, "answer", answer)
+    result = client.post("/v2/turns", json={"text": "今天天气如何", "routing": "local_only"},
+                         headers={"Idempotency-Key": "slow-recall"}).json()
+    assert result["reply"] == "ok"
+    assert cancelled
+
+
+def test_embedding_cache_hits_use_one_select(semantic_app):
+    from sqlalchemy import event
+
+    app, _, _ = semantic_app
+    semantic = app.state.semantic
+    import asyncio
+    texts = [f"资料{i}" for i in range(32)]
+    expected = asyncio.run(semantic.embeddings(texts))
+    queries = []
+
+    def count_cache_reads(conn, cursor, statement, parameters, context, many):
+        if statement.lstrip().startswith("SELECT") and "records" in statement:
+            if "embed:" in str(parameters):
+                queries.append(statement)
+
+    event.listen(app.state.db.engine, "before_cursor_execute", count_cache_reads)
+    try:
+        assert asyncio.run(semantic.embeddings(texts)) == expected
+    finally:
+        event.remove(app.state.db.engine, "before_cursor_execute", count_cache_reads)
+    assert len(queries) == 1

@@ -2,7 +2,6 @@
 import asyncio
 import json
 import time
-from contextlib import suppress
 
 import httpx
 from fastapi import HTTPException
@@ -48,30 +47,74 @@ async def ollama_stream(url, timeout, payload, transport, publish):
     raise ValueError("incomplete_provider_stream")
 
 
-def mobile_turn_response(run):
-    async def generate():
-        events = asyncio.Queue(maxsize=8)
+HEARTBEAT_SECONDS = 10
+MAX_STREAM_JOBS = 16
+# Includes local inference, optional cloud fallback and context retrieval.
+TURN_DEADLINE_SECONDS = 360
+
+
+class MobileTurnStreams:
+    def __init__(self):
+        self.jobs = set()
+
+    async def shutdown(self):
+        jobs = tuple(self.jobs)
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+    def response(self, run):
+        if sum(not job.done() for job in self.jobs) >= MAX_STREAM_JOBS:
+            raise HTTPException(503, "turn_stream_busy")
+
+        # Previews contain the complete reply so far. Keep at most two frames,
+        # preserving the latest preview and the terminal outcome for a slow reader.
+        events = asyncio.Queue(maxsize=2)
+
+        def offer(event):
+            if events.full():
+                events.get_nowait()
+            events.put_nowait(event)
+
         async def preview(text):
-            await events.put({"preview": text})
+            offer({"preview": text})
+
         async def perform():
             try:
-                result = await run(preview)
-                await events.put({"turn": result})
+                async with asyncio.timeout(TURN_DEADLINE_SECONDS):
+                    result = await run(preview)
+                offer({"turn": result})
             except HTTPException as exc:
-                await events.put({"status": exc.status_code, "error": str(exc.detail)})
+                offer({"status": exc.status_code, "error": str(exc.detail)})
+            except TimeoutError:
+                offer({"status": 504, "error": "turn_timed_out"})
             except Exception:
-                await events.put({"status": 500, "error": "turn_unavailable"})
+                offer({"status": 500, "error": "turn_unavailable"})
+
+        def finished(job):
+            self.jobs.discard(job)
+            if job.cancelled():
+                offer({"status": 503, "error": "turn_interrupted"})
+
+        # The app owns the generation after dispatch, even if the phone goes away.
         job = asyncio.create_task(perform())
-        try:
+        self.jobs.add(job)
+        job.add_done_callback(finished)
+
+        async def generate():
+            heartbeat = '{"heartbeat":true}\n'
+            if events.empty():
+                yield heartbeat
             while True:
-                event = await events.get()
+                try:
+                    async with asyncio.timeout(HEARTBEAT_SECONDS):
+                        event = await events.get()
+                except TimeoutError:
+                    yield heartbeat
+                    continue
                 yield json.dumps(event, ensure_ascii=False) + "\n"
                 if "preview" not in event:
                     return
-        finally:
-            job.cancel()
-            with suppress(asyncio.CancelledError):
-                await job
 
-    return StreamingResponse(generate(), media_type="application/x-ndjson",
-                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        return StreamingResponse(generate(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
