@@ -22,6 +22,7 @@ from .memories import MemoryService
 from .cognition import accessible_memories, current_balance_question, explicit_recall
 from .practice import practice_mode, record_feedback
 from .pet_state import read_pet_state
+from .device_location import DeviceLocation, location_answer
 from .persona import read_persona
 from .conversation_affect import conversation_tone
 from .cognition_snapshot import CognitionSnapshot, cognition_snapshot
@@ -80,6 +81,7 @@ class PublicSearch(Strict):
 
 
 class TurnInput(Text):
+    device_location: DeviceLocation | None = None
     retry_of: str | None = Field(default=None, min_length=1, max_length=64)
     session_id: str | None = Field(default=None, max_length=64)
     media_type: Literal["text", "image", "video", "audio", "file"] = "text"
@@ -443,13 +445,24 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             reviewed_memory=owner and model_settings.runtime()["memory_mode"] == "review",
         )
 
-    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, **metadata):
-        r = service.start_turn(text, key, routing, **metadata)
+    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, **metadata):
+        location_body = device_location.model_dump(mode="json", exclude_none=True) if device_location else None
+        r = service.start_turn(text, key, routing, device_location=location_body, **metadata)
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
         question = chat_voice.voice_answer_question(text) if owner_chat and metadata.get("media_type", "text") in ("audio", "text") else None
-        finished = await reply_to_turn(r, question or text, routing, preview, owner_chat, timezone_name, metadata)
+        if device_location is not None and owner_chat:
+            try:
+                reply, route = await location_answer(device_location, question or text, forecasts)
+                finished = service.finish_turn(r["id"], text=reply, metadata=route)
+            except asyncio.CancelledError:
+                service.finish_turn(r["id"], error="request_cancelled")
+                raise
+            except Exception:
+                return service.finish_turn(r["id"], error="location_unavailable")
+        else:
+            finished = await reply_to_turn(r, question or text, routing, preview, owner_chat, timezone_name, metadata)
         if not question or finished["status"] != "completed" or not finished.get("reply"):
             return finished
         # Speak the committed answer, including any source validation or action receipt.
@@ -765,18 +778,20 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @api.post("/turns")
     async def turn(body: TurnInput, request: Request, k=Depends(key), principal=Depends(auth)):
-        if body.media_ref or body.retry_of or chat_voice.voice_reply_text(body.text) or chat_voice.voice_answer_question(body.text):
+        if body.device_location or body.media_ref or body.retry_of or chat_voice.voice_reply_text(body.text) or chat_voice.voice_answer_question(body.text):
             owner_only(principal)
         return await run_turn(key=k, owner_chat=principal["principal"] == "owner",
-                              timezone_name=request.headers.get("x-fairy-timezone"), **body.model_dump())
+                              timezone_name=request.headers.get("x-fairy-timezone"), device_location=body.device_location,
+                              **body.model_dump(exclude={"device_location"}))
 
     @api.post("/turns/stream")
     async def streamed_turn(body: TurnInput, request: Request, k=Depends(key), principal=Depends(auth)):
-        if body.media_ref or body.retry_of or chat_voice.voice_reply_text(body.text) or chat_voice.voice_answer_question(body.text):
+        if body.device_location or body.media_ref or body.retry_of or chat_voice.voice_reply_text(body.text) or chat_voice.voice_answer_question(body.text):
             owner_only(principal)
         return streams.response(lambda preview: run_turn(
             key=k, preview=preview, owner_chat=principal["principal"] == "owner",
-            timezone_name=request.headers.get("x-fairy-timezone"), **body.model_dump()
+            timezone_name=request.headers.get("x-fairy-timezone"), device_location=body.device_location,
+            **body.model_dump(exclude={"device_location"})
         ))
 
     @api.post("/turns/{id}/practice-feedback")

@@ -222,7 +222,10 @@ class Service:
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(6)).all()
             for turn in recent:
                 d = json.loads(turn.payload)
-                origin = (d.get("model_route") or {}).get("attachment_source_turn_id")
+                route = d.get("model_route") or {}
+                if route.get("provider") == "iphone_location":
+                    continue  # A past phone fix is neither live context nor model input.
+                origin = route.get("attachment_source_turn_id")
                 if not origin and d.get("media_type") in ("image", "file"):
                     origin = turn.id
                 if origin and origin != attachment_source:
@@ -344,7 +347,7 @@ class Service:
         }
 
     def start_turn(self, text, key, routing="auto", session_id=None, media_type="text",
-                   media_ref=None, asr_text=None, retry_of=None):
+                   media_ref=None, asr_text=None, retry_of=None, device_location=None):
         with self.db.tx() as s:
             metadata = {}
             if session_id:
@@ -356,6 +359,8 @@ class Service:
             if asr_text is not None:
                 metadata["asr_text"] = asr_text
             body = {"text": text, "routing": routing, **metadata}
+            if device_location is not None:
+                body["device_location"] = device_location  # Included in the request digest only.
             if retry_of is not None:
                 body["retry_of"] = retry_of
             cached = self.replay(s, key, body)

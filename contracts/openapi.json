@@ -7423,6 +7423,114 @@
         ],
         "title": "Config"
       },
+      "DeviceLocation": {
+        "properties": {
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "position",
+              "weather"
+            ],
+            "title": "Purpose"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "precise",
+              "approximate",
+              "city",
+              "denied",
+              "unavailable",
+              "stale"
+            ],
+            "title": "Status"
+          },
+          "latitude": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 90.0,
+                "minimum": -90.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latitude"
+          },
+          "longitude": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 180.0,
+                "minimum": -180.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Longitude"
+          },
+          "accuracy_m": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accuracy M"
+          },
+          "measured_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Measured At"
+          },
+          "city": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100,
+                "minLength": 1,
+                "pattern": "^[\\p{L}\\p{M} .’'-]+$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "City"
+          },
+          "address": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 220
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "purpose",
+          "status"
+        ],
+        "title": "DeviceLocation"
+      },
       "DevicePair": {
         "properties": {
           "name": {
@@ -9033,6 +9141,16 @@
             "maxLength": 16000,
             "minLength": 1,
             "title": "Text"
+          },
+          "device_location": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceLocation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "retry_of": {
             "anyOf": [
