@@ -10,7 +10,24 @@ from fastapi import HTTPException
 from sqlalchemy import text as sql
 
 from .document_extract import MAX_WORKBOOK_BYTES, extract
+from .mobile_document_evidence import CONTINUATION, document_evidence
 from .mobile_files import directory, parts, visible
+
+
+def withdraw_file_evidence(session, reference):
+    # The file-center transaction commits this withdrawal together with the deletion audit.
+    # Even identical bytes uploaded at the same path later are a separate owner selection.
+    session.execute(sql("""
+        UPDATE records e SET revision=e.revision+1,
+            payload=CAST((e.payload::jsonb || jsonb_build_object('attachment_file_removed', true)) AS text)
+        WHERE e.scope='owner' AND e.kind='evidence' AND e.status='active'
+          AND NOT (e.payload::jsonb ? 'attachment_file_removed')
+          AND e.id IN (
+              SELECT r.payload::jsonb->>'evidence_id' FROM chat_messages m
+              JOIN records r ON r.id=m.turn_id
+              WHERE m.role='user' AND m.type IN ('file','image') AND m.media_ref=:reference
+          )
+    """), {"reference": reference})
 
 
 def display_name(filename):
@@ -19,7 +36,8 @@ def display_name(filename):
                   flags=re.IGNORECASE) or filename
 
 
-def attachment_context(root, reference, media_type, question="", *, source_id=None, expected_digest=None):
+def attachment_context(root, reference, media_type, question="", *, source_id=None, expected_digest=None,
+                       previous_question=""):
     try:
         names = parts(reference)
     except HTTPException:
@@ -50,7 +68,7 @@ def attachment_context(root, reference, media_type, question="", *, source_id=No
         if source_id:
             digest = hashlib.sha256(data).hexdigest()
             if expected_digest and expected_digest != digest:
-                return {"unavailable": f"《{name}》的文件内容已变更。请重新选择要分析的版本。"}
+                return {"unavailable": f"《{name}》的来源不可用，文件内容已变更。请重新选择要分析的版本。"}
             provenance["_source_route"] = {"attachment_source_turn_id": source_id, "attachment_sha256": digest}
         if media_type == "image":
             return {"name": name, "image": base64.b64encode(data).decode("ascii"), **provenance}
@@ -58,19 +76,35 @@ def attachment_context(root, reference, media_type, question="", *, source_id=No
         value = result["text"]
         if suffix == ".xlsx":
             return {"name": name, "format": "xlsx", "excerpt": value, "overview": result["overview"], **provenance}
-        return {"name": name, "excerpt": value[:1200], "truncated": len(value) > 1200, **provenance}
+        evidence = document_evidence(result, question, name, previous_question,
+                                     overview=overview_request(question, name))
+        if source_id:
+            provenance["_source_route"]["attachment_locations"] = evidence.pop("locations")
+        return {"name": name, **evidence, **provenance}
     except ValueError as error:
         if str(error) == "workbook_expansion_limit":
             return {"name": name, "status": "工作簿展开后超过分析限额"}
         return {"name": name, "status": "未能读取附件内容"}
     except (HTTPException, OSError):
-        return {"name": name, "status": "未能读取附件内容"}
+        return {"unavailable": f"《{name}》的来源不可用。请重新选择要分析的文件。"}
 
 
 def turn_attachment(db, root, question, turn, metadata, allow_attachment_history=False):
     media = metadata.get("media_type", "text")
     if metadata.get("media_ref") and media in ("image", "file"):
-        return attachment_context(root, metadata["media_ref"], media, question, source_id=turn["id"])
+        with db.sessions() as s:
+            revision = s.execute(sql("""
+                SELECT e.revision FROM records e JOIN chat_messages m ON m.turn_id=:turn
+                WHERE e.id=:evidence AND e.scope='owner' AND e.kind='evidence' AND e.status='active'
+                  AND NOT (e.payload::jsonb ? 'attachment_file_removed')
+                  AND m.role='user' AND m.media_ref=:reference AND m.type=:media
+            """), {"turn": turn["id"], "evidence": turn["evidence_id"],
+                   "reference": metadata["media_ref"], "media": media}).scalar_one_or_none()
+        if revision is None:
+            return {"unavailable": "来源不可用。请重新选择要分析的文件。"}
+        result = attachment_context(root, metadata["media_ref"], media, question, source_id=turn["id"])
+        result["_source_revisions"] = {turn["evidence_id"]: revision}
+        return result
     if media not in ("text", "audio") or not allow_attachment_history:
         return None
     named = re.search(r"[^\s.]\.(?:xlsx|pdf|docx|txt|md|png|jpe?g|webp)(?![a-z0-9])", question, re.I)
@@ -85,7 +119,7 @@ def turn_attachment(db, root, question, turn, metadata, allow_attachment_history
             r"(?:那[么]?|所以|具体|再|请|帮我)*(?:为什么(?:会这样)?|怎么得出的|依据是什么|展开说说|"
             r"再解释一下|分析一下|总结一下|最[高低大小](?:的)?(?:是)?(?:哪(?:一)?(?:个|家|种)?"
             r"(?:月(?:份)?|年|季度|地区|机构|项|产品))|why|how so)[呢吗？?！!。\s]*", question.strip(), re.I)
-        if not continuation and not re.search(r"销量|销售额|合计|总计|平均值|最[高低大小]值", question):
+        if not continuation and not CONTINUATION.fullmatch(question.strip()) and not re.search(r"销量|销售额|合计|总计|平均值|最[高低大小]值", question):
             return None
     wanted = None
     if re.search(r"图片|照片|张图|幅图|this image", question, re.I):
@@ -122,9 +156,10 @@ def turn_attachment(db, root, question, turn, metadata, allow_attachment_history
                 return None
         rows = s.execute(sql("""
             SELECT m.media_ref,m.type,r.id,r.revision,e.id AS evidence_id,e.revision AS evidence_revision,
+                   e.payload::jsonb ? 'attachment_file_removed' AS removed,
                    r.payload::jsonb->'model_route'->>'attachment_sha256' AS digest
             FROM chat_messages m JOIN records r ON r.id=m.turn_id
-            JOIN records e ON e.id=r.payload::jsonb->>'evidence_id' AND e.status='active'
+            JOIN records e ON e.scope='owner' AND e.kind='evidence' AND e.id=r.payload::jsonb->>'evidence_id' AND e.status='active'
             WHERE m.session_id=:session AND m.role='user' AND m.type IN ('file','image')
               AND m.type=coalesce(CAST(:media AS text),m.type) AND r.id=coalesce(CAST(:source AS text),r.id)
               AND m.media_ref IS NOT NULL AND r.status IN ('completed','failed','interrupted') AND m.created_at<=:time
@@ -138,21 +173,24 @@ def turn_attachment(db, root, question, turn, metadata, allow_attachment_history
             if re.search(r"(?<![a-z0-9_.-])" + re.escape(name) + r"(?![a-z0-9_.-])", question, re.I):
                 matches.append((len(name), row))
         if not matches:
-            return {"unavailable": "当前会话最近的附件中没有找到这个文件名。请确认名称或重新选择文件。"}
+            return {"unavailable": "来源不可用，当前会话最近的附件中没有找到这个文件名。请确认名称或重新选择文件。"}
         row = max(matches, key=lambda match: match[0])[1]
     elif rows:
         row = rows[0]
     else:
-        return {"unavailable": "当前会话中没有可读取的对应附件。请重新选择要分析的文件。"}
+        return {"unavailable": "来源不可用，当前会话中没有可读取的对应附件。请重新选择要分析的文件。"}
+    if row["removed"]:
+        return {"unavailable": "来源不可用，原附件已删除。请重新选择要分析的文件。"}
     result = attachment_context(root, row["media_ref"], row["type"], question, source_id=row["id"],
-                                expected_digest=expected or row["digest"])
+                                expected_digest=expected or row["digest"],
+                                previous_question=previous["data"]["text"] if previous else "")
     result["_source_revisions"] = {row["id"]: row["revision"], row["evidence_id"]: row["evidence_revision"]}
     if previous:
         result["_source_revisions"][previous["id"]] = previous["revision"]
     return result
 
 
-def workbook_overview_request(question, name):
+def overview_request(question, name):
     if question.strip().casefold() == name.casefold():
         return True
     return bool(re.fullmatch(r"(?:请|可以|麻烦|能否|帮忙|帮我|给我|你)*(?:分析|总结|解读|概括|介绍|看看|看一下)"
@@ -169,6 +207,6 @@ def direct_attachment_reply(question, attachment):
     name = attachment["name"]
     if "status" in attachment:
         return f"已收到《{name}》的附件引用。{attachment['status']}。"
-    if attachment.get("format") == "xlsx" and workbook_overview_request(question, name):
+    if attachment.get("format") == "xlsx" and overview_request(question, name):
         return f"《{name}》\n\n{attachment['overview']}"
     return None

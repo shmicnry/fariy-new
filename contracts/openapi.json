@@ -8530,7 +8530,9 @@
             "type": "string",
             "enum": [
               "no_receipt",
-              "reminder_created"
+              "reminder_created",
+              "reminder_rescheduled",
+              "reminder_cancelled"
             ],
             "title": "Status"
           }

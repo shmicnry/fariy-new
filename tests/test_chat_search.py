@@ -158,3 +158,33 @@ def test_five_day_weather_stream_delivers_forecasts_and_saves_reply(tmp_path, mo
         assert "未来7天" in send("查合肥未来一周天气", "week")["reply"]
         assert "1 至 7 天" in send("合肥未来十天天气", "limit")["reply"]
         assert upstream_calls == ["geocoding-api.open-meteo.com", "api.open-meteo.com"]
+
+
+def test_weather_followups_reuse_only_the_active_public_forecast(tmp_path, monkeypatch):
+    from fairy.weather import CityForecasts
+
+    monkeypatch.setenv("FAIRY_SEARXNG_PORT", "8081")
+    lookups = []
+
+    async def forecast(self, city, day, count=1):
+        lookups.append((city, day, count))
+        return f"{city} {day} {count} 天预报"
+
+    monkeypatch.setattr(CityForecasts, "reply", forecast)
+    with TestClient(create_app(postgres_url(tmp_path), token="t")) as c:
+        c.headers["Authorization"] = "Bearer t"
+        topic, other = [c.post("/v2/sessions", json={"title": name}).json()["session_id"]
+                        for name in ("出行", "另一个话题")]
+
+        def send(question, key, session=topic):
+            response = c.post("/v2/turns/stream", json={"text": question, "session_id": session},
+                              headers={"Idempotency-Key": key})
+            return json.loads(response.text.splitlines()[-1])["turn"]
+
+        send("上海今天天气", "forecast")
+        assert "上海 明天" in (send("那明天呢？", "next-day")["reply"] or "")
+        assert "合肥 明天" in (send("那合肥呢？", "next-city")["reply"] or "")
+        send("明天呢", "other-topic", other)
+        send("你能干啥呢", "switch-topic")
+        send("那后天呢", "not-weather")
+        assert lookups == [("上海", "今天", 1), ("上海", "明天", 1), ("合肥", "明天", 1)]

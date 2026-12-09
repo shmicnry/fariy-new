@@ -59,12 +59,16 @@ class MemoryService(Service):
                 memory_status = "unavailable"
             else:
                 memory_status = "not_written"
+            reminder = data.get("reminder") or {}
+            execution = "no_receipt"
+            if reminder.get("card_id") and reminder.get("state") in ("created", "rescheduled", "cancelled"):
+                execution = "reminder_" + reminder["state"]
             return {
                 "turn_id": turn.id,
                 "input": {"status": "received" if received else "unverified"},
                 "processing": {"status": processing, "understanding_verified": False},
                 "memory": {"status": memory_status, "counts": counts},
-                "execution": {"status": "reminder_created" if (data.get("reminder") or {}).get("card_id") else "no_receipt"},
+                "execution": {"status": execution},
             }
 
     def ground_memory_reply(self, text, proposal_ids, user_text=""):

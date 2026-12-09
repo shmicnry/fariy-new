@@ -36,7 +36,8 @@ from .assessments import (
     RunInput,
 )
 from .mobile_files import register_mobile_files
-from .mobile_attachments import direct_attachment_reply, turn_attachment
+from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
+from . import chat_reminder_list
 from .chat_reminders import finish_chat_reminder
 from . import chat_voice
 from .link_fetch import fetch_text, validate_url
@@ -111,7 +112,7 @@ class ReceiptMemory(Strict):
 
 
 class ReceiptExecution(Strict):
-    status: Literal["no_receipt", "reminder_created"]
+    status: Literal["no_receipt", "reminder_created", "reminder_rescheduled", "reminder_cancelled"]
 
 
 class TurnReceipt(Strict):
@@ -476,6 +477,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 reply = "你可以这样用我：\n\n" + "\n\n".join(actions.values())
                 return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities"})
             if conversational and owner_chat:
+                schedule = chat_reminder_list.answer_if_requested(service, text, timezone_name)
+                if schedule is not None:
+                    reply, sources = schedule
+                    return service.finish_turn(r["id"], text=reply, snapshot=sources,
+                                               metadata={"provider": "reminders", "cloud_used": False})
                 reminder = finish_chat_reminder(service, {**r, "text": text}, timezone_name=timezone_name)
                 if reminder is not None:
                     return reminder
@@ -1488,6 +1494,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         with db.tx() as tx:
             db.emit(tx, "file_audit", "file.delete_requested", details)
         with db.tx() as tx:
+            if not is_dir:
+                withdraw_file_evidence(tx, path)
             db.emit(tx, "file_audit", "file.deleted", details)
             tx.flush()
             yield

@@ -193,12 +193,12 @@ class Service:
             recalled = self.recall(query)["results"]
         with self.db.sessions() as s:
             entries, snapshot, used, omitted = [], {}, 0, 0
-            candidates = []
+            memories, dialogue = [], []
             for memory in recalled:
                 current = self.get(s, memory["id"])
                 if current.revision != memory["revision"] or current.scope != "owner":
                     continue
-                candidates.append(
+                memories.append(
                     (
                         current,
                         {
@@ -220,7 +220,7 @@ class Service:
                 sql_text("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic")
                 .bindparams(topic=session_id or "legacy"),
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(6)).all()
-            for turn in reversed(recent):
+            for turn in recent:
                 d = json.loads(turn.payload)
                 origin = (d.get("model_route") or {}).get("attachment_source_turn_id")
                 if not origin and d.get("media_type") in ("image", "file"):
@@ -234,7 +234,7 @@ class Service:
                     continue
                 if not session_id and datetime.fromisoformat(turn.created_at) < datetime.now(timezone.utc) - timedelta(days=7):
                     continue
-                candidates.append(
+                dialogue.append(
                     (
                         turn,
                         {
@@ -245,7 +245,11 @@ class Service:
                         },
                     )
                 )
-            for row, entry in candidates:
+            verified = [pair for pair in memories if pair[1].get("recall_mode") == "source_lookup"]
+            background = [pair for pair in memories if pair[1].get("recall_mode") != "source_lookup"]
+            kept_dialogue = []
+            dialogue_cutoff = False
+            for row, entry in verified + dialogue + background:
                 data = json.loads(row.payload)
                 ids = [row.id] + data.get("source_ids", [])
                 refs = [s.get(Record, id) for id in ids]
@@ -256,15 +260,25 @@ class Service:
                     and entry["text"] in json.loads(ref.payload).get("text", "") for ref in refs[1:]
                 ):
                     continue
-                encoded = json.dumps(entry, ensure_ascii=False)
-                if used + len(encoded) > 12000:
+                # Dialogue provenance stays server-side for deletion checks. Its growing
+                # list of source IDs does not consume the model's conversation budget.
+                is_dialogue = entry["kind"] == "recent_dialogue"
+                size = (len(entry["user"]) + len(entry["assistant"]) if is_dialogue
+                        else len(json.dumps(entry, ensure_ascii=False)))
+                if used + size > 12000 or (is_dialogue and dialogue_cutoff):
+                    # Older turns can contradict a newer correction we could not fit.
+                    if is_dialogue:
+                        dialogue_cutoff = True
                     omitted += 1
                     continue
-                used += len(encoded)
-                entries.append(entry)
+                used += size
+                if is_dialogue:
+                    kept_dialogue.append(entry)
+                else:
+                    entries.append(entry)
                 snapshot.update({x.id: x.revision for x in refs})
             return {
-                "entries": entries,
+                "entries": entries + kept_dialogue[::-1],
                 "omitted": omitted,
                 "budget_unit": "characters",
             }, snapshot
@@ -430,11 +444,17 @@ class Service:
             data["source_ids"] = list(
                 dict.fromkeys(data.get("source_ids", []) + list(snapshot or {}))
             )
+            if (metadata or {}).get("attachment_source_turn_id") == id and "user" in data.get("hidden_roles", []):
+                error = "context_snapshot_invalidated"
+                text = None
             if reminder_draft_id and not error:
                 from .chat_reminders import consume_draft
                 if not consume_draft(s, reminder_draft_id):
                     text = "这条待确认提醒已失效。请重新告诉我提醒内容和时间。"
                     reminder = None
+            if reminder and reminder.get("edit") and not error:
+                from .chat_reminders import apply_edit
+                reminder, text = apply_edit(self, s, reminder, text)
             r.status = "failed" if error else "completed"
             data.update(reply=text, error=error, finished_at=now())
             if metadata:
@@ -448,6 +468,7 @@ class Service:
                         card = self.db.add(s, "owner", "card", payload)
                         self.db.emit(s, "owner", "card.created", {"id": card.id})
                         data["reminder"]["card_id"] = card.id
+                        data["reminder"]["card_revision"] = card.revision
                 if focus:
                     data["focus"] = focus
                 if practice:

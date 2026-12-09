@@ -5,7 +5,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from sqlalchemy import select, text as sql
+from sqlalchemy import select, text as sql, tuple_
 
 from . import web_search
 from .store import Record
@@ -44,16 +44,20 @@ CLARIFY = "请单独告诉我要搜索的公开主题，例如「联网查 Swift
 
 def previous_weather_request(db, session_id, turn_id):
     with db.sessions() as session:
-        prior = session.scalar(select(Record.payload).where(
-            Record.scope == "owner", Record.kind == "turn", Record.id != turn_id,
+        current = session.get(Record, turn_id)
+        if current is None:
+            return None
+        prior = session.execute(select(Record.payload, Record.status).where(
+            Record.scope == "owner", Record.kind == "turn",
+            tuple_(Record.created_at, Record.id) < (current.created_at, current.id),
             sql("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic").bindparams(topic=session_id or "legacy"),
-        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
-    if prior:
-        data = json.loads(prior)
+        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1)).first()
+    if prior and prior.status == "completed":
+        data = json.loads(prior.payload)
         if not data.get("hidden_roles"):
             route = data.get("model_route") or {}
             if route.get("weather_day"):
-                return route["weather_day"], route.get("forecast_days", 1)
+                return route
     return None
 
 
@@ -80,11 +84,25 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
         if place in CITIES or await router.public_search_keywords(place, city_only=True) == place:
             return await weather_reply(place, day, forecasts, router, count)
     if not command:
-        if not re.fullmatch(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z -]{1,24}", city) or PRIVATE.search(city):
+        # A follow-up can reuse only the public place and dates from the preceding turn.
+        followup = re.fullmatch(rf"(?:那|那么)?(?P<day>{DAY})(?:呢|的呢)?", phrase)
+        next_city = re.fullmatch(r"(?:那|那么)?([\u4e00-\u9fff]{2,8}?)市?呢", phrase)
+        if next_city and not followup:
+            city = next_city[1]
+        if not followup and (not re.fullmatch(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z -]{1,24}", city) or PRIVATE.search(city)):
             return None
         requested = previous_weather_request(db, session_id, turn_id)
-        if requested and (city in CITIES or await router.public_search_keywords(city, city_only=True) == city):
-            return await weather_reply(city, requested[0], forecasts, router, requested[1])
+        if not requested or not web_search.search_url():
+            return None
+        if followup:
+            place = requested.get("weather_city")
+            if place:
+                return await weather_reply(place, followup["day"], forecasts, router, 1)
+            return "你想查哪个城市的天气？", {"weather_day": followup["day"], "forecast_days": 1}
+        # Free-form city validation applies only when Fairy actually asked for a city.
+        if city in CITIES or (not requested.get("weather_city") and
+                              await router.public_search_keywords(city, city_only=True) == city):
+            return await weather_reply(city, requested["weather_day"], forecasts, router, requested.get("forecast_days", 1))
         return None
     if not command["web"] and any(word in subject for word in ("记忆", "资料库", "聊天记录", "历史对话", "我的文件")):
         return None
@@ -103,9 +121,10 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
 async def weather_reply(city, day, forecasts, router, count):
     answer = await forecasts.reply(city, day, count)
     if answer:
-        return answer, {"provider": "open-meteo"}
+        return answer, {"provider": "open-meteo", "weather_city": city, "weather_day": day, "forecast_days": count}
     period = day if count == 1 else f"未来{count}天"
-    return await search_reply(f"{city} {period} 天气", router, weather=True)
+    reply, route = await search_reply(f"{city} {period} 天气", router, weather=True)
+    return reply, {**route, "weather_city": city, "weather_day": day, "forecast_days": count}
 
 
 async def search_reply(keywords, router, weather=False):

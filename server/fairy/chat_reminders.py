@@ -7,7 +7,7 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select, text as sql
+from sqlalchemy import select, text as sql, tuple_
 
 from .store import Record
 
@@ -102,17 +102,17 @@ def clarification_options(expression, now):
     return options[:2]
 
 
-def prior_draft(service, turn):
+def previous_turn(service, turn):
     with service.db.sessions() as session:
         row = session.scalar(select(Record).where(
-            Record.scope == "owner", Record.kind == "turn", Record.id != turn["id"],
+            Record.scope == "owner", Record.kind == "turn",
+            tuple_(Record.created_at, Record.id) < (turn["created_at"], turn["id"]),
             sql("coalesce(payload::jsonb->>'session_id','legacy') = :topic").bindparams(topic=turn.get("session_id") or "legacy"),
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
         if row and row.status == "completed":
             data = json.loads(row.payload)
-            reminder = data.get("reminder") or {}
-            if reminder.get("state") == "pending" and not data.get("hidden_roles"):
-                return {**reminder, "turn_id": row.id}
+            if not data.get("hidden_roles"):
+                return {**data, "id": row.id, "revision": row.revision}
     return None
 
 
@@ -130,14 +130,24 @@ def consume_draft(session, draft_id):
 
 
 def request_parts(phrase):
+    # A polite question with a concrete task and time is an actionable request.
+    polite = re.fullmatch(r"(?:请问)?(?:你)?(?:可不可以|能不能|可以|能否|能)(.+?)(?:吗|么)?[?？]?", phrase)
+    if polite:
+        parsed = _request_parts(polite[1])
+        return parsed if parsed and all(parsed) else None
+    return _request_parts(phrase)
+
+
+def _request_parts(phrase):
     if re.search(r"(?:是什么意思|怎么翻译|怎么说|这句话|吗|[?？])$", phrase):
         return None
-    prefix, marker, task = phrase.partition("提醒我")
+    marker = re.search(r"提醒我|(?:给我|向我)(?:发送|发个|发一条)提醒", phrase)
     if not marker:
         return None
+    prefix, task = phrase[:marker.start()], phrase[marker.end():].lstrip("，,、 ")
     prefix = POLITE.sub("", prefix.strip()).strip()
     if prefix:
-        timing = re.sub(r"(?:的时候|钟)?[,，\s]*(?:请|记得)?$", "", prefix)
+        timing = expand_day(re.sub(r"(?:的时候|钟)?[,，\s]*(?:请|记得)?$", "", prefix))
         if not (WHEN.fullmatch(timing) or RELATIVE.fullmatch(timing)):
             return None
         return task.strip(), timing
@@ -145,55 +155,182 @@ def request_parts(phrase):
     trailing = re.split(r"[,，]", task)
     if len(trailing) == 2:
         title, timing = (part.strip() for part in trailing)
+        timing = expand_day(timing)
         if WHEN.fullmatch(timing) or RELATIVE.fullmatch(timing):
             return title, timing
-    task = task.removeprefix("在")
+    task = expand_day(task.removeprefix("在"))
     timing = RELATIVE.match(task) or WHEN.match(task)
     if timing:
         return TAIL.sub("", task[timing.end():]), timing[0]
     return task, ""
 
 
+CANCEL = {"算了", "取消", "不用了", "取消提醒", "取消这个提醒", "把提醒取消", "不用提醒我了", "算了,不用提醒我了"}
+REFERENCE = {"", "这个", "这件事", "那个", "那件事", "这件事情", "做这件事", "做那件事", "一下", "我一下"}
+CONFIRM = {"对", "对的", "是", "是的", "好", "好的", "确认", "没错"}
+MOVE = re.compile(r"(?:那就|那|请|帮我)?(?:把(?:这个|这条)?提醒)?改(?:到|成|为)(.+?)(?:吧)?$")
+
+
+def expand_day(expression):
+    for short, full in (("明早", "明天上午"), ("明晚", "明天晚上"), ("今晚", "今天晚上"), ("今早", "今天上午")):
+        if expression.startswith(short):
+            return full + expression[len(short):]
+    return expression
+
+
+def edit_expression(expression, original):
+    if RELATIVE.fullmatch(expression):
+        return expression
+    clock = WHEN.fullmatch(expression)
+    part = clock or PART.fullmatch(expression)
+    if not part:
+        return None
+    day = part["day"] or original.date().isoformat()
+    if clock:
+        return day + (part["period"] or "") + expression[clock.start("h"):]
+    if part["period"]:
+        return f"{day}{part['period']}{original.hour % 12 or 12}点{original.minute}分"
+    return f"{day} {original:%H:%M}"
+
+
+def apply_edit(service, session, reminder, reply):
+    """Apply an edit inside the same owner transaction as its turn and receipt."""
+    result = dict(reminder)
+    source_id = result.pop("edit")
+    source = session.get(Record, source_id)
+    changed = "这条提醒已有变化，请查看当前的提醒记录。"
+    if not source or source.scope != "owner" or source.kind != "turn" or source.status != "completed":
+        return None, changed
+    data = json.loads(source.payload)
+    previous = data.get("reminder") or {}
+    if data.get("hidden_roles") or not previous.get("card_id"):
+        return None, changed
+    card = session.get(Record, previous["card_id"])
+    if not card or card.scope != "owner" or card.kind != "card" or card.status != "active":
+        return None, changed
+    payload = json.loads(card.payload)
+    if payload.get("reminded_at"):
+        return None, "这条提醒已经到点并已送达提醒中心。需要再提醒一次，可以告诉我新的时间。"
+    if (payload.get("subtype") != "reminder" or payload.get("remind_at") != previous.get("remind_at")
+            or card.revision != previous.get("card_revision", 1)):
+        return None, changed
+    if result["state"] == "pending":
+        result["edit_target"] = source_id
+        return result, reply
+    payload["remind_at"] = result.get("remind_at")
+    if result["state"] == "cancelled":
+        card.status = "cancelled"
+    card.payload = json.dumps(payload, ensure_ascii=False)
+    card.revision += 1
+    service.db.emit(session, "owner", "card.updated", {"id": card.id, "revision": card.revision})
+    return {**result, "card_id": card.id, "card_revision": card.revision}, reply
+
+
+def clarify_time(expression, phrase):
+    phrase = expand_day(phrase)
+    if RELATIVE.fullmatch(phrase):
+        return phrase
+    clock = WHEN.fullmatch(phrase)
+    new = clock or (PART.fullmatch(phrase) if phrase else None)
+    if not new:
+        return None
+    earlier = WHEN.fullmatch(expression) or PART.fullmatch(expression)
+    if not earlier:
+        return phrase
+    day = new["day"] or earlier["day"] or ""
+    period = new["period"] or (earlier["period"] if not clock or not clock["digital"] else "") or ""
+    timing = clock or (earlier if "h" in earlier.groupdict() else None)
+    return day + period + (timing[0][timing.start("h"):] if timing else "")
+
+
+def ask_for_title(service, turn, prior, expression, zone, due):
+    candidate = re.fullmatch(r"我(?:要|需要|得|打算)([^，,。！？!?；;、\n]{2,80})[。！!]?", (prior or {}).get("text", ""))
+    task = candidate[1] if candidate and not re.search("然后|还要|还得|或者|并且", candidate[1]) else ""
+    snapshot = {prior["id"]: prior["revision"]} if task else None
+    reminder = {"state": "pending", "title": task, "expression": expression, "timezone": zone.key,
+                "awaiting_title": True}
+    if due:
+        reminder["fixed_time"] = due.isoformat()
+    if snapshot:
+        reminder["suggested_source"] = snapshot
+    when = due.strftime("%m月%d日 %H:%M") if due else ""
+    reply = f"你想让我{when}提醒你“{task}”，对吗？" if task else f"{when}要提醒你做什么？"
+    return service.finish_turn(turn["id"], text=reply, reminder=reminder, snapshot=snapshot)
+
+
 def finish_chat_reminder(service, turn, timezone_name=None):
     phrase = unicodedata.normalize("NFKC", turn["text"]).strip().strip("。!！").strip()
     parts = request_parts(phrase)
-    draft_id = None
-    if parts is None:
-        clock = WHEN.fullmatch(phrase)
-        partial = PART.fullmatch(phrase) if phrase else None
-        cancel = phrase in ("算了", "取消", "不用了", "取消提醒")
-        if not (clock or partial or RELATIVE.fullmatch(phrase) or cancel):
-            return None
-        draft = prior_draft(service, turn)
-        if not draft:
-            return None
-        draft_id = draft["turn_id"]
-        if cancel:
+    draft_id = edit = snapshot = None
+    prior = previous_turn(service, turn) if parts is None or parts[0] in REFERENCE else None
+    previous = (prior or {}).get("reminder") or {}
+    if parts is not None:
+        task, expression = parts
+    elif previous.get("state") == "pending":
+        draft_id = prior["id"]
+        timezone_name = previous.get("timezone") or timezone_name
+        if phrase in CANCEL:
             return service.finish_turn(turn["id"], text="好的，已取消这次提醒请求。",
                                        reminder={"state": "cancelled"}, reminder_draft_id=draft_id)
-        task = draft["title"]
-        expression = phrase
-        previous = WHEN.fullmatch(draft["expression"]) or PART.fullmatch(draft["expression"])
-        if previous and (clock or partial):
-            new = clock or partial
-            day = new["day"] or previous["day"] or ""
-            period = new["period"] or (previous["period"] if not clock or not clock["digital"] else "") or ""
-            timing = clock or (previous if "h" in previous.groupdict() else None)
-            expression = day + period + (timing[0][timing.start("h"):] if timing else "")
-        timezone_name = draft.get("timezone") or timezone_name
+        task, expression = previous["title"], previous["expression"]
+        edit = previous.get("edit_target")
+        if previous.get("awaiting_title"):
+            if phrase in ("不", "不对", "不是", "不是这件事"):
+                draft = {k: v for k, v in previous.items() if k != "suggested_source"}
+                draft["title"] = ""
+                return service.finish_turn(turn["id"], text="好，那要提醒你做什么？",
+                                           reminder=draft, reminder_draft_id=draft_id)
+            if previous.get("suggested_source") and phrase in CONFIRM:
+                snapshot = previous["suggested_source"]
+            elif (not phrase or phrase in CONFIRM | REFERENCE or len(phrase) > 200
+                  or re.search(r"[？?]|^(?:为什么|怎么|你能|你会)", phrase)):
+                return None
+            else:
+                task = phrase
+        else:
+            snapshot = previous.get("suggested_source")
+            expression = clarify_time(expression, phrase)
+            if expression is None:
+                return None
+    elif previous.get("state") in ("created", "rescheduled") and previous.get("card_id"):
+        task = previous["title"]
+        edit = prior["id"]
+        timezone_name = previous.get("timezone") or timezone_name
+        if phrase in CANCEL:
+            return service.finish_turn(turn["id"], text=f"好，已取消“{task}”的提醒。",
+                                       reminder={"state": "cancelled", "title": task, "edit": edit})
+        move = MOVE.fullmatch(phrase)
+        if not move:
+            return None
+        expression = edit_expression(expand_day(move[1]), datetime.fromisoformat(previous["remind_at"]))
+        if not expression:
+            return None
     else:
-        task, expression = parts
-    if not task or len(task) > 2000:
-        return service.finish_turn(turn["id"], text="请把提醒内容和时间一起告诉我，例如“明天下午三点提醒我喝水”。")
+        return None
     zone = local_zone(timezone_name)
     if zone is None:
         return service.finish_turn(turn["id"], text="未能识别设备或服务器的时区，请检查时区设置后重新发送。")
     instant = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
-    due, question = resolve_time(expression, instant)
+    fixed_time = previous.get("fixed_time") if draft_id else None
+    if fixed_time:
+        due = datetime.fromisoformat(fixed_time)
+        question = "这个时间已经过去了。想换到什么时候？" if due <= instant else None
+    else:
+        due, question = resolve_time(expression, instant)
+    if parts is not None and task in REFERENCE:
+        return ask_for_title(service, turn, prior, expression, zone, due)
+    if not task or len(task) > 2000:
+        return service.finish_turn(turn["id"], text="请把提醒内容和时间一起告诉我，例如“明天下午三点提醒我喝水”。")
+    reminder = {"title": task, "timezone": zone.key}
+    if edit:
+        reminder["edit"] = edit
     if question:
-        reminder = {"state": "pending", "title": task, "expression": expression, "timezone": zone.key}
-        reminder["options"] = clarification_options(expression, instant)
-        return service.finish_turn(turn["id"], text=f"关于“{task}”，{question}（{zone.key}）", reminder=reminder, reminder_draft_id=draft_id)
-    reminder = {"state": "created", "title": task, "remind_at": due.isoformat(), "timezone": zone.key}
-    reply = f"已创建“{task}”提醒，时间是 {due:%Y-%m-%d %H:%M}（{zone.key}）。"
-    return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id)
+        if snapshot:
+            reminder["suggested_source"] = snapshot
+        reminder.update(state="pending", expression=expression, options=clarification_options(expression, instant))
+        reply = f"关于“{task}”，{question}（{zone.key}）"
+    else:
+        reminder.update(state="rescheduled" if edit else "created", remind_at=due.isoformat())
+        reply = (f"好，“{task}”改到 {due:%Y-%m-%d %H:%M}（{zone.key}）提醒你。" if edit else
+                 f"已创建“{task}”提醒，时间是 {due:%Y-%m-%d %H:%M}（{zone.key}）。")
+    return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id, snapshot=snapshot)
