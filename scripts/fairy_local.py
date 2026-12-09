@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -150,21 +151,105 @@ def ignore_storage(selection):
         run("git", "-C", selection, "check-ignore", "-q", "fairy-data-v1/")
 
 
+def volume_id(path):
+    if path.parts[:2] != ("/", "Volumes"):
+        return None
+    mount = Path(*path.parts[:3])
+    if len(path.parts) < 3 or mount.is_symlink() or not os.path.ismount(mount):
+        raise RuntimeError(f"请接回并挂载原数据盘：{mount}")
+    info = plistlib.loads(run("/usr/sbin/diskutil", "info", "-plist", mount, capture_output=True).stdout)
+    if not info.get("VolumeUUID"):
+        raise RuntimeError(f"无法核对数据盘标识：{mount}")
+    return info["VolumeUUID"]
+
+
+def bound_root(config):
+    root = Path(config["data_dir"])
+    identity = volume_id(root)
+    marker = root / ".fairy-storage"
+    if (config.get("volume_uuid") and identity != config["volume_uuid"]
+            or root.resolve() != root or marker.is_symlink() or not marker.is_file()
+            or not config.get("marker") or marker.read_text().strip() != config["marker"]):
+        raise RuntimeError(f"数据目录标识已变化，请接回原数据盘：{root}")
+    return root
+
+
 def count_records(pg, db_url):
-    return run(pg / "psql", db_url, "-XAt", "--set", "ON_ERROR_STOP=1", "-c",
-               "SELECT kind, count(*) FROM records GROUP BY kind ORDER BY kind",
-               capture_output=True, text=True).stdout.splitlines()
+    # Include projected chat history, events, request receipts and version tables.
+    query = r"""SELECT format('SELECT %L, count(*) FROM %I.%I', tablename, schemaname, tablename)
+               FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename
+               \gexec"""
+    return run(pg / "psql", db_url, "-XAt", "--set", "ON_ERROR_STOP=1",
+               input=query + "\n", capture_output=True, text=True).stdout.splitlines()
+
+
+DATA_DIRS = ("state", "models", "backups", "transfers", "integrations", "identity", "files", "skills")
+
+
+def data_entries(source):
+    if source == SUPPORT:
+        return [source / name for name in DATA_DIRS if (source / name).exists()]
+    return sorted(entry for entry in source.iterdir() if entry.name not in {"database", ".fairy-storage"})
+
+
+def check_capacity(source, selection, pg, db_url):
+    required = 64 * 1024 * 1024  # initial PostgreSQL catalog and WAL
+    if db_url:
+        size = run(pg / "psql", db_url, "-XAt", "--set", "ON_ERROR_STOP=1", "-c",
+                   "SELECT pg_database_size(current_database())", capture_output=True, text=True).stdout
+        required += 2 * int(size.strip())  # staging dump plus restored database
+    for entry in data_entries(source):
+        required += entry.lstat().st_size
+        if entry.is_dir() and not entry.is_symlink():
+            for directory, _, files in os.walk(entry):
+                required += sum((Path(directory) / name).lstat().st_size for name in files)
+    if shutil.disk_usage(selection).free < required:
+        raise RuntimeError(f"目标可用空间不足，预计至少需要 {required:,} 字节。")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def copy_entry(source, origin, destination):
+    if origin.is_symlink():
+        resolved = origin.resolve(strict=True)
+        if resolved.is_relative_to(source):
+            destination.symlink_to(os.path.relpath(resolved, origin.parent))
+        elif origin.is_relative_to(source / "models/mlx-env"):
+            # The venv's Python executable can reference the host Python installation.
+            destination.symlink_to(resolved)
+        else:
+            raise RuntimeError(f"数据包含指向根目录以外的链接，请先核对：{origin}")
+    elif origin.is_dir():
+        destination.mkdir(mode=0o700)
+        for child in origin.iterdir():
+            if origin == source / "state" and child.name in {"worker.pid", "worker-status.json"}:
+                continue
+            copy_entry(source, child, destination / child.name)
+        shutil.copystat(origin, destination)
+    elif origin.is_file():
+        shutil.copy2(origin, destination)
+        if digest(origin) != digest(destination):
+            raise RuntimeError(f"文件哈希校验失败：{origin}")
+    else:
+        raise RuntimeError(f"无法迁移特殊文件：{origin}")
 
 
 def copy_data(source, target, pg, dump, expected):
     target.mkdir(mode=0o700)
-    for folder in ("state", "models", "backups", "transfers", "integrations", "identity"):
-        destination = target / folder
-        origin = source / folder
-        if origin.is_dir():
-            shutil.copytree(origin, destination, ignore=shutil.ignore_patterns("worker.pid", "worker-status.json"))
-        else:
-            destination.mkdir(mode=0o700)
+    for origin in data_entries(source):
+        copy_entry(source, origin, target / origin.name)
+    if source == SUPPORT:
+        for name in ("files", "transfers"):
+            legacy = target / "state" / name
+            if legacy.is_dir():
+                if (target / name).exists():
+                    raise RuntimeError(f"旧版与当前数据目录均有 {name}，请先核对内容。")
+                legacy.rename(target / name)
+    for name in DATA_DIRS:
+        (target / name).mkdir(mode=0o700, exist_ok=True)
     pg_root = target / "database"
     run(pg / "initdb", "-D", pg_root, "--auth-local=peer", "--auth-host=scram-sha-256",
         "--username", OWNER, "--no-locale", "--encoding=UTF8", stdout=subprocess.DEVNULL)
@@ -175,8 +260,9 @@ def copy_data(source, target, pg, dump, expected):
         if dump:
             run(pg / "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
                 "--dbname", database_url(), dump)
-            assert count_records(pg, database_url()) == expected, "Restored record counts differ"
-            shutil.copy2(dump, target / "backups" / f"migration-{time.strftime('%Y%m%d-%H%M%S')}.dump")
+            if count_records(pg, database_url()) != expected:
+                raise RuntimeError("恢复后数据库表记录数不同。")
+            dump.rename(target / "backups" / f"migration-{uuid4().hex}.dump")
     finally:
         if (pg_root / "postmaster.pid").exists():
             run(pg / "pg_ctl", "-D", pg_root, "-w", "-m", "fast", "stop")
@@ -244,31 +330,39 @@ def install_agents(python):
 
 def install(selection):
     source = Path(__file__).resolve().parents[1]
-    selection = selection.expanduser().resolve(strict=True)
-    if not selection.is_dir():
-        raise RuntimeError("请选择已有目录。")
+    selection = selection.expanduser().absolute()
+    volume = volume_id(selection)
+    selection = selection.resolve(strict=True)
+    if not selection.is_dir() or volume_id(selection) != volume:
+        raise RuntimeError("请选择已挂载的可写数据目录。")
     destination = selection / "fairy-data-v1"
     marker_file = destination / ".fairy-storage"
-    if destination.is_symlink() or (destination.exists() and not marker_file.is_file()):
-        raise RuntimeError("目标位置已有非 Fairy 数据。请另选文件夹。")
     old_config = CONFIG.read_bytes() if CONFIG.exists() else None
     binding = json.loads(old_config) if old_config else {}
-    old_root = Path(binding["data_dir"]) if binding else SUPPORT
-    if marker_file.is_symlink():
-        raise RuntimeError("Fairy 数据目录标识是符号链接，请核对磁盘。")
-    if destination == old_root and (
-        not marker_file.is_file() or marker_file.read_text().strip() != binding.get("marker")
-    ):
-        raise RuntimeError("数据目录标识已变化，请接回原数据盘后重试。")
+    old_root = bound_root(binding) if binding else SUPPORT
+    if destination.is_symlink() or marker_file.is_symlink() or (destination.exists() and not marker_file.is_file()):
+        raise RuntimeError("目标位置已有非 Fairy 数据。请另选文件夹。")
+    if binding and old_root != destination:
+        if destination.exists():
+            raise RuntimeError("目标位置已有 Fairy 数据。请选择空目标并保留原目录。")
+        if selection.is_relative_to(old_root):
+            raise RuntimeError("目标不能位于原数据目录内。")
+    if not binding and any(selection.is_relative_to(SUPPORT / name) for name in DATA_DIRS):
+        raise RuntimeError("目标不能位于旧版业务目录内。")
     pg = ensure_postgres()
     ignore_storage(selection)
     if not TOKEN.exists():
         atomic(TOKEN, secrets.token_urlsafe(32).encode())
     old_database = previous_database()
+    if not binding and old_database and marker_file.exists():
+        raise RuntimeError("目标位置已有 Fairy 数据。请选择空目标以迁移旧数据库。")
+    if not marker_file.exists():
+        check_capacity(old_root, selection, pg, old_database)
     if loaded("api") and api("/v2/duplex/status")["active_sessions"]:
         raise RuntimeError("请先结束当前语音会话。")
     previous = {role: (plist(role).read_bytes(), loaded(role)) for role in LABELS if plist(role).is_file()}
-    with tempfile.TemporaryDirectory(prefix=".fairy-migration-", dir=RUNTIME.parent) as scratch:
+    with (tempfile.TemporaryDirectory(prefix=".fairy-migration-", dir=RUNTIME.parent) as scratch,
+          tempfile.TemporaryDirectory(prefix=".fairy-staging-", dir=selection) as staging):
         saved = Path(scratch)
         prior_runtime = RUNTIME.with_name(RUNTIME.name + ".previous-" + uuid4().hex)
         activated = False
@@ -278,21 +372,20 @@ def install(selection):
             dump = None
             expected = None
             if old_database and not marker_file.exists():
-                dump = saved / "database.dump"
+                dump = Path(staging) / "database.dump"
                 run(pg / "pg_dump", "--format=custom", "--no-owner", "--no-acl", "--file", dump, old_database)
                 expected = count_records(pg, old_database)
             stop("postgres")
             if marker_file.is_file():
                 marker = marker_file.read_text().strip()
             else:
-                with tempfile.TemporaryDirectory(prefix=".fairy-staging-", dir=selection) as stage:
-                    staged = Path(stage) / "data"
-                    marker = copy_data(old_root, staged, pg, dump, expected)
-                    staged.rename(destination)
+                staged = Path(staging) / "data"
+                marker = copy_data(old_root, staged, pg, dump, expected)
+                staged.rename(destination)
                 if expected:
-                    print(f"已核对 {len(expected)} 类数据库记录。", flush=True)
+                    print(f"已核对 {len(expected)} 个数据库表的记录数。", flush=True)
             atomic(CONFIG, json.dumps({
-                "data_dir": str(destination), "marker": marker, "pg_bin": str(pg),
+                "data_dir": str(destination), "marker": marker, "pg_bin": str(pg), "volume_uuid": volume,
             }, ensure_ascii=False, indent=2).encode())
             stage = saved / "next-runtime"
             stage_runtime(source, stage)
@@ -339,10 +432,17 @@ def install(selection):
 
 def run_service(role):
     config = json.loads(CONFIG.read_text())
-    root = Path(config["data_dir"])
-    if (root / ".fairy-storage").read_text().strip() != config["marker"]:
-        raise RuntimeError("Fairy 数据目录不可用或与所选磁盘不符。")
-    pg = Path(config["pg_bin"])
+    root = bound_root(config)
+    # Keep the verified filesystem busy while launchd services use absolute paths.
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.set_inheritable(root_fd, True)
+        launch_service(role, root, Path(config["pg_bin"]))
+    finally:
+        os.close(root_fd)
+
+
+def launch_service(role, root, pg):
     env = os.environ.copy()
     env.update({
         "PATH": os.pathsep.join([str(pg), "/opt/homebrew/bin", "/usr/local/bin", os.defpath]),
@@ -350,6 +450,7 @@ def run_service(role):
         "PYTHONPATH": str(RUNTIME / "server"),
         "FAIRY_STATE_DIR": str(root / "state"),
         "FAIRY_DATA_ROOT": str(root),
+        "FAIRY_FILES_ROOT": str(root / "files"),
         "FAIRY_BACKUP_DIR": str(root / "backups"),
         "FAIRY_DATABASE_URL": database_url("postgresql+psycopg"),
         "FAIRY_WEB_PASSWORD_FILE": str(root / "state/web-password.json"),
@@ -379,11 +480,15 @@ def run_service(role):
 def main():
     argparser = argparse.ArgumentParser(description=__doc__)
     commands = argparser.add_subparsers(dest="command", required=True)
+    commands.add_parser("data-root", help="print the verified, bound data root")
     setup = commands.add_parser("install", help="install or select another data folder")
     setup.add_argument("--data-folder", type=Path, help="existing directory, omit to show macOS folder picker")
     agent = commands.add_parser("run")
     agent.add_argument("role", choices=LABELS)
     args = argparser.parse_args()
+    if args.command == "data-root":
+        print(bound_root(json.loads(CONFIG.read_text())))
+        return
     if args.command == "run":
         run_service(args.role)
         return

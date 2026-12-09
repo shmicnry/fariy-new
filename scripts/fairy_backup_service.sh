@@ -16,6 +16,22 @@ log_dir="${FAIRY_LOG_DIR:-$HOME/Library/Logs/Fairy}"
 python_path="$runtime/.venv/bin/python"
 dry_run="${FAIRY_LAUNCHD_DRY_RUN:-0}"
 
+if [ -f "$app_support/storage.json" ]; then
+    case "$command_name" in
+        install|uninstall)
+            printf '%s\n' '此服务已绑定数据目录，请使用 scripts/fairy_local.py 管理安装。' >&2
+            exit 2
+            ;;
+        run)
+            exec "$python_path" "$runtime/scripts/fairy_local.py" run backup
+            ;;
+        status)
+            managed_root="$("$python_path" "$runtime/scripts/fairy_local.py" data-root)"
+            backup_dir="$managed_root/backups"
+            ;;
+    esac
+fi
+
 write_wrapper() {
     mkdir -p "$backup_dir" "$log_dir"
     cat >"$wrapper" <<EOF

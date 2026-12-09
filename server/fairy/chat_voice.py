@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from .mobile_files import directory
 from .store import view
+from .speech_text import spoken_answer
 
 _REQUEST = re.compile(
     r"(?:Fairy[，,\s]*)?(?:你)?(?:可不可以|能不能|可以|能|请)?(?:给我|帮我)?"
@@ -87,13 +88,13 @@ def discard_chat_voice(file_root, media_ref):
             pass
 
 
-async def render_voice_answer(answer, turn_id, voice, file_root):
+async def render_voice_answer(answer, turn_id, voice, file_root, *, verbatim=False):
     if len(answer) > 8000:
         return answer, {"voice_error": "voice_too_long"}
     name = f"Fairy-语音-{UUID(turn_id)}.wav"
     try:
         async with asyncio.timeout(VOICE_TIMEOUT_SECONDS):
-            audio = await asyncio.to_thread(voice.speak, answer)
+            audio = await asyncio.to_thread(voice.speak, answer if verbatim else spoken_answer(answer))
         # A late result after timeout or cancellation must never publish a file.
         _publish(file_root, name, audio)
     except TimeoutError:
@@ -121,4 +122,4 @@ async def chat_voice_reply(text, turn_id, voice, file_root):
     words = voice_reply_text(text)
     if words is None:
         return None
-    return await render_voice_answer(words, turn_id, voice, file_root)
+    return await render_voice_answer(words, turn_id, voice, file_root, verbatim=True)

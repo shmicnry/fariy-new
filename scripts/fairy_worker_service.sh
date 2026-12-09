@@ -13,6 +13,19 @@ database_url="${FAIRY_DATABASE_URL:-postgresql+psycopg://$USER@127.0.0.1:5432/fa
 interval="${FAIRY_WORKER_INTERVAL:-2}"
 log_dir="${FAIRY_LOG_DIR:-$HOME/Library/Logs/Fairy}"
 dry_run="${FAIRY_LAUNCHD_DRY_RUN:-0}"
+
+if [ -f "$app_support/storage.json" ]; then
+    case "$command_name" in
+        install|uninstall)
+            printf '%s\n' '此服务已绑定数据目录，请使用 scripts/fairy_local.py 管理安装。' >&2
+            exit 2
+            ;;
+        status)
+            managed_root="$("$installed_python" "$runtime/scripts/fairy_local.py" data-root)"
+            state_dir="$managed_root/state"
+            ;;
+    esac
+fi
 source_python="${FAIRY_PYTHON:-$repo_root/.venv/bin/python}"
 installed_python="$runtime/.venv/bin/python"
 

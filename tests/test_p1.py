@@ -819,7 +819,7 @@ def test_assistant_question_does_not_use_owner_preferences(factory):
     result = post(c, "turns", {"text": "你喜欢喝什么？"}).json()
     assert result["model_route"]["question_subject"] == "assistant"
     assert result["model_route"]["answer_basis"] == "assistant_identity"
-    assert "温水" not in result["reply"] and "没有真实的饮品偏好" in result["reply"]
+    assert "温水" not in result["reply"] and "还没有特别偏爱的饮品" in result["reply"]
     assert "温水" not in seen[0]["messages"][1]["content"]
 
 
@@ -1270,3 +1270,75 @@ def test_turn_receipt_uses_current_review_state_without_exposing_text(factory, r
         assert client.delete(f"/v2/memories/{memory['id']}?revision={memory['revision']}").status_code == 200
     assert client.get(path).status_code == 404
     assert client.get(f"/v2/turns/{memory['id']}/receipt").status_code == 404
+
+
+def test_chat_mood_matches_pet_state_and_stays_local(factory):
+    prompts = {}
+
+    def handler(req):
+        prompts[req.url.path] = json.loads(req.content)["messages"]
+        return local() if req.url.path == "/api/chat" else cloud()
+
+    _, client = factory(handler)
+    enable(client, cloud_context="approved_memories")
+    approval = post(client, "approvals", {"title": "私人待办标题", "text": "私人待办内容"}, "approval")
+    approval.raise_for_status()
+    mood = client.get("/v2/pet/state").json()
+    assert mood["mood"] == "waiting"
+
+    turn = post(client, "turns", {"text": "陪我聊两句", "routing": "cloud_assist"}).json()
+    assert turn["model_route"]["cloud_used"]
+    local_prompt = json.dumps(prompts["/api/chat"], ensure_ascii=False)
+    cloud_prompt = json.dumps(prompts["/v1/chat/completions"], ensure_ascii=False)
+    records = json.loads(prompts["/api/chat"][1]["content"].split("：", 1)[1])
+    expression = next(record for record in records if record["kind"] == "assistant_expression")
+    assert expression["mood"] == mood["label"]
+    assert "assistant_expression" not in cloud_prompt
+    assert "私人待办" not in local_prompt + cloud_prompt
+
+
+@pytest.mark.parametrize("media_type", ["text", "audio"])
+def test_persona_uses_only_local_character_fields(factory, tmp_path, monkeypatch, media_type):
+    monkeypatch.setenv("FAIRY_DATA_ROOT", str(tmp_path))
+    folder = tmp_path / "identity"
+    folder.mkdir()
+    (folder / "persona.yaml").write_text(
+        "status: confirmed\nidentity:\n  name: Fairy\n  relationship: 排练搭档\n  home: /private/operator/drive\n"
+        "seeds:\n  - id: honesty\n    text: 先校对台词\n  - id: curiosity\n    text: 留意剧本的变化\n"
+        "style:\n  tone: 用戏剧社的俚语\n  sentence: 一次说一个场景\n"
+        "  humor: 冷幽默\n  avoid: 拖长尾音\n"
+        "private_notes:\n  tone: 私人备注\npermissions:\n  grant: 私人授权\n"
+        "toggles:\n  roleplay: false\n  embodiment_metaphor: false\n  auto_recall: true\n"
+    )
+    prompts = {}
+
+    def handler(request):
+        prompts[request.url.path] = json.loads(request.content)["messages"]
+        return local() if request.url.path == "/api/chat" else cloud()
+
+    _, client = factory(handler)
+    enable(client, cloud_context="approved_memories")
+    turn = post(client, "turns", {"text": "我今天过得有点累", "media_type": media_type, "routing": "cloud_assist"}).json()
+    assert turn["model_route"]["cloud_used"]
+    local_prompt = json.dumps(prompts["/api/chat"], ensure_ascii=False)
+    cloud_prompt = json.dumps(prompts["/v1/chat/completions"], ensure_ascii=False)
+    for term in ("用戏剧社的俚语", "先校对台词", "留意剧本的变化", "排练搭档"):
+        assert term in local_prompt
+        assert term not in cloud_prompt
+    assert all(term not in local_prompt + cloud_prompt for term in ("私人备注", "私人授权", "auto_recall", "/private/operator/drive"))
+
+
+def test_assistant_drink_only_uses_an_explicit_reviewed_role_preference(factory):
+    _, client = factory()
+    saved_memory(client, "我喜欢喝温水。")
+    source = material(client, "Fairy喜欢喝柚子茶。")
+    proposal = post(client, "memory/proposals",
+                    {"text": source["text"], "source_id": source["id"]}, "role-proposal").json()
+    reviewed = post(client, f"memory/proposals/{proposal['id']}/review",
+                    {"revision": proposal["revision"], "decision": "approve", "subject": "assistant"},
+                    "role-review").json()
+    turn = post(client, "turns", {"text": "你喜欢喝什么？"}).json()
+    assert turn["reply"] == "我偏爱柚子茶。"
+    assert turn["model_route"]["used_memory_ids"] == [reviewed["memory_id"]]
+    owner = post(client, "turns", {"text": "我喜欢喝什么？"}, "owner-question").json()
+    assert "温水" in owner["reply"] and "柚子茶" not in owner["reply"]

@@ -48,8 +48,27 @@ def ground_personal_answer(context):
     if context.get("intent") != "personal_drink_preference":
         return None
     if subject == "assistant":
+        preferences = []
+        memory_ids = []
+        for entry in context["entries"]:
+            if (entry.get("kind") != "quoted_memory" or entry.get("subject") != "assistant"
+                    or entry.get("review_status") != "confirmed"):
+                continue
+            drink = re.fullmatch(
+                r"(?:Fairy|助手|你|我)(?:最|平时|现在)?(?:喜欢|爱|偏好)(?:喝|饮用)"
+                r"([\w\u4e00-\u9fff、 ]{1,36})[。.!！]?", entry.get("quote", "").strip(), re.I,
+            )
+            if drink:
+                preferences.append(drink[1].strip())
+                memory_ids.append(entry["id"])
+        if preferences:
+            return {
+                "reply": "我偏爱" + "、".join(dict.fromkeys(preferences)) + "。",
+                "basis": "confirmed_memory",
+                "memory_ids": memory_ids,
+            }
         return {
-            "reply": "我没有真实的饮品偏好。你的个人偏好与 Fairy 的角色设定是分开记录的。",
+            "reply": "说不上来，我还没有特别偏爱的饮品。",
             "basis": "assistant_identity",
             "memory_ids": [],
         }

@@ -20,6 +20,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from .service import fail
+from .speech_text import bounded_phrases
 from .mlx_speech import BREEZE_PROFILE, read_exact, voice_paths
 
 
@@ -43,12 +44,13 @@ class VoiceService:
         data_root = os.getenv("FAIRY_DATA_ROOT")
         self.root = Path(data_root) if data_root else None
         selector = self.root / "identity/voice/active-profile" if self.root else None
-        self.profile = selector.read_text().strip() if selector and selector.is_file() else "qwen"
+        self.selected_profile = bool(selector and selector.is_file())
+        self.profile = selector.read_text().strip() if self.selected_profile else "qwen"
         if self.root:
             self.model_path, self.reference = voice_paths(self.root, self.profile)
 
     def _configured(self):
-        return self.root is not None and (self.profile == BREEZE_PROFILE or self.reference.with_suffix(".txt").is_file())
+        return self.root is not None and (self.selected_profile or self.reference.exists() or self.reference.with_suffix(".txt").is_file())
 
     def _ready(self):
         return self._configured() and all(path.is_file() for path in (
@@ -96,8 +98,8 @@ class VoiceService:
                 atexit.register(self.close)
             pieces = []
             # Bound each model utterance. Fail the whole request if any piece is missing.
-            for start in range(0, len(text), 180):
-                data = text[start:start + 180].encode()
+            for phrase in bounded_phrases(text, 180):
+                data = phrase.encode()
                 self._stream.sendall(struct.pack("!I",len(data)) + data)
                 size, = struct.unpack("!I",read_exact(self._stream, 4))
                 if not 44 < size <= 8_000_000:

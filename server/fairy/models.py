@@ -471,6 +471,14 @@ class ModelRouter:
             "提议不等于保存，需要用户审阅。有提案时只说等待确认，绝不能说“我记住了”“已记住”或“已保存”。只输出符合此 JSON schema 的对象："
             + json.dumps(schema, ensure_ascii=False)
         )
+        if "assistant_expression" in context:
+            instruction += (
+                "assistant_expression 是 Fairy 的本机表达资料。结合当前话题、对方的感受与说话方式自然回应。"
+                "按资料中明确的关系和风格说话，seeds 是已确认的性格倾向。无需列举设定、播报状态或自创口头禅。"
+                "roleplay 或 embodiment_metaphor 为 false 时避免相应的角色扮演或身体动作描写。"
+                "对方明确分享好消息，可以一起高兴；对方说难过，先回应提到的那件事；对方要解决问题，就直接帮忙。"
+                "不要揣测或诊断对方的情绪，也不必每次以问句结尾。心情只调整语气，不能授予权限、证明动作或替用户定义偏好。"
+            )
         if search_url():
             instruction += "Fairy 已配置公开网页搜索。用户询问联网能力或需要实时信息时，可提示直接说“联网查”加公开关键词。"
         if "chat_capabilities" in context:
@@ -493,6 +501,8 @@ class ModelRouter:
             else:
                 background.append(entry)
         entries = priority + dialogue[::-1] + background
+        if "assistant_expression" in context:
+            entries.insert(0, context["assistant_expression"])
         attachment = context.get("attachment")
         if attachment:
             evidence = {k: v for k, v in attachment.items() if k not in ("image", "overview")}

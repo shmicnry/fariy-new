@@ -128,7 +128,15 @@ export FAIRY_ALLOWED_HOSTS='你的精确HTTPS主机名'
 /opt/homebrew/bin/python3.12 scripts/fairy_local.py install --data-folder /Volumes/FastStorage/Fairy
 ```
 
-安装器需要 Homebrew Python 3.12 和 PostgreSQL 16。它会把代码和单一 Python 运行环境装在本机，将数据保存在所选目录的 `fairy-data-v1` 下。其中 `database` 保存记忆、技能、学习记录与配置，`state` 保存凭据与运行状态，`models` 保存本地语音模型，`backups` 保存备份。Ollama 模型仍由 Ollama 管理。重新运行安装器可选择其他目录，迁移时核对数据库记录数量并保留旧数据供恢复。外置盘不在时服务等待重连，避免写入同名本机目录。
+安装器需要 Homebrew Python 3.12 和 PostgreSQL 16。示例的实际数据根为 `/Volumes/FastStorage/Fairy/fairy-data-v1`。运行 `python3 scripts/fairy_local.py data-root` 可核对当前绑定。代码、虚拟环境、数据库套接字、服务日志及 API 管理凭据使用本机目录。
+
+数据库、状态、身份形象与音色、语音模型、文件中心、传输文件及备份分别存放在数据根的 `database`、`state`、`identity`、`models`、`files`、`transfers`、`backups`。Ollama 的权重位置由运行 `ollama serve` 的进程决定。如果使用专用 Ollama 服务，可在该服务启动配置中将 `OLLAMA_MODELS` 指向数据根的 `models/ollama`。既有权重需在停写、复制并校验后切换。共享 Ollama 实例应先确认其他调用方的模型需求。
+
+本机所有者对话从数据根的 `identity/persona.yaml` 读取已确认的人设（`status: confirmed`）。维护这个文件即可更新说话方式；读取器识别原版的单行身份字段、性格种子、语气和简单列表。旧版资料位于所选目录的 `orchestrator/identity`。首次沿用旧设定时，应核对并保全原件。人格资料仅供本机模型使用。已确认的个人偏好和经历由 PostgreSQL 保存，涉及 Fairy 本人时按记忆主体区分。
+
+同目录升级沿用原数据。另选目录迁移时，安装器预估容量、停止 Fairy 写入服务、导出并恢复数据库、核对表记录数，对复制的普通文件逐一核对 SHA-256，再切换绑定。原数据保留。已绑定的外置盘离线时请接回原盘；服务启动会核对挂载、卷 UUID（升级旧绑定后记录）和数据标识。
+
+每日 `backups/fairy-*.dump` 和恢复演练覆盖 PostgreSQL 数据。完整的文件级备份还应包含数据根的其他业务目录，特别是 `files`、`transfers`、`identity`、`state` 和 `models`。
 
 安装完成后访问 `http://127.0.0.1:8010/`。首次安装在服务终端中设置密码，浏览器和原生客户端都使用此密码连接。浏览器刷新保留会话，原生客户端将密码存入钥匙串。「设备与连接」显示当前数据目录。服务只监听本机。受信的旧设备与命令行自动化仍可走兼容 API，网页和原生客户端都使用密码。浏览器验收脚本使用环境变量 `FAIRY_PASSWORD`。
 

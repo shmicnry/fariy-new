@@ -239,6 +239,8 @@ class Service:
                         turn,
                         {
                             "kind": "recent_dialogue",
+                            "turn_id": turn.id,
+                            "created_at": turn.created_at,
                             "source_ids": d.get("source_ids", []),
                             "user": d["text"],
                             "assistant": d.get("reply", ""),

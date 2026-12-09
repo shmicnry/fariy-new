@@ -21,6 +21,9 @@ from .service import fail
 from .memories import MemoryService
 from .cognition import accessible_memories, current_balance_question, explicit_recall
 from .practice import practice_mode, record_feedback
+from .pet_state import read_pet_state
+from .persona import read_persona
+from .conversation_affect import conversation_tone
 from .cognition_snapshot import CognitionSnapshot, cognition_snapshot
 from .devices import DeviceService
 from .model_settings import ModelSettings, ModelConfig
@@ -465,6 +468,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     async def reply_to_turn(r, text, routing, preview, owner_chat, timezone_name, metadata):
         snapshot = {}
         attachment_route = {}
+        tone = None
         try:
             media_type = metadata.get("media_type", "text")
             conversational = media_type in ("text", "audio")
@@ -532,6 +536,16 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 attachment_source=attachment_route.get("attachment_source_turn_id")
             )
             snapshot = {**context_snapshot, **snapshot}
+            if owner_chat and conversational and attachment is None and context.get("query_subject") != "owner":
+                state = await asyncio.to_thread(read_pet_state, service, autonomy)
+                context["assistant_expression"] = {
+                    "kind": "assistant_expression", "mood": state["label"], **read_persona(),
+                }
+                tone = conversation_tone(text, r["id"], datetime.fromisoformat(r["created_at"]), context["entries"])
+                if tone:
+                    context["assistant_expression"]["conversation_tone"] = {
+                        "tone": tone["tone"], "strength": tone["strength"],
+                    }
             if attachment is None and chat_capabilities.describes_tools(text):
                 context["chat_capabilities"] = list(chat_actions(owner_chat).values())
             verified = any(entry.get("recall_mode") == "source_lookup" for entry in context["entries"])
@@ -548,6 +562,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         except Exception:
             # No provider text or credentials in errors. Dispatch reservations remain durable.
             return service.finish_turn(r["id"], error="model_failed", snapshot=snapshot)
+        if tone and result.reply and result.route.get("provider") == "ollama" and not result.route.get("cloud_used"):
+            result.route["conversation_tone"] = tone
         return service.finish_turn(
             r["id"],
             text=result.reply,
@@ -1263,61 +1279,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @api.get("/pet/state")
     def pet_state():
-        """Deterministic mood from persisted signals; every state is traceable (缘起)."""
-        with db.sessions() as session:
-            config = autonomy._config(session)
-            pending = []
-            for row in service.rows(session, "approval"):
-                data = json.loads(row.payload)
-                expires = data.get("expires_at")
-                if (
-                    data.get("decision") is None
-                    and expires
-                    and datetime.fromisoformat(expires) > datetime.now(timezone.utc)
-                ):
-                    pending.append(row)
-            goals = autonomy._goal_rows(session)
-            active = [g for g in goals if g.status == "active"]
-            done_today = [
-                g
-                for g in goals
-                if g.status == "completed"
-                and autonomy._is_today(json.loads(g.payload).get("completed_at"))
-            ]
-            budget = autonomy.budget(session)
-        signals = {
-            "pending_approvals": len(pending),
-            "active_goals": len(active),
-            "completed_today": len(done_today),
-            "autonomy_enabled": budget["enabled"],
-            "remaining_minutes": budget["remaining_minutes"],
-        }
-        if pending:
-            mood, label = "waiting", "等待确认"
-            reasons = [f"{len(pending)} 条站内操作正在等待你的确认"]
-        elif active:
-            mood, label = "busy", "专注工作"
-            reasons = [f"{len(active)} 个自主目标进行中"]
-        elif done_today:
-            mood, label = "fulfilled", "今日有成"
-            reasons = [f"今天完成了 {len(done_today)} 个自主目标"]
-        elif budget["enabled"] and budget["remaining_minutes"] <= 0:
-            mood, label = "resting", "预算休整"
-            reasons = ["今日自主预算已用尽，进入休整"]
-        else:
-            mood, label = "calm", "平静待机"
-            reasons = ["没有待确认操作或进行中的目标，处于待机"]
-        return {
-            "mood": mood,
-            "label": label,
-            "reasons": reasons,
-            "signals": signals,
-            "appearance": {
-                "skin": config.get("pet_skin", "builtin"),
-                "model_url": config.get("pet_model_url", ""),
-                "fallback": "builtin",
-            },
-        }
+        return read_pet_state(service, autonomy)
 
     @api.get("/worker/status")
     def worker_status():
@@ -1349,9 +1311,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @api.post("/voice/speak")
     def voice_speak(body: SpeechInput):
         from fastapi import Response
+        from .speech_text import spoken_answer
 
         return Response(
-            content=voice.speak(body.text),
+            content=voice.speak(spoken_answer(body.text)),
             media_type="audio/wav",
             headers={"Cache-Control": "no-store"},
         )

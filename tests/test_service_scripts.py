@@ -26,3 +26,26 @@ def test_service_diagnostics_without_runtime(tmp_path, name, command):
                             env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     assert evidence in result.stdout
+
+
+@pytest.mark.parametrize("name", ["api", "worker", "backup"])
+def test_legacy_install_respects_managed_storage(tmp_path, name):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    (tmp_path / "storage.json").write_text("{}")
+    env = {**os.environ, "FAIRY_APP_SUPPORT": str(tmp_path), "FAIRY_LAUNCHD_DRY_RUN": "1"}
+    result = subprocess.run(["sh", scripts / f"fairy_{name}_service.sh", "install"],
+                            env=env, text=True, capture_output=True)
+    assert result.returncode != 0
+    assert "fairy_local.py" in result.stderr
+
+
+def test_development_api_requires_explicit_state_alongside_bound_install(tmp_path):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    (tmp_path / "storage.json").write_text("{}")
+    env = {**os.environ, "FAIRY_APP_SUPPORT": str(tmp_path), "FAIRY_DATABASE_URL": "fixture",
+           "FAIRY_TOKEN": "fixture"}
+    env.pop("FAIRY_STATE_DIR", None)
+    result = subprocess.run(["sh", scripts / "start_local_api.sh"], env=env, text=True, capture_output=True)
+    assert result.returncode != 0
+    assert not (tmp_path / "state").exists()
+    assert "FAIRY_STATE_DIR" in result.stderr

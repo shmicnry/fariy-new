@@ -182,7 +182,8 @@ def test_requested_weather_voice_speaks_forecast_from_weather_tool(tmp_path, mon
     assert response["status"] == "completed"
     assert "多云" in response["reply"] and "15" in response["reply"]
     assert response["model_route"]["provider"] == "open-meteo"
-    assert spoken == [response["reply"]]
+    assert len(spoken) == 1 and "多云" in spoken[0] and "15摄氏度" in spoken[0]
+    assert "https://" in response["reply"] and "https://" not in spoken[0]
     assert c.get("/v2/files/content", params={"path": response["model_route"]["reply_media_ref"]}).content == wav()
 
 

@@ -15,6 +15,15 @@ wrapper="${FAIRY_API_WRAPPER:-$app_support/run-api.sh}"
 plist="${FAIRY_API_PLIST:-$HOME/Library/LaunchAgents/$label.plist}"
 log_dir="${FAIRY_LOG_DIR:-$HOME/Library/Logs/Fairy}"
 dry_run="${FAIRY_LAUNCHD_DRY_RUN:-0}"
+
+if [ -f "$app_support/storage.json" ]; then
+    case "$command_name" in
+        install|uninstall)
+            printf '%s\n' '此服务已绑定数据目录，请使用 scripts/fairy_local.py 管理安装。' >&2
+            exit 2
+            ;;
+    esac
+fi
 python_path="$runtime/.venv/bin/python"
 
 ensure_token() {

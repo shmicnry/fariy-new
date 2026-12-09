@@ -97,12 +97,12 @@ def test_failed_upgrade_restores_entire_runtime(tmp_path, monkeypatch):
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     config = tmp_path / "storage.json"
-    old = json.dumps({"data_dir": str(tmp_path / "existing")}).encode()
-    config.write_bytes(old)
     selection = tmp_path / "storage"
     data = selection / "fairy-data-v1"
     (data / "state").mkdir(parents=True)
     (data / ".fairy-storage").write_text("test")
+    old = json.dumps({"data_dir": str(data), "marker": "test"}).encode()
+    config.write_bytes(old)
     (data / "state/web-password.json").touch()
     token = tmp_path / "token"
     token.touch()

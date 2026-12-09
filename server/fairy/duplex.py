@@ -17,7 +17,6 @@ import base64
 import io
 import json
 import math
-import re
 import sys
 import wave
 from array import array
@@ -28,6 +27,7 @@ from fastapi import HTTPException
 
 from .service import fail
 from .store import now, view
+from .speech_text import bounded_phrases, split_sentences, spoken_answer
 from .voice import TranscriptionInput
 
 FRAME_BYTES = 640  # 20ms of PCM16LE mono @16kHz
@@ -83,27 +83,6 @@ class EnergyVad:
                     self.silence_ms = 0
                     self._voiced_run = 0
         return events
-
-
-def split_sentences(text: str, limit: int = 120) -> list[str]:
-    pieces = re.split(r"(?<=[。！？!?；;])|(?<=\.)\s+|\n+", text or "")
-    merged: list[str] = []
-    for piece in pieces:
-        piece = piece.strip()
-        if not piece:
-            continue
-        if merged and len(piece) < 8:
-            merged[-1] += piece
-        else:
-            merged.append(piece)
-    out: list[str] = []
-    for sentence in merged:
-        while len(sentence) > limit:
-            out.append(sentence[:limit])
-            sentence = sentence[limit:]
-        if sentence:
-            out.append(sentence)
-    return out
 
 
 def wav_wrap(pcm: bytes, rate: int = 16000) -> bytes:
@@ -261,8 +240,10 @@ class DuplexSession:
                 await self._set_state("idle")
 
     async def speak(self, item_id: str, text: str, kind: str) -> str:
+        text = spoken_answer(text)
         if len(text) > 600:
-            text = text[:600] + "完整内容可以在后台任务里查看。"
+            pointer = "完整内容可以在后台任务里查看。" if kind == "work" else "完整内容见文字回复。"
+            text = next(bounded_phrases(text, 600)) + "……" + pointer
         chunks = split_sentences(text)
         pb = {
             "item_id": item_id,

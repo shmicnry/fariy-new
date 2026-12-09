@@ -121,7 +121,7 @@ class MemoryService(Service):
         p.revision += 1
 
     def recall_query(self, query):
-        return "喜欢 喝" if personal_question(query) == "owner" else query
+        return "喜欢 喝" if personal_question(query) else query
 
     def select_focus(self, query, context, snapshot, lookup):
         from .cognition import relevance
