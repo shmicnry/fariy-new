@@ -23,11 +23,11 @@ class CityForecasts:
         self.transport = transport
         self.cache = {}
 
-    async def reply(self, city, day):
+    async def reply(self, city, day, count=1):
         try:
             cached = self.cache.get(city)
             if cached and time.monotonic() - cached[0] < 600:
-                answer = self.format(city, day, *cached[1:])
+                answer = self.format(city, day, *cached[1:], count=count)
                 if answer:
                     return answer
             async with asyncio.timeout(6):
@@ -35,7 +35,7 @@ class CityForecasts:
             if forecast is None:
                 return None
             data, lat, lon = forecast
-            answer = self.format(city, day, data, lat, lon)
+            answer = self.format(city, day, data, lat, lon, count=count)
             if answer:
                 self.cache.pop(city, None)
                 if len(self.cache) >= 128:
@@ -57,27 +57,34 @@ class CityForecasts:
                 return None
             lat, lon = float(place["latitude"]), float(place["longitude"])
             response = client.get("https://api.open-meteo.com/v1/forecast", params={
-                "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 3,
+                "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 7,
                 "daily": "weather_code,temperature_2m_min,temperature_2m_max",
             })
             response.raise_for_status()
             return response.json(), lat, lon
 
     @staticmethod
-    def format(city, day, data, lat, lon):
+    def format(city, day, data, lat, lon, count=1):
         local_date = datetime.now(ZoneInfo(data["timezone"])).date()
-        target = local_date + timedelta(days={"明天": 1, "后天": 2}.get(day, 0))
+        start = local_date + timedelta(days={"明天": 1, "后天": 2}.get(day, 0))
         daily = data["daily"]
-        if target.isoformat() not in daily["time"]:
-            return None
-        i = daily["time"].index(target.isoformat())
-        low, high = daily["temperature_2m_min"][i], daily["temperature_2m_max"][i]
-        if not (math.isfinite(low) and math.isfinite(high) and low <= high):
-            return None
-        condition = CONDITIONS.get(daily["weather_code"][i])
-        if not condition:
-            return None
-        return (f"{city}{day}（{target.month}月{target.day}日）预计{condition}，"
-                f"最低 {low:g}°C，最高 {high:g}°C。\n\n"
-                f"[预报来源：Open-Meteo](https://api.open-meteo.com/v1/forecast?latitude={lat:g}"
-                f"&longitude={lon:g}&timezone=auto&daily=weather_code,temperature_2m_min,temperature_2m_max)")
+        lines = []
+        for offset in range(count):
+            date = start + timedelta(days=offset)
+            if date.isoformat() not in daily["time"]:
+                return None
+            i = daily["time"].index(date.isoformat())
+            low, high = daily["temperature_2m_min"][i], daily["temperature_2m_max"][i]
+            condition = CONDITIONS.get(daily["weather_code"][i])
+            if not condition or not (math.isfinite(low) and math.isfinite(high) and low <= high):
+                return None
+            label = f"{date.month}月{date.day}日"
+            if count == 1:
+                lines.append(f"{city}{day}（{label}）预计{condition}，最低 {low:g}°C，最高 {high:g}°C。")
+            else:
+                lines.append(f"{label}：{condition}，{low:g}°C 至 {high:g}°C")
+        if count > 1:
+            lines.insert(0, f"{city}未来{count}天预报（从今天起）：")
+        source = (f"[预报来源：Open-Meteo](https://api.open-meteo.com/v1/forecast?latitude={lat:g}"
+                  f"&longitude={lon:g}&timezone=auto&forecast_days=7&daily=weather_code,temperature_2m_min,temperature_2m_max)")
+        return "\n".join(lines) + "\n\n" + source

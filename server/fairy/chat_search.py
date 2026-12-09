@@ -31,12 +31,18 @@ PRIVATE = re.compile(
     r"\b\d{3}[- ]\d{2}[- ]\d{4}\b|(?:\d[ -]?){10,}|0x[a-f\d]{8,}|"
     r"password|secret|token|api.?key|private|confidential", re.I
 )
-WEATHER = re.compile(r"(?P<city>[\u4e00-\u9fff]{2,8}?)?市?(?P<day>今天|今日|明天|后天)?的?天气(?:预报|怎么样|如何)?$")
-WEATHER_DAY_FIRST = re.compile(r"(?P<day>今天|今日|明天|后天)(?P<city>[\u4e00-\u9fff]{2,8}?)市?的?天气(?:预报|怎么样|如何)?$")
+CITY = r"(?P<city>[\u4e00-\u9fff]{2,8}?)市?"
+DAY = r"今天|今日|明天|后天"
+SPAN = r"(?:未来|接下来|今后|近)?(?:(?:[0-9]{1,3}|[一二两三四五六七八九十]{1,3})天|一周)"
+PERIOD = rf"(?P<period>{DAY}|{SPAN})"
+WEATHER_END = r"的?天气(?:预报)?(?:怎么样|咋样|如何)?"
+WEATHER = re.compile(rf"(?:{CITY})?(?:的?{PERIOD})?{WEATHER_END}")
+WEATHER_PERIOD_FIRST = re.compile(rf"{PERIOD}(?:的?{CITY})?{WEATHER_END}")
+CHINESE_DAYS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "一周": 7}
 CLARIFY = "请单独告诉我要搜索的公开主题，例如「联网查 SwiftUI 文档」。"
 
 
-def previous_weather_day(db, session_id, turn_id):
+def previous_weather_request(db, session_id, turn_id):
     with db.sessions() as session:
         prior = session.scalar(select(Record.payload).where(
             Record.scope == "owner", Record.kind == "turn", Record.id != turn_id,
@@ -45,7 +51,9 @@ def previous_weather_day(db, session_id, turn_id):
     if prior:
         data = json.loads(prior)
         if not data.get("hidden_roles"):
-            return (data.get("model_route") or {}).get("weather_day")
+            route = data.get("model_route") or {}
+            if route.get("weather_day"):
+                return route["weather_day"], route.get("forecast_days", 1)
     return None
 
 
@@ -54,24 +62,29 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
     city = phrase.removesuffix("市")
     command = COMMAND.match(phrase)
     subject = phrase[command.end():].strip() if command else phrase
-    weather = WEATHER_DAY_FIRST.fullmatch(subject) or WEATHER.fullmatch(subject)
+    weather = WEATHER_PERIOD_FIRST.fullmatch(subject) or WEATHER.fullmatch(subject)
     if (command or weather) and re.search(r"(?:不要|不用|禁止|勿|别|不允许|不).{0,4}(?:联网|上网|搜索|外传|发给)", phrase):
         return "好的，这次查询会留在本机。", {}
     configured = web_search.search_url() if command or weather else None
     if weather and configured and not PRIVATE.search(subject):
-        place, day = weather["city"] or "", weather["day"] or "今天"
-        if place in ("今天", "今日", "明天", "后天"):
-            day, place = place, ""
+        place, period = weather["city"] or "", weather["period"] or "今天"
+        day, count = period, 1
+        if re.fullmatch(SPAN, period):
+            numeral = re.sub(r"^(未来|接下来|今后|近)|天$", "", period)
+            count = int(numeral) if numeral.isdecimal() else CHINESE_DAYS.get(numeral, 0)
+            if not 1 <= count <= 7:
+                return "目前支持从今天起 1 至 7 天的逐日预报。你想查哪几天？", {}
+            day = "今天"
         if not place:
-            return "你想查哪个城市的天气？", {"weather_day": day}
+            return "你想查哪个城市的天气？", {"weather_day": day, "forecast_days": count}
         if place in CITIES or await router.public_search_keywords(place, city_only=True) == place:
-            return await weather_reply(place, day, forecasts, router)
+            return await weather_reply(place, day, forecasts, router, count)
     if not command:
         if not re.fullmatch(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z -]{1,24}", city) or PRIVATE.search(city):
             return None
-        day = previous_weather_day(db, session_id, turn_id)
-        if day and (city in CITIES or await router.public_search_keywords(city, city_only=True) == city):
-            return await weather_reply(city, day, forecasts, router)
+        requested = previous_weather_request(db, session_id, turn_id)
+        if requested and (city in CITIES or await router.public_search_keywords(city, city_only=True) == city):
+            return await weather_reply(city, requested[0], forecasts, router, requested[1])
         return None
     if not command["web"] and any(word in subject for word in ("记忆", "资料库", "聊天记录", "历史对话", "我的文件")):
         return None
@@ -87,11 +100,12 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
     return await search_reply(keywords, router)
 
 
-async def weather_reply(city, day, forecasts, router):
-    answer = await forecasts.reply(city, day)
+async def weather_reply(city, day, forecasts, router, count):
+    answer = await forecasts.reply(city, day, count)
     if answer:
         return answer, {"provider": "open-meteo"}
-    return await search_reply(f"{city} {day} 天气", router, weather=True)
+    period = day if count == 1 else f"未来{count}天"
+    return await search_reply(f"{city} {period} 天气", router, weather=True)
 
 
 async def search_reply(keywords, router, weather=False):

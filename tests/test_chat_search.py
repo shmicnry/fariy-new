@@ -110,3 +110,51 @@ def test_stale_forecast_is_never_presented_as_today():
     old = {"timezone": "Asia/Shanghai", "daily": {"time": ["2020-01-01"],
            "weather_code": [0], "temperature_2m_min": [1], "temperature_2m_max": [2]}}
     assert CityForecasts.format("上海", "今天", old, 31, 121) is None
+
+
+def test_five_day_weather_stream_delivers_forecasts_and_saves_reply(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    monkeypatch.setenv("FAIRY_SEARXNG_PORT", "8081")
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    days = [today + timedelta(days=i) for i in range(7)]
+    upstream_calls = []
+
+    def upstream(req):
+        upstream_calls.append(req.url.host)
+        if req.url.host == "geocoding-api.open-meteo.com":
+            assert req.url.params["name"] == "合肥"
+            return httpx.Response(200, json={"results": [{"name": "合肥市", "feature_code": "PPLA",
+                "latitude": 31.82, "longitude": 117.23}]})
+        if req.url.host == "api.open-meteo.com":
+            count = int(req.url.params["forecast_days"])
+            return httpx.Response(200, json={"timezone": "Asia/Shanghai", "daily": {
+                "time": [d.isoformat() for d in days[:count]], "weather_code": [2] * count,
+                "temperature_2m_min": list(range(count)), "temperature_2m_max": list(range(10, 10 + count))}})
+        return httpx.Response(503)
+
+    with TestClient(create_app(postgres_url(tmp_path), token="t", transport=httpx.MockTransport(upstream))) as c:
+        c.headers["Authorization"] = "Bearer t"
+        sid = c.post("/v2/sessions", json={"title": "预报测试"}).json()["session_id"]
+
+        def send(question, key):
+            response = c.post("/v2/turns/stream", json={"text": question, "session_id": sid, "routing": "local_only"},
+                              headers={"Idempotency-Key": key})
+            return json.loads(response.text.splitlines()[-1])["turn"]
+
+        turn = send("合肥未来五天天气咋样", "phone")
+        assert turn["status"] == "completed" and turn["model_route"]["provider"] == "open-meteo"
+        reply = turn["reply"]
+        assert "合肥" in reply and "Open-Meteo" in reply
+        for i, day in enumerate(days[:5]):
+            assert any(f"{day.month}月{day.day}日" in row and f"{i}°C" in row and f"{i + 10}°C" in row
+                       for row in reply.splitlines())
+        messages = c.get(f"/v2/sessions/{sid}/messages").json()
+        assert any(m["role"] == "assistant" and m["content"] == reply for m in messages)
+        assert send("合肥未来五天天气咋样", "phone")["id"] == turn["id"]
+        assert "城市" in send("请查一下未来５天的天气预报怎么样？", "where")["reply"]
+        assert send("合肥", "city")["reply"] == reply
+        assert send("未来5天合肥的天气怎么样？", "reverse")["reply"] == reply
+        assert "未来7天" in send("查合肥未来一周天气", "week")["reply"]
+        assert "1 至 7 天" in send("合肥未来十天天气", "limit")["reply"]
+        assert upstream_calls == ["geocoding-api.open-meteo.com", "api.open-meteo.com"]
