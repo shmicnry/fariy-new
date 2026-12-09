@@ -44,7 +44,7 @@ from .autonomy import AutonomyService
 from .evolution import EvolutionService, ExperimentInput
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
-from . import web_search
+from . import chat_search, web_search
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
 from .duplex import DuplexRuntime, DuplexSession
@@ -445,6 +445,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     text="我没有实时账户数据，当前余额需要查看账户。",
                     focus="核对余额的时效",
                 )
+            if not metadata.get("media_ref") and metadata.get("media_type", "text") == "text":
+                found = await chat_search.chat_reply(text, metadata.get("session_id"), r["id"], db, router)
+                if found is not None:
+                    reply, route = found
+                    return service.finish_turn(r["id"], text=reply, metadata=route)
             cue = service.recall_query(text)
             requested = explicit_recall(text) or cue != text
             budget = EXPLICIT_RECALL_TIMEOUT if requested else CHAT_RECALL_TIMEOUT
