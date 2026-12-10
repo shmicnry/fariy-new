@@ -537,7 +537,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if study_topic is not None:
                     return service.finish_turn(r["id"], metadata={"provider": "learning", "cloud_used": False},
                                                study_topic=study_topic)
-                spoken = await chat_voice.chat_voice_reply(text, r["id"], voice, file_root)
+                spoken = await chat_voice.chat_voice_reply(text, r["id"], voice, file_root, preview)
                 if spoken is not None:
                     reply, route = spoken
                     media_ref = route.get("reply_media_ref")

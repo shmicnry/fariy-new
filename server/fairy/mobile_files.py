@@ -10,6 +10,7 @@ import re
 import secrets
 import stat
 import sys
+import wave
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from email.utils import formatdate
@@ -101,6 +102,8 @@ def info_at(fd, name):
 
 
 def file_mime(name):
+    if name.lower().endswith(".m4a"):
+        return "audio/mp4"
     mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
     if mime.startswith("text/") or mime in ("image/svg+xml", "application/xml", "application/javascript",
                                             "application/json") or Path(name).suffix.lower() in (".log", ".md"):
@@ -315,6 +318,20 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
             headers = {"Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": modified,
                        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
             range_header = request.headers.get("range")
+            if (request.method == "GET" and request.url.path.endswith("/content")
+                    and request.headers.get("accept") == "audio/mp4" and expected is None
+                    and request.headers.get("if-range") is None and 16_384 <= size <= 8_000_000
+                    and re.fullmatch(r"Fairy-语音-[a-f0-9-]{36}\.wav", names[-1])):
+                from .chat_voice import compact_voice
+
+                try:
+                    extension, audio = compact_voice(os.pread(fh, size, 0))
+                except (OSError, ValueError, wave.Error, EOFError):
+                    extension = ".wav"
+                if extension == ".m4a":
+                    return Response(audio, media_type="audio/mp4", headers={
+                        "Cache-Control": "private, no-store", "Vary": "Accept", "X-Content-Type-Options": "nosniff",
+                    })
             # Last-Modified has one-second precision. Only an exact strong ETag permits validated resume.
             partial = range_header and request.headers.get("if-range") in (None, etag)
             if partial:

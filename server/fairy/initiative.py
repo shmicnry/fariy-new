@@ -20,12 +20,14 @@ ZONE = ZoneInfo("Asia/Shanghai")
 DEFAULTS = dict(enabled=False, reflection_enabled=True, quiet_start="22:00", quiet_end="08:00",
                 daily_limit=3, weekly_limit=7, snoozed_until=None)
 STUDY = re.compile(r"我(?:还|最近|接下来|正在|打算|准备)?(?:想|要|打算|准备|正在)?(?:学习|学会|研究|了解|练习|练好|弄懂|搞懂|学)|我(?:还)?(?:没弄懂|没搞懂|不太明白)")
+STUDY_VERB = r"(?:学习|研究|学)"
+STUDY_SOFTENER = r"(?:一下|一学|下(?=$|[：:\s]|怎么|如何|怎样|这个|刚才))"
 STUDY_REQUEST = re.compile(
-    r"(?:fairy[，, ]*)?(?:请(?:你)?|你(?:先|去|自己|帮我)|你(?=(?:学习|研究|学)(?:一下|一学)))"
-    r"(?:先|去|自己)?(?:学习|研究|学)(?:一下|一学)?[：:\s]*(.*?)", re.I,
+    rf"(?:fairy[，, ]*)?(?:请(?:你)?|你(?:先|去|自己|帮我)|你(?={STUDY_VERB}{STUDY_SOFTENER}))"
+    rf"(?:先|去|自己)?{STUDY_VERB}{STUDY_SOFTENER}?[：:\s]*(.*?)", re.I,
 )
 STUDY_PREVIOUS_TOPIC = re.compile(r"(?:fairy[，, ]*)?(?:请问)?你(?:会不会|能不能|会|能|擅长)(.+?)"
-                                  r"(?:吗|么|呢)?[？?。！!]*", re.I)
+                                  r"(?:吗|嘛|么|呢|呀|啊)?[？?。！!]*", re.I)
 OPEN_LOOP = re.compile(r"下次(?:再)?聊|回头(?:再)?聊|(?:还没|尚未)(?:决定|完成|想好|弄明白)|我(?:明天|后天|下周|接下来|打算|准备)(?:要|去|开始|参加|做|练)?")
 SENSITIVE = re.compile(r"别记|不要记|别提|不要提|(?:别|不要|不用)(?:再|主动)?跟进|别再聊|不想聊|隐私|秘密|薪资|工资|确诊|诊断|自杀|自残|自伤|住院|生病|抑郁|病情|病人|病历|不想活|绝望|账号|凭证|令牌|授权码|api[-_ ]?key|bearer\s|sk-[a-z\d_-]+", re.I)
 OPT_OUT = re.compile(r"(?:请)?(?:不要|别|停止)(?:再)?主动(?:来)?(?:找我|联系我|给我发消息|聊天)[。！! ]*")
@@ -125,12 +127,12 @@ def safe_topic_query(words, limit=200):
 
 def requested_study(text):
     phrase = text.strip().rstrip("。！!？?")
-    if phrase.endswith(("吗", "么", "没有")):
+    if phrase.endswith(("吗", "嘛", "么", "没有")):
         return None
     match = STUDY_REQUEST.fullmatch(phrase)
     if not match:
         return None
-    topic = match[1].strip().removesuffix("吧").strip()
+    topic = re.sub(r"^(?:怎么|如何|怎样)\s*(?=.)", "", match[1].strip().removesuffix("吧")).strip()
     return "" if topic in ("", "这个", "刚才那个", "刚才说的") else topic
 
 
@@ -159,7 +161,7 @@ def queue_requested_study(db, s, turn, data, topic):
         "source_turn_id": turn.id, "source_ids": refs, "session_id": sid,
         "category": "learning", "study_topic": topic,
     }, "pending")
-    return f"好，我把「{topic}」加入后台学习队列了。等空闲时，我会先找本机资料，再把找到的依据留在学习记录里。"
+    return f"好，「{topic}」已加入学习队列。我空下来先翻翻本机资料。"
 
 
 def _suppressed(s):
@@ -321,6 +323,11 @@ def reflect_idle(db, now=None):
                 _retire(row)
                 continue
             words = data.get("study_topic", origin["text"])
+            if data.get("study_topic"):
+                # Re-read explicit instructions queued by older versions.
+                corrected = requested_study(origin.get("asr_text") or origin["text"])
+                if corrected and safe_topic_query(corrected, 120):
+                    words = data["study_topic"] = corrected
             reading = _reading(s, words, suppressed, explicit=bool(data.get("study_topic"))) if data["category"] == "learning" else None
             data.update(quote=words, reflected_at=current.isoformat(),
                         observation=("已核对本机资料，暂未找到相关原文。" if data.get("study_topic")

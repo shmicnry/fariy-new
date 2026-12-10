@@ -6,7 +6,10 @@ import json
 import os
 import re
 import secrets
+import subprocess
+import tempfile
 import wave
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -33,7 +36,7 @@ _VOICE_TASK = re.compile(
     r"(?:吗|么|吧)?[？?。！!]*", re.IGNORECASE | re.DOTALL,
 )
 VOICE_TIMEOUT_SECONDS = 90
-_GREETING = "你好，我是 Fairy。我在这里，很高兴和你聊天。"
+_GREETING = "你好，我是 Fairy。我在听。"
 
 
 def voice_answer_question(text):
@@ -67,13 +70,31 @@ def voice_reply_text(text):
     return words or None
 
 
-def _publish(file_root, name, audio):
+def compact_voice(audio):
     if len(audio) > 8_000_000:
         raise ValueError("oversized_voice")
     with wave.open(io.BytesIO(audio)) as wav:
         frames = wav.getnframes()
         if frames < 1 or len(wav.readframes(frames)) != frames * wav.getnchannels() * wav.getsampwidth():
             raise ValueError("incomplete_voice")
+    converter = Path("/usr/bin/afconvert")
+    if len(audio) >= 16_384 and converter.is_file():
+        try:
+            with tempfile.TemporaryDirectory(prefix="fairy-chat-voice-") as folder:
+                source = Path(folder) / "speech.wav"
+                encoded = source.with_suffix(".m4a")
+                source.write_bytes(audio)
+                subprocess.run([str(converter), "-f", "m4af", "-d", "aac", "-b", "32000", str(source), str(encoded)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
+                compact = encoded.read_bytes()
+                if compact[4:8] == b"ftyp" and len(compact) < len(audio):
+                    return ".m4a", compact
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ".wav", audio
+
+
+def _publish(file_root, name, audio):
     with directory(file_root, []) as fd:
         staged = ".voice-" + secrets.token_hex(16)
         handle = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
@@ -87,7 +108,7 @@ def _publish(file_root, name, audio):
 
 
 def discard_chat_voice(file_root, media_ref):
-    if not re.fullmatch(r"Fairy-语音-[a-f0-9-]{36}\.wav", media_ref):
+    if not re.fullmatch(r"Fairy-语音-[a-f0-9-]{36}\.(?:wav|m4a)", media_ref):
         return
     with directory(file_root, []) as fd:
         try:
@@ -99,10 +120,14 @@ def discard_chat_voice(file_root, media_ref):
 async def render_voice_answer(answer, turn_id, voice, file_root, *, verbatim=False):
     if len(answer) > 8000:
         return answer, {"voice_error": "voice_too_long"}
-    name = f"Fairy-语音-{UUID(turn_id)}.wav"
+    words = answer if verbatim else spoken_answer(answer)
     try:
         async with asyncio.timeout(VOICE_TIMEOUT_SECONDS):
-            audio = await asyncio.to_thread(voice.speak, answer if verbatim else spoken_answer(answer))
+            if words == _GREETING:
+                extension, audio = await asyncio.to_thread(voice.chat_greeting, words, compact_voice)
+            else:
+                extension, audio = await asyncio.to_thread(lambda: compact_voice(voice.speak(words)))
+        name = f"Fairy-语音-{UUID(turn_id)}{extension}"
         # A late result after timeout or cancellation must never publish a file.
         _publish(file_root, name, audio)
     except TimeoutError:
@@ -126,8 +151,10 @@ def attach_voice_receipt(service, finished, route):
         return view(row)
 
 
-async def chat_voice_reply(text, turn_id, voice, file_root):
+async def chat_voice_reply(text, turn_id, voice, file_root, preview=None):
     words = voice_reply_text(text)
     if words is None:
         return None
+    if preview:
+        await preview(words)
     return await render_voice_answer(words, turn_id, voice, file_root, verbatim=True)

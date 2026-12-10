@@ -95,6 +95,10 @@ def test_learning_request_distinguishes_instructions_from_questions():
     assert requested_study("你去学一下") == ""
     assert requested_study("请你研究唱歌技巧") == "唱歌技巧"
     assert requested_study("你学一下钢琴和弦吧") == "钢琴和弦"
+    assert requested_study("你去学习下怎么唱歌") == "唱歌"
+    assert requested_study("你学习下这个") == ""
+    assert requested_study("你去研究一下下颌放松") == "下颌放松"
+    assert requested_study("你去学习下棋") == "下棋"
     for words in ("你学过唱歌吗？", "你研究过这份材料吗？", "你学会了没有", "我想跟你聊唱歌"):
         assert requested_study(words) is None
 

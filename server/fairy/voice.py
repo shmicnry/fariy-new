@@ -39,6 +39,8 @@ class TranscriptionInput(BaseModel):
 class VoiceService:
     def __init__(self):
         self._lock = threading.Lock()
+        self._chat_greeting_lock = threading.Lock()
+        self._chat_greeting = None
         self._child = None
         self._stream = None
         data_root = os.getenv("FAIRY_DATA_ROOT")
@@ -149,6 +151,13 @@ class VoiceService:
             "audio_persisted": False,
             "cloud_used": False,
         }
+
+    def chat_greeting(self, text, encode):
+        # Only the built-in greeting is retained, scoped to this voice backend.
+        with self._chat_greeting_lock:
+            if self._chat_greeting is None or self._chat_greeting[0] != text:
+                self._chat_greeting = (text, encode(self.speak(text)))
+            return self._chat_greeting[1]
 
     def speak(self, text):
         if self._configured():

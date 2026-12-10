@@ -24,7 +24,7 @@ def describes_tools(text):
 
 def feature_inquiry(text):
     phrase = unicodedata.normalize("NFKC", text).strip().lower().rstrip("。?!！").strip()
-    if re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你)?(?:会不会|能不能|可以|会|能)(?:唱歌|唱首歌|唱一首歌)(?:给我听)?(?:吗|么|呢)?|(?:请|给我)?唱(?:一)?首歌(?:给我听)?(?:吧|好吗)?", phrase):
+    if re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你)?(?:现在)?(?:会不会|能不能|可以|会|能)(?:唱歌|唱首歌|唱一首歌)(?:给我听)?(?:吗|嘛|么|呢|呀|啊)?|(?:请|给我)?唱(?:一)?首歌(?:给我听)?(?:吧|好吗)?", phrase):
         return "singing"
     call = re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你|fairy)?(?:现在)?(?:能不能|可不可以|可以|能|会|支持|有没有|有)"
                         r"(?:和我|跟我|帮我|给我)?(?:打|进行|使用|开)?(视频通话|语音通话|视频聊天|语音聊天|视频|语音)"

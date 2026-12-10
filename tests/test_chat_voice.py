@@ -61,6 +61,49 @@ def test_voice_failure_keeps_text_and_leaves_no_audio(tmp_path, monkeypatch):
     assert not list(root.rglob("*.wav"))
 
 
+def test_repeated_chat_greeting_reuses_compact_audio(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    if sys.platform != "darwin" or not Path("/usr/bin/afconvert").is_file():
+        pytest.skip("macOS AAC encoder")
+    monkeypatch.setenv("FAIRY_FILES_ROOT", str(tmp_path))
+    app = create_app(postgres_url(), token="test")
+    original = io.BytesIO()
+    with wave.open(original, "wb") as audio:
+        audio.setparams((1, 2, 22050, 0, "NONE", ""))
+        audio.writeframes(bytes(44_100))
+    calls = []
+
+    def speak(text):
+        calls.append(text)
+        return original.getvalue()
+
+    monkeypatch.setattr(app.state.voice, "speak", speak)
+    c = TestClient(app, headers={"Authorization": "Bearer test"})
+    refs = set()
+    for _ in range(2):
+        turn = c.post("/v2/turns", json={"text": "给我发条语音"},
+                      headers={"Idempotency-Key": str(uuid4())}).json()
+        ref = turn["model_route"]["reply_media_ref"]
+        assert ref.endswith(".m4a")
+        refs.add(ref)
+        response = c.get("/v2/files/content", params={"path": ref})
+        assert response.headers["Content-Type"] == "audio/mp4"
+        assert response.content[4:8] == b"ftyp"
+        assert len(response.content) < len(original.getvalue()) / 4
+    assert len(calls) == 1
+    assert len(refs) == 2
+    old_name = f"Fairy-语音-{uuid4()}.wav"
+    (tmp_path / old_name).write_bytes(original.getvalue())
+    old = c.get("/v2/files/content", params={"path": old_name})
+    optimized = c.get("/v2/files/content", params={"path": old_name},
+                      headers={"Accept": "audio/mp4", "Range": "bytes=0-8000000"})
+    assert old.content == original.getvalue()
+    assert optimized.headers["Content-Type"] == "audio/mp4"
+    assert len(optimized.content) < len(old.content) / 4
+
+
 def test_only_direct_voice_requests_select_audio():
     from fairy.chat_voice import voice_reply_text
 
@@ -77,7 +120,7 @@ def test_singing_question_distinguishes_actual_voice_capabilities(tmp_path, monk
     app = create_app(postgres_url(), token="test")
     monkeypatch.setattr(app.state.voice, "status", lambda: {"local_tts": tts_ready, "local_asr": False})
     client = TestClient(app, headers={"Authorization": "Bearer test"})
-    turn = client.post("/v2/turns", json={"text": "你会唱歌吗"},
+    turn = client.post("/v2/turns", json={"text": "你会唱歌嘛"},
                        headers={"Idempotency-Key": str(uuid4())}).json()
     assert turn["model_route"]["provider"] == "capabilities"
     assert "唱歌" in turn["reply"]
