@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 
 from fairy.service import Service
@@ -52,6 +53,50 @@ def test_idle_reflection_uses_current_owner_evidence_and_local_reading(env):
     candidate, = Service(db).list("autonomy_candidate")
     assert candidate["status"] == "proposed" and source in candidate["source_ids"]
     assert Service(db).list("memory") == [] and Service(db).list("goal") == []
+
+
+@pytest.mark.parametrize("reflection_enabled", [True, False])
+def test_chat_followup_queues_the_previous_topic_for_existing_idle_learning(reflection_enabled):
+    from fairy.app import create_app
+    from fairy import initiative
+
+    app = create_app(postgres_url(), token="test")
+    db, service = app.state.db, app.state.service
+    initiative.set_preferences(db, reflection_enabled=reflection_enabled)
+    prior = service.start_turn("你会唱歌吗", str(uuid4()), owner_chat=True)
+    service.finish_turn(prior["id"], text="我能发语音。")
+    client = TestClient(app, headers={"Authorization": "Bearer test"})
+    key = {"Idempotency-Key": str(uuid4())}
+    body = {"text": "你去学一下"}
+    result = client.post("/v2/turns", json=body, headers=key).json()
+    assert client.post("/v2/turns", json=body, headers=key).json()["id"] == result["id"]
+    assert result["model_route"]["provider"] == "learning"
+    if not reflection_enabled:
+        assert "学习与反思已关闭" in result["reply"]
+        assert not service.list("chat_reflection")
+        return
+    assert "唱歌" in result["reply"] and "学习队列" in result["reply"]
+    pending, = service.list("chat_reflection")
+    assert pending["status"] == "pending" and prior["id"] in pending["source_ids"]
+    with db.tx() as s:
+        db.add(s, "owner", "material", {"title": "唱歌练习", "text": "唱歌时可以练习稳定的呼吸。", "source_type": "user_upload"})
+    later = datetime.now(timezone.utc) + timedelta(minutes=11)
+    assert initiative.reflect_idle(db, later) == 1
+    with db.sessions() as s:
+        learned, = initiative.relevant_reflections(s, "legacy", "唱歌", now=later)
+    assert "稳定的呼吸" in learned["observation"]
+    candidate, = service.list("autonomy_candidate")
+    assert candidate["status"] == "proposed"
+
+
+def test_learning_request_distinguishes_instructions_from_questions():
+    from fairy.initiative import requested_study
+
+    assert requested_study("你去学一下") == ""
+    assert requested_study("请你研究唱歌技巧") == "唱歌技巧"
+    assert requested_study("你学一下钢琴和弦吧") == "钢琴和弦"
+    for words in ("你学过唱歌吗？", "你研究过这份材料吗？", "你学会了没有", "我想跟你聊唱歌"):
+        assert requested_study(words) is None
 
 
 def test_private_unconfirmed_hidden_turns_are_never_learned(env):

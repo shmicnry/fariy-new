@@ -71,6 +71,19 @@ def test_only_direct_voice_requests_select_audio():
         assert voice_reply_text(text) is None
 
 
+@pytest.mark.parametrize("tts_ready", [True, False])
+def test_singing_question_distinguishes_actual_voice_capabilities(tmp_path, monkeypatch, tts_ready):
+    monkeypatch.setenv("FAIRY_FILES_ROOT", str(tmp_path))
+    app = create_app(postgres_url(), token="test")
+    monkeypatch.setattr(app.state.voice, "status", lambda: {"local_tts": tts_ready, "local_asr": False})
+    client = TestClient(app, headers={"Authorization": "Bearer test"})
+    turn = client.post("/v2/turns", json={"text": "你会唱歌吗"},
+                       headers={"Idempotency-Key": str(uuid4())}).json()
+    assert turn["model_route"]["provider"] == "capabilities"
+    assert "唱歌" in turn["reply"]
+    assert ("「给我发条语音」" in turn["reply"]) is tts_ready
+
+
 def test_v3_upgrade_preserves_indexed_history_and_enables_voice(tmp_path):
     from sqlalchemy import text
     from fairy.store import Store

@@ -24,6 +24,8 @@ def describes_tools(text):
 
 def feature_inquiry(text):
     phrase = unicodedata.normalize("NFKC", text).strip().lower().rstrip("。?!！").strip()
+    if re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你)?(?:会不会|能不能|可以|会|能)(?:唱歌|唱首歌|唱一首歌)(?:给我听)?(?:吗|么|呢)?|(?:请|给我)?唱(?:一)?首歌(?:给我听)?(?:吧|好吗)?", phrase):
+        return "singing"
     call = re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你|fairy)?(?:现在)?(?:能不能|可不可以|可以|能|会|支持|有没有|有)"
                         r"(?:和我|跟我|帮我|给我)?(?:打|进行|使用|开)?(视频通话|语音通话|视频聊天|语音聊天|视频|语音)"
                         r"(?:功能)?(?:吗|么|呢)?", phrase)
@@ -35,7 +37,7 @@ def feature_inquiry(text):
     return "documents" if match else None
 
 
-def available_actions(*, owner, voice, search, reviewed_memory, voice_call=False, video_call=False):
+def available_actions(*, owner, voice, search, reviewed_memory, voice_call=False, video_call=False, study=False):
     actions = {}
     if owner:
         actions["documents"] = "发来表格或文档，然后在这个话题里追问。比如发一张 Excel 表，再问「帮我分析这个文档」。"
@@ -46,9 +48,17 @@ def available_actions(*, owner, voice, search, reviewed_memory, voice_call=False
             actions["voice_call"] = "想直接聊，点聊天框旁的「＋」→「语音通话」，听到回复后可以接着说。"
         if video_call:
             actions["video_call"] = "点「＋」→「视频通话」打开摄像头，再问我眼前的东西，或点「看看当前画面」。"
+        if study:
+            actions["learning"] = "想让我研究一个主题，可以说「你去学一下钢琴和弦」。我会把它加入后台学习队列。"
     if search:
         actions["search"] = "要查公开资料或天气，可以直接说「联网查上海今天的天气」。"
     if reviewed_memory:
         actions["memory"] = "想让我记住一项偏好，可以说「请记住……」。你确认记忆提案后，它才会写入长期记忆。"
     actions["history"] = "要接着聊以前的话题，可以从「历史」打开那段对话。"
     return actions
+
+
+def singing_answer(voice_available):
+    if voice_available:
+        return "我还不会唱歌，不过可以发语音消息。你说「给我发条语音」，就能听到我的声音。"
+    return "我现在还不能唱歌，后台的语音合成也暂时没就绪。我们可以先聊聊你想了解的歌曲或唱法。"

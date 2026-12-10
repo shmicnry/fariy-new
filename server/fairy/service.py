@@ -488,6 +488,7 @@ class Service:
         reminder=None,
         reminder_draft_id=None,
         cognition=None,
+        study_topic=None,
     ):
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
@@ -520,6 +521,10 @@ class Service:
                 from .chat_reminders import apply_edit
                 reminder, text = apply_edit(self, s, reminder, text)
             r.status = "failed" if error else "completed"
+            if not error and data.get("owner_chat") and study_topic is not None:
+                from .initiative import queue_requested_study
+
+                text = queue_requested_study(self.db, s, r, data, study_topic)
             data.update(reply=text, error=error, finished_at=now())
             if metadata:
                 data["model_route"] = metadata
@@ -566,7 +571,7 @@ class Service:
             r.payload = json.dumps(data)
             r.revision += 1
             if not error:
-                if data.get("owner_chat"):
+                if data.get("owner_chat") and study_topic is None:
                     from .initiative import observe_completed_turn
 
                     observe_completed_turn(self.db, s, r, data)

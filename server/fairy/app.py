@@ -52,7 +52,7 @@ from .autonomy import AutonomyService
 from .evolution import EvolutionService, ExperimentInput
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
-from . import chat_capabilities, chat_search, web_search
+from . import chat_capabilities, chat_search, initiative, web_search
 from .weather import CityForecasts
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
@@ -447,6 +447,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             owner=owner, voice=owner and speech["local_tts"], voice_call=calling,
             video_call=calling or bool(video_room()), search=bool(web_search.search_url()),
             reviewed_memory=owner and model_settings.runtime()["memory_mode"] == "review",
+            study=owner and initiative.preferences(db)["reflection_enabled"],
         )
 
     async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, perception_channel=None, **metadata):
@@ -515,7 +516,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             feature = chat_capabilities.feature_inquiry(text) if conversational else None
             if feature and owner_chat:
                 actions = chat_actions(owner_chat)
-                reply = actions.get(feature) or "这台服务器的相关语音服务还没有就绪，请检查本地语音配置。"
+                reply = (chat_capabilities.singing_answer("voice" in actions) if feature == "singing" else
+                         actions.get(feature) or "这台服务器的相关语音服务还没有就绪，请检查本地语音配置。")
                 return service.finish_turn(r["id"], text=reply,
                                            metadata={"provider": "capabilities"})
             if conversational and chat_capabilities.asking_for_overview(text):
@@ -531,6 +533,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 reminder = finish_chat_reminder(service, {**r, "text": text}, timezone_name=timezone_name)
                 if reminder is not None:
                     return reminder
+                study_topic = initiative.requested_study(text)
+                if study_topic is not None:
+                    return service.finish_turn(r["id"], metadata={"provider": "learning", "cloud_used": False},
+                                               study_topic=study_topic)
                 spoken = await chat_voice.chat_voice_reply(text, r["id"], voice, file_root)
                 if spoken is not None:
                     reply, route = spoken

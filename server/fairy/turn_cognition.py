@@ -206,12 +206,13 @@ def attend(service, turn, query, context, snapshot, *, conversational):
             candidate_refs.update(revisions)
             candidates.append(Candidate(ref, entry, strength, revisions))
 
-        if anchors:
+        if conversational and not context.get("query_subject"):
             for r in relevant_reflections(session, turn.get("session_id"), query):
-                if any(a in r["quote"].casefold() for a in anchors):
+                if ((r.get("study_topic") and r["study_topic"].casefold() in query.casefold())
+                        or any(a in r["quote"].casefold() for a in anchors)):
                     entry = {"kind": "chat_reflection", "observation": r["observation"], "quote": r["quote"]}
                     candidates.append(Candidate(r["id"], entry, relevance(query, r["quote"]), r["source_revisions"]))
-            if not same_topic:
+            if anchors and not same_topic:
                 episode = prior_episode(session, service, turn, query, anchors)
                 if episode:
                     entry, origin, revisions = episode
@@ -262,7 +263,7 @@ def attend(service, turn, query, context, snapshot, *, conversational):
 
 _FAST_FOCUS = {"capabilities": "说明可用能力", "reminders": "核对提醒安排", "iphone_location": "回应当前位置",
                "local_file": "核对附件原文", "searxng": "核对公开搜索结果", "open-meteo": "核对天气预报",
-               "local_tts": "生成语音答复"}
+               "local_tts": "生成语音答复", "learning": "处理学习请求"}
 
 
 def finish_decision(decision, focus, metadata, reminder, snapshot):

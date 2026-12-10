@@ -20,6 +20,12 @@ ZONE = ZoneInfo("Asia/Shanghai")
 DEFAULTS = dict(enabled=False, reflection_enabled=True, quiet_start="22:00", quiet_end="08:00",
                 daily_limit=3, weekly_limit=7, snoozed_until=None)
 STUDY = re.compile(r"我(?:还|最近|接下来|正在|打算|准备)?(?:想|要|打算|准备|正在)?(?:学习|学会|研究|了解|练习|练好|弄懂|搞懂|学)|我(?:还)?(?:没弄懂|没搞懂|不太明白)")
+STUDY_REQUEST = re.compile(
+    r"(?:fairy[，, ]*)?(?:请(?:你)?|你(?:先|去|自己|帮我)|你(?=(?:学习|研究|学)(?:一下|一学)))"
+    r"(?:先|去|自己)?(?:学习|研究|学)(?:一下|一学)?[：:\s]*(.*?)", re.I,
+)
+STUDY_PREVIOUS_TOPIC = re.compile(r"(?:fairy[，, ]*)?(?:请问)?你(?:会不会|能不能|会|能|擅长)(.+?)"
+                                  r"(?:吗|么|呢)?[？?。！!]*", re.I)
 OPEN_LOOP = re.compile(r"下次(?:再)?聊|回头(?:再)?聊|(?:还没|尚未)(?:决定|完成|想好|弄明白)|我(?:明天|后天|下周|接下来|打算|准备)(?:要|去|开始|参加|做|练)?")
 SENSITIVE = re.compile(r"别记|不要记|别提|不要提|(?:别|不要|不用)(?:再|主动)?跟进|别再聊|不想聊|隐私|秘密|薪资|工资|确诊|诊断|自杀|自残|自伤|住院|生病|抑郁|病情|病人|病历|不想活|绝望|账号|凭证|令牌|授权码|api[-_ ]?key|bearer\s|sk-[a-z\d_-]+", re.I)
 OPT_OUT = re.compile(r"(?:请)?(?:不要|别|停止)(?:再)?主动(?:来)?(?:找我|联系我|给我发消息|聊天)[。！! ]*")
@@ -115,6 +121,45 @@ def safe_topic_query(words, limit=200):
     return isinstance(words, str) and 1 < len(words) <= limit and not (
         LOCAL_PRIVATE.search(words) or SENSITIVE.search(words)
     )
+
+
+def requested_study(text):
+    phrase = text.strip().rstrip("。！!？?")
+    if phrase.endswith(("吗", "么", "没有")):
+        return None
+    match = STUDY_REQUEST.fullmatch(phrase)
+    if not match:
+        return None
+    topic = match[1].strip().removesuffix("吧").strip()
+    return "" if topic in ("", "这个", "刚才那个", "刚才说的") else topic
+
+
+def queue_requested_study(db, s, turn, data, topic):
+    if not _prefs(s)["reflection_enabled"]:
+        return "后台的学习与反思已关闭。开启后，你可以再把想学的主题告诉我。"
+    suppressed = _suppressed(s)
+    if not eligible_owner_statement(s, turn, suppressed, allow_audio=True):
+        return "这条内容不适合加入后台学习。可以只告诉我一个公开的学习主题。"
+    sid = data.get("session_id") or "legacy"
+    refs = [turn.id, data["evidence_id"]]
+    if not topic:
+        prior = s.scalar(_owner_turns(sid).where(
+            Record.id != turn.id, DATA["model_route"]["provider"].astext.is_distinct_from("initiative")).limit(1))
+        origin = eligible_owner_statement(s, prior, suppressed, allow_audio=True)
+        if origin and _clock() - _instant(prior.created_at) <= timedelta(minutes=15):
+            match = STUDY_PREVIOUS_TOPIC.fullmatch(origin["text"].strip())
+            if match:
+                topic = match[1].strip()
+                refs.extend((prior.id, origin["evidence_id"]))
+        if not topic:
+            return "你想让我学哪一项？给我一个主题，我就能安排。"
+    if not safe_topic_query(topic, 120):
+        return "可以换一个简短、公开的学习主题吗？"
+    db.add(s, "owner", "chat_reflection", {
+        "source_turn_id": turn.id, "source_ids": refs, "session_id": sid,
+        "category": "learning", "study_topic": topic,
+    }, "pending")
+    return f"好，我把「{topic}」加入后台学习队列了。等空闲时，我会先找本机资料，再把找到的依据留在学习记录里。"
 
 
 def _suppressed(s):
@@ -220,7 +265,7 @@ def _occupied(s, current):
     return latest.status == "pending" or current - last_activity < timedelta(minutes=10)
 
 
-def _reading(s, words, suppressed):
+def _reading(s, words, suppressed, *, explicit=False):
     # Local text sources only. Read at most 24 small approved-format documents per idle pass.
     query = _latest(_records("material", Record.status == "active",
                              DATA["source_type"].astext == "user_upload",
@@ -232,7 +277,8 @@ def _reading(s, words, suppressed):
                 or not safe_topic_query(data.get("title", ""))):
             continue
         overlap = tokens(words) & tokens(data["title"])
-        if not overlap or (len(overlap) < 2 and not any(len(term) >= 3 for term in overlap)):
+        exact_topic = explicit and words.casefold() in data["title"].casefold()
+        if not exact_topic and len(overlap) < 2 and not any(len(term) >= 3 for term in overlap):
             continue
         body = data.get("text", "")
         if LOCAL_PRIVATE.search(body.replace("\n", " ")) or SENSITIVE.search(body):
@@ -269,14 +315,17 @@ def reflect_idle(db, now=None):
         for row in s.scalars(_latest(_records("chat_reflection", Record.status == "pending")).limit(8)):
             data = json.loads(row.payload)
             source = s.get(Record, data["source_turn_id"])
-            origin = eligible_owner_statement(s, source, suppressed)
-            if not origin or current - _instant(source.created_at) > timedelta(days=7):
+            origin = eligible_owner_statement(s, source, suppressed, allow_audio=bool(data.get("study_topic")))
+            if (not origin or not _live_refs(s, data["source_ids"], suppressed)
+                    or current - _instant(source.created_at) > timedelta(days=7)):
                 _retire(row)
                 continue
-            words = origin["text"]
-            reading = _reading(s, words, suppressed) if data["category"] == "learning" else None
+            words = data.get("study_topic", origin["text"])
+            reading = _reading(s, words, suppressed, explicit=bool(data.get("study_topic"))) if data["category"] == "learning" else None
             data.update(quote=words, reflected_at=current.isoformat(),
-                        observation="对方提到想学的方向，还需要确认具体难点。" if data["category"] == "learning" else "对方提到一件还有下文的事，结果待确认。",
+                        observation=("已核对本机资料，暂未找到相关原文。" if data.get("study_topic")
+                                     else "对方提到想学的方向，还需要确认具体难点。" if data["category"] == "learning"
+                                     else "对方提到一件还有下文的事，结果待确认。"),
                         question="哪一步最想先弄明白？" if data["category"] == "learning" else "这件事后来有新进展吗？")
             if reading:
                 _, material_id, excerpt = reading
@@ -288,7 +337,8 @@ def reflect_idle(db, now=None):
             candidate = db.add(s, "owner", "autonomy_candidate", {
                 "type":"learning" if data["category"] == "learning" else "reflection",
                 "origin":"chat_reflection", "status":"proposed", "dedupe_key":"reflection:" + row.id,
-                "title":("继续学习" if data["category"] == "learning" else "回顾约定") + " · " + words,
+                "title":("聊天交代的学习" if data.get("study_topic") else
+                         "继续学习" if data["category"] == "learning" else "回顾约定") + " · " + words,
                 "reason":data["observation"], "question":data["question"], "estimated_minutes":5,
                 "success_condition":"核对原话和来源后，由主人确认进展。",
                 "source_ids":[*data["source_ids"], row.id],
@@ -308,7 +358,8 @@ def _reflection_live(s, row, suppressed):
         return False
     candidate = s.get(Record, data["candidate_id"])
     return (candidate and candidate.status == "active" and json.loads(candidate.payload).get("status") != "dismissed"
-            and eligible_owner_statement(s, s.get(Record, data["source_turn_id"]), suppressed))
+            and eligible_owner_statement(s, s.get(Record, data["source_turn_id"]), suppressed,
+                                         allow_audio=bool(data.get("study_topic"))))
 
 
 def relevant_reflections(s, session_id, query, limit=2, *, now=None):
@@ -423,6 +474,11 @@ def _suggestion(s, current, last_owner, suppressed):
             latest = s.scalar(_owner_turns(data["session_id"]).limit(1))
             if latest != source or not _unused(s, key) or not _reflection_live(s, reflection, suppressed):
                 continue
+            if data.get("study_topic"):
+                return source, dict(key=key, trigger="open_loop", source_id=source.id,
+                                    reason="后台已核对这次聊天交代的学习主题。",
+                                    reply=f"你让我学的「{data['study_topic']}」，我查过本机资料了。{data['observation']}",
+                                    refs=[reflection.id, *data["source_ids"]])
             reading = (" " + data["observation"] + "。") if data.get("material_id") else ""
             return source, dict(key=key, trigger="open_loop", source_id=source.id,
                                 reason="你在这次聊天里提到还有想继续的事。",
