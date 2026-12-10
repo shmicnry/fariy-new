@@ -2,7 +2,7 @@
 
 from sqlalchemy import text
 
-CURRENT_VERSION = 4
+CURRENT_VERSION = 5
 
 
 def migrate(engine, metadata):
@@ -37,6 +37,11 @@ def migrate(engine, metadata):
             from .sessions import install_message_projection
 
             install_message_projection(conn)
+        if version < 5:
+            conn.execute(text("""
+                CREATE INDEX IF NOT EXISTS ix_chat_messages_timeline
+                ON chat_messages(created_at, turn_id, (role='assistant'))
+            """))
         conn.execute(
             text(
                 "INSERT INTO schema_version(id,version) VALUES(1,:v) ON CONFLICT(id) DO UPDATE SET version=excluded.version"

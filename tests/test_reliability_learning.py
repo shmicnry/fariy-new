@@ -15,6 +15,7 @@ from fairy.maintenance import (
     run_backup,
     write_status,
 )
+from fairy.migrations import CURRENT_VERSION
 from fairy.service import Service
 from fairy.store import Store
 from fairy.worker import WorkerLock, tick
@@ -59,7 +60,7 @@ def test_concurrent_bootstrap_and_migration(tmp_path):
     with stores[0].engine.connect() as connection:
         assert (
             connection.execute(text("SELECT version FROM schema_version")).scalar()
-            == 4
+            == CURRENT_VERSION
         )
         assert (
             connection.execute(text("SELECT count(*) FROM scope_locks")).scalar() == 1

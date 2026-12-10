@@ -744,6 +744,53 @@
             }
           }
         }
+      },
+      "get": {
+        "summary": "Session Summary",
+        "operationId": "session_summary_sessions__sid__get",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSummary"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/sessions/{sid}/messages": {
@@ -5898,6 +5945,77 @@
         }
       }
     },
+    "/conversation/messages": {
+      "get": {
+        "summary": "Conversation Messages",
+        "description": "Return the latest visible owner messages in chronological order, or the page before a cursor.",
+        "operationId": "conversation_messages_conversation_messages_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 40,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/history-claims/sessions": {
       "get": {
         "summary": "Sessions",
@@ -8165,6 +8283,184 @@
         ],
         "title": "Config"
       },
+      "ConversationMessage": {
+        "properties": {
+          "msg_id": {
+            "type": "string",
+            "title": "Msg Id"
+          },
+          "turn_id": {
+            "type": "string",
+            "title": "Turn Id"
+          },
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "assistant",
+              "user"
+            ],
+            "title": "Role"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "media_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Ref"
+          },
+          "asr_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asr Text"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "favorite": {
+            "type": "boolean",
+            "title": "Favorite"
+          },
+          "turn_status": {
+            "type": "string",
+            "title": "Turn Status"
+          },
+          "turn_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Error"
+          },
+          "voice_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice Error"
+          },
+          "reminder_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reminder State"
+          },
+          "reminder_options": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reminder Options"
+          },
+          "retryable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retryable"
+          },
+          "position": {
+            "type": "integer",
+            "title": "Position",
+            "description": "Zero-based chronological position within this page."
+          }
+        },
+        "type": "object",
+        "required": [
+          "msg_id",
+          "turn_id",
+          "session_id",
+          "role",
+          "type",
+          "content",
+          "media_ref",
+          "asr_text",
+          "created_at",
+          "favorite",
+          "turn_status",
+          "turn_error",
+          "voice_error",
+          "reminder_state",
+          "reminder_options",
+          "retryable",
+          "position"
+        ],
+        "title": "ConversationMessage"
+      },
+      "ConversationPage": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ConversationMessage"
+            },
+            "type": "array",
+            "title": "Messages"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "type": "object",
+        "required": [
+          "messages",
+          "next_before"
+        ],
+        "title": "ConversationPage"
+      },
       "DeviceLocation": {
         "properties": {
           "purpose": {
@@ -9684,6 +9980,71 @@
           "cutoff"
         ],
         "title": "Selection"
+      },
+      "SessionSummary": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "message_count": {
+            "type": "integer",
+            "title": "Message Count"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "thumbnails": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Thumbnails"
+          },
+          "match_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Match Id"
+          },
+          "match_excerpt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Match Excerpt"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "title",
+          "summary",
+          "message_count",
+          "updated_at",
+          "thumbnails",
+          "match_id",
+          "match_excerpt"
+        ],
+        "title": "SessionSummary"
       },
       "SkillGrantInput": {
         "properties": {

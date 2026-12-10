@@ -808,7 +808,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def model_budget():
         return router.cloud_budget()
 
-    from .sessions import session_routes
+    from .sessions import conversation_routes, session_routes
 
     api.include_router(session_routes(service))
 
@@ -1515,6 +1515,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             tx.flush()
             yield
 
+    api.include_router(conversation_routes(service, file_owner))
     from .history_claims import history_claim_routes
     api.include_router(history_claim_routes(db, file_owner))
     from .initiative_routes import contact_routes

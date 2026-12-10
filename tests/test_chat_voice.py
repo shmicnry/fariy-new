@@ -74,6 +74,7 @@ def test_only_direct_voice_requests_select_audio():
 def test_v3_upgrade_preserves_indexed_history_and_enables_voice(tmp_path):
     from sqlalchemy import text
     from fairy.store import Store
+    from fairy.migrations import CURRENT_VERSION
 
     url = postgres_url()
     app = create_app(url, token="test")
@@ -86,6 +87,7 @@ def test_v3_upgrade_preserves_indexed_history_and_enables_voice(tmp_path):
     db = app.state.db
     with db.engine.begin() as connection:
         oid = connection.scalar(text("SELECT 'chat_messages'::regclass::oid"))
+        connection.execute(text("DROP INDEX ix_chat_messages_timeline"))
         connection.execute(text("UPDATE schema_version SET version=3"))
         # The v3 projection returned text for every assistant turn.
         connection.execute(text("""
@@ -98,7 +100,8 @@ def test_v3_upgrade_preserves_indexed_history_and_enables_voice(tmp_path):
     upgraded = Store(url)
     with upgraded.engine.connect() as connection:
         assert connection.scalar(text("SELECT 'chat_messages'::regclass::oid")) == oid
-        assert connection.scalar(text("SELECT version FROM schema_version")) == 4
+        assert connection.scalar(text("SELECT version FROM schema_version")) == CURRENT_VERSION
+        assert connection.scalar(text("SELECT to_regclass('ix_chat_messages_timeline')"))
     assert client.get("/v2/sessions/legacy/messages").json()[1]["favorite"]
     new = service.start_turn("你能给我发语音吗", str(uuid4()))
     service.finish_turn(new["id"], text="你好", metadata={"reply_type": "audio", "reply_media_ref": "voice.wav"})

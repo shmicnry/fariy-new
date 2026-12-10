@@ -1,11 +1,12 @@
 """Session and message projections over canonical turns, including pre-session clients."""
 
+from base64 import b64decode, urlsafe_b64encode
 import json
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -104,6 +105,17 @@ def install_history(connection):
             WHEN (OLD.kind = 'turn') EXECUTE FUNCTION sync_chat_messages()""",
     ):
         connection.execute(text(statement))
+
+
+TURN_DETAILS = """
+    r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
+    CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{model_route,voice_error}' END AS voice_error,
+    r.payload::jsonb->'reminder'->>'state' AS reminder_state,
+    CASE WHEN coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
+         THEN r.payload::jsonb->'reminder'->'options' END AS reminder_options,
+    (r.status IN ('failed','interrupted') AND r.payload::jsonb->>'routing'='local_only'
+     AND r.payload::jsonb->>'session_id' IS NOT NULL) AS retryable
+"""
 
 
 class TopicTitle(BaseModel):
@@ -292,13 +304,7 @@ def session_routes(service):
                     ORDER BY position LIMIT :limit
                 """
             query = f"""
-                SELECT page.*, r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
-                    CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{{model_route,voice_error}}' END AS voice_error,
-                    r.payload::jsonb->'reminder'->>'state' AS reminder_state,
-                    CASE WHEN coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
-                         THEN r.payload::jsonb->'reminder'->'options' END AS reminder_options,
-                    (r.status IN ('failed','interrupted') AND r.payload::jsonb->>'routing'='local_only'
-                     AND r.payload::jsonb->>'session_id' IS NOT NULL) AS retryable
+                SELECT page.*, {TURN_DETAILS}
                 FROM ({query}) page JOIN records r ON r.id=page.turn_id
                 ORDER BY page.position
             """
@@ -376,5 +382,103 @@ def session_routes(service):
     @router.post("/{sid}/messages/{mid}/asr")
     def transcription(sid: str, mid: str, body: Transcription):
         return edit(sid, mid, "asr_text", body.asr_text)
+
+    return router
+
+
+class ConversationMessage(BaseModel):
+    msg_id: str
+    turn_id: str
+    session_id: str
+    role: Literal["assistant", "user"]
+    type: str
+    content: str
+    media_ref: str | None
+    asr_text: str | None
+    created_at: str
+    favorite: bool
+    turn_status: str
+    turn_error: str | None
+    voice_error: str | None
+    reminder_state: str | None
+    reminder_options: list[str] | None
+    retryable: bool | None
+    position: int = Field(description="Zero-based chronological position within this page.")
+
+
+class ConversationPage(BaseModel):
+    messages: list[ConversationMessage]
+    next_before: str | None
+
+
+class SessionSummary(BaseModel):
+    session_id: str
+    title: str
+    summary: str
+    message_count: int
+    updated_at: str
+    thumbnails: list[str]
+    match_id: str | None
+    match_excerpt: str | None
+
+
+def decode_before(value):
+    try:
+        raw = b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+        created_at, turn_id, role = raw.decode("utf-8").split("\0")
+        if not created_at or not turn_id or role not in ("user", "assistant"):
+            raise ValueError
+    except ValueError:
+        fail(422, "invalid_history_cursor")
+    return {"at": created_at, "turn": turn_id, "assistant": role == "assistant"}
+
+
+def conversation_routes(service, require_owner):
+    router = APIRouter(dependencies=[Depends(require_owner)])
+    db = service.db
+
+    @router.get("/sessions/{sid}", response_model=SessionSummary)
+    def session_summary(sid: str):
+        rows = index_sessions(db, topic=sid)
+        if rows:
+            return rows[0]
+        with db.sessions() as session:
+            service.active_topic(session, sid)
+        fail(404, "record_not_found")
+
+    @router.get("/conversation/messages", response_model=ConversationPage)
+    def conversation_messages(limit: int = Query(40, ge=1, le=100),
+                              before: str | None = Query(None, min_length=1, max_length=2048)):
+        """Return the latest visible owner messages in chronological order, or the page before a cursor."""
+        options = {"limit": limit + 1}
+        boundary = ""
+        if before:
+            options.update(decode_before(before))
+            boundary = "AND (m.created_at, m.turn_id, (m.role='assistant')) < (:at, :turn, :assistant)"
+        query = f"""
+            WITH page AS (
+                SELECT m.* FROM chat_messages m
+                WHERE coalesce((SELECT topic.scope='owner' AND topic.kind='chat_session' AND topic.status='active'
+                                FROM records topic WHERE topic.id=m.session_id), m.session_id='legacy')
+                    {boundary}
+                ORDER BY m.created_at DESC, m.turn_id DESC, (m.role='assistant') DESC
+                LIMIT :limit
+            )
+            SELECT page.*, {TURN_DETAILS}
+            FROM page JOIN records r ON r.id=page.turn_id
+            ORDER BY page.created_at DESC, page.turn_id DESC, (page.role='assistant') DESC
+        """
+        with db.sessions() as session:
+            rows = [dict(row) for row in session.execute(text(query), options).mappings()]
+        next_before = None
+        if len(rows) > limit:
+            rows.pop()
+            oldest = rows[-1]
+            key = "\0".join(oldest[field] for field in ("created_at", "turn_id", "role"))
+            next_before = urlsafe_b64encode(key.encode()).decode().rstrip("=")
+        rows.reverse()
+        for position, row in enumerate(rows):
+            row["position"] = position
+        return {"messages": rows, "next_before": next_before}
 
     return router
