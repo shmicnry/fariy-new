@@ -130,8 +130,8 @@ def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, mo
 
     monkeypatch.setenv("FAIRY_FILES_ROOT", str(tmp_path))
     monkeypatch.setenv("FAIRY_OLLAMA_MODEL", "test-local")
-    question = "用语音回答我：为什么天空是蓝色的？"
-    answer = "空气分子对短波长蓝光的散射更强。"
+    question = "你能用语音给我做个自我介绍吗"
+    answer = "你好，我叫 Fairy，很高兴认识你。"
     requests = []
     def local_model(request):
         assert request.url.path == "/api/chat"
@@ -148,13 +148,14 @@ def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, mo
     c = TestClient(app, headers={"Authorization": "Bearer test", "Idempotency-Key": str(uuid4())})
     payload = {"text": question, "routing": "local_only"}
     if recorded:
-        payload.update(text="为什么天空是蓝色的？", media_type="audio", media_ref="question.wav", asr_text="为什么天空是蓝色的？")
+        payload.update(text="做个自我介绍", media_type="audio", media_ref="question.wav", asr_text="做个自我介绍")
     first = c.post("/v2/turns", json=payload).json()
     retry = c.post("/v2/turns", json=payload).json()
     assert first["id"] == retry["id"]
     assert first["reply"] == answer
     assert spoken == [answer] and len(requests) == 1
-    assert "为什么天空是蓝色的" in requests[0]
+    assert "做个自我介绍" in requests[0]
+    assert c.get("/v2/files/content", params={"path": first["model_route"]["reply_media_ref"]}).content == wav()
     assert retry["model_route"]["reply_media_ref"] == first["model_route"]["reply_media_ref"]
     history = c.get("/v2/sessions/legacy/messages").json()
     assert [(m["type"], m["content"]) for m in history] == [("audio" if recorded else "text", payload["text"]), ("audio", answer)]
@@ -196,6 +197,10 @@ def test_voice_format_distinguishes_requested_answer_from_verbatim_speech():
     from fairy.chat_voice import voice_answer_question, voice_reply_text
 
     assert voice_answer_question("请用语音回答我：为什么天空是蓝色的？") == "为什么天空是蓝色的？"
+    assert voice_answer_question("你能用语音给我做个自我介绍吗") == "做个自我介绍"
+    assert voice_answer_question("给我发条语音讲个故事吧") == "讲个故事"
+    for text in ("不要用语音给我做自我介绍", "怎么用语音做自我介绍", "用语音通话介绍一下自己", "用语音给小王讲故事"):
+        assert voice_answer_question(text) is None
     assert voice_answer_question("用语音告诉我上海今天的天气") == "上海今天的天气"
     assert voice_reply_text("用语音回答我：为什么天空是蓝色的？") is None
     for text in ("不要用语音告诉我天气", "请用语音说：晚安", "他问：用语音告诉我天气", "你能用语音回答我吗？"):

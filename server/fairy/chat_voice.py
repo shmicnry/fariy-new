@@ -25,6 +25,13 @@ _ANSWER = re.compile(
     r"用语音(?:回答我?|回复我?|告诉我)[，,：:\s]*",
     re.IGNORECASE | re.DOTALL,
 )
+# A request for original content, as distinct from reading supplied words aloud.
+_VOICE_TASK = re.compile(
+    r"(?:Fairy[，,\s]*)?(?:请)?(?:你)?(?:可不可以|能不能|可以|能|帮我)?(?:给我|帮我)?"
+    r"(?:用语音(?:消息)?|发(?:给我)?(?:一?[条段个])?语音(?:消息)?)[，,\s]*(?:给我|为我|帮我)?"
+    r"(?P<task>(?:做(?:一?个)?自我介绍|自我介绍|介绍|讲|解释|总结|推荐|聊聊|说说|分析|描述).*?)"
+    r"(?:吗|么|吧)?[？?。！!]*", re.IGNORECASE | re.DOTALL,
+)
 VOICE_TIMEOUT_SECONDS = 90
 _GREETING = "你好，我是 Fairy。我在这里，很高兴和你聊天。"
 
@@ -33,7 +40,8 @@ def voice_answer_question(text):
     text = text.strip()
     match = _ANSWER.match(text)
     if not match:
-        return None
+        task = _VOICE_TASK.fullmatch(text)
+        return task["task"].strip() if task else None
     question = text[match.end():].strip()
     if not question or re.fullmatch(r"(?:吗|么|吧|好吗|可以吗)?[，,：:\s。？！?!]*", question):
         return None
