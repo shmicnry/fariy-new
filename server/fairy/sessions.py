@@ -142,12 +142,17 @@ def topic_title(value):
     return title
 
 
-def index_sessions(db, query="", media=None, since=None, until=None, offset=0, limit=30, topic=None):
+def message_contains(query):
     # Query parameters are literal substrings, including percent and underscore.
     contains = "strpos(lower(content),lower(:q)) > 0 OR strpos(lower(coalesce(asr_text,'')),lower(:q)) > 0"
     if len(query) >= 2:
         contains = f"""history_bigrams(content || ' ' || coalesce(asr_text,'')) @> history_bigrams(:q)
             AND ({contains})"""
+    return contains
+
+
+def index_sessions(db, query="", media=None, since=None, until=None, offset=0, limit=30, topic=None):
+    contains = message_contains(query)
     options = {"q": query, "offset": offset, "limit": limit}
     conditions = []
     for key, sql, value in [
@@ -193,6 +198,14 @@ def index_sessions(db, query="", media=None, since=None, until=None, offset=0, l
         return [dict(row) for row in session.execute(text(statement), options).mappings()]
 
 
+def utc(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
 def session_routes(service):
     router = APIRouter(prefix="/sessions")
     db = service.db
@@ -219,12 +232,6 @@ def session_routes(service):
     def sessions(q: str = Query("", max_length=500), media: Literal["image","audio","video","file"] | None = None,
                  since: datetime | None = None, until: datetime | None = None,
                  offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100)):
-        def utc(value):
-            if value is None:
-                return None
-            if value.tzinfo is None:
-                value = value.replace(tzinfo=timezone.utc)
-            return value.astimezone(timezone.utc).isoformat()
         return index_sessions(db, q.strip(), media, utc(since), utc(until), offset, limit)
 
     @router.patch("/{sid}")
@@ -411,6 +418,10 @@ class ConversationPage(BaseModel):
     next_before: str | None
 
 
+class ConversationContext(ConversationPage):
+    next_after: str | None
+
+
 class SessionSummary(BaseModel):
     session_id: str
     title: str
@@ -433,6 +444,56 @@ def decode_before(value):
     return {"at": created_at, "turn": turn_id, "assistant": role == "assistant"}
 
 
+def encode_cursor(row):
+    key = "\0".join(row[field] for field in ("created_at", "turn_id", "role"))
+    return urlsafe_b64encode(key.encode()).decode().rstrip("=")
+
+
+def message_boundary(row):
+    return {"at": row["created_at"], "turn": row["turn_id"], "assistant": row["role"] == "assistant"}
+
+
+def timeline_rows(session, limit, *, descending=True, boundary=None, filters=(), params=None):
+    conditions = ["""coalesce((SELECT topic.scope='owner' AND topic.kind='chat_session'
+                           AND topic.status='active' FROM records topic WHERE topic.id=m.session_id),
+                           m.session_id='legacy')""", *filters]
+    options = {**(params or {}), "limit": limit}
+    direction = "DESC" if descending else "ASC"
+    if boundary:
+        operator = "<" if descending else ">"
+        conditions.append(f"(m.created_at,m.turn_id,(m.role='assistant')) {operator} (:at,:turn,:assistant)")
+        options.update(boundary)
+    order = f"created_at {direction},turn_id {direction},(role='assistant') {direction}"
+    query = f"""
+        WITH page AS (
+            SELECT m.* FROM chat_messages m WHERE {" AND ".join(conditions)}
+            ORDER BY {order} LIMIT :limit
+        )
+        SELECT page.*, {TURN_DETAILS}
+        FROM page JOIN records r ON r.id=page.turn_id
+        ORDER BY page.created_at {direction},page.turn_id {direction},(page.role='assistant') {direction}
+    """
+    return [dict(row) for row in session.execute(text(query), options).mappings()]
+
+
+def numbered(rows):
+    for position, row in enumerate(rows):
+        row["position"] = position
+    return rows
+
+
+def older_page(session, limit, before, *, newest_first=False, filters=(), params=None):
+    rows = timeline_rows(session, limit + 1, boundary=decode_before(before) if before else None,
+                         filters=filters, params=params)
+    page = rows[:limit]
+    next_before = encode_cursor(page[-1]) if len(rows) > limit else None
+    page.reverse()
+    numbered(page)
+    if newest_first:
+        page.reverse()
+    return {"messages": page, "next_before": next_before}
+
+
 def conversation_routes(service, require_owner):
     router = APIRouter(dependencies=[Depends(require_owner)])
     db = service.db
@@ -450,35 +511,70 @@ def conversation_routes(service, require_owner):
     def conversation_messages(limit: int = Query(40, ge=1, le=100),
                               before: str | None = Query(None, min_length=1, max_length=2048)):
         """Return the latest visible owner messages in chronological order, or the page before a cursor."""
-        options = {"limit": limit + 1}
-        boundary = ""
-        if before:
-            options.update(decode_before(before))
-            boundary = "AND (m.created_at, m.turn_id, (m.role='assistant')) < (:at, :turn, :assistant)"
-        query = f"""
-            WITH page AS (
-                SELECT m.* FROM chat_messages m
-                WHERE coalesce((SELECT topic.scope='owner' AND topic.kind='chat_session' AND topic.status='active'
-                                FROM records topic WHERE topic.id=m.session_id), m.session_id='legacy')
-                    {boundary}
-                ORDER BY m.created_at DESC, m.turn_id DESC, (m.role='assistant') DESC
-                LIMIT :limit
-            )
-            SELECT page.*, {TURN_DETAILS}
-            FROM page JOIN records r ON r.id=page.turn_id
-            ORDER BY page.created_at DESC, page.turn_id DESC, (page.role='assistant') DESC
-        """
         with db.sessions() as session:
-            rows = [dict(row) for row in session.execute(text(query), options).mappings()]
-        next_before = None
-        if len(rows) > limit:
-            rows.pop()
-            oldest = rows[-1]
-            key = "\0".join(oldest[field] for field in ("created_at", "turn_id", "role"))
-            next_before = urlsafe_b64encode(key.encode()).decode().rstrip("=")
-        rows.reverse()
-        for position, row in enumerate(rows):
-            row["position"] = position
-        return {"messages": rows, "next_before": next_before}
+            return older_page(session, limit, before)
+
+    @router.get("/conversation/search", response_model=ConversationPage)
+    def search_messages(q: str = Query("", max_length=500),
+                        category: Literal["all", "text", "image", "video", "audio", "file", "link", "favorite"] = "all",
+                        since: datetime | None = None, until: datetime | None = None,
+                        before: str | None = Query(None, min_length=1, max_length=2048),
+                        limit: int = Query(40, ge=1, le=100)):
+        """Return visible matching messages newest first. Since is inclusive and until is exclusive."""
+        filters, params = [], {}
+        if q.strip():
+            params["q"] = q.strip()
+            filters.append(f"({message_contains(params['q'])})")
+        if category == "favorite":
+            filters.append("m.favorite")
+        elif category == "link":
+            filters.append("m.content ~* 'https?://[^[:space:]]+'")
+        elif category != "all":
+            filters.append("m.type=:category")
+            params["category"] = category
+        for name, op, bound in (("since", ">=", since), ("until", "<", until)):
+            if bound is not None:
+                params[name] = utc(bound)
+                filters.append(f"m.created_at {op} :{name}")
+        with db.sessions() as session:
+            return older_page(session, limit, before, newest_first=True, filters=filters, params=params)
+
+    @router.get("/conversation/context", response_model=ConversationContext)
+    def message_context(message_id: str | None = Query(None, min_length=1, max_length=96),
+                        before: str | None = Query(None, min_length=1, max_length=2048),
+                        after: str | None = Query(None, min_length=1, max_length=2048),
+                        limit: int = Query(40, ge=1, le=100)):
+        """Return chronological context. Supply exactly one anchor message ID, older cursor, or newer cursor."""
+        if sum(value is not None for value in (message_id, before, after)) != 1:
+            fail(422, "one_history_anchor_required")
+        with db.sessions() as session:
+            # Resolve the anchor and both edges against a single visibility snapshot.
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            if message_id:
+                hit = timeline_rows(session, 1, filters=["m.msg_id=:mid"], params={"mid": message_id})
+                if not hit:
+                    fail(404, "message_not_found")
+                boundary = message_boundary(hit[0])
+                older = timeline_rows(session, limit, boundary=boundary)
+                newer = timeline_rows(session, limit, descending=False, boundary=boundary)
+                # Balance around the hit, filling unused places from the other side at the ends.
+                n_older = min(len(older), max(limit // 2, limit - 1 - len(newer)))
+                n_newer = min(len(newer), limit - 1 - n_older)
+                page = older[:n_older][::-1] + hit + newer[:n_newer]
+                has_older, has_newer = len(older) > n_older, len(newer) > n_newer
+            else:
+                boundary = decode_before(before or after)
+                rows = timeline_rows(session, limit + 1, descending=bool(before), boundary=boundary)
+                page = rows[:limit]
+                if before:
+                    page.reverse()
+                    has_older = len(rows) > limit
+                    has_newer = bool(page and timeline_rows(session, 1, descending=False,
+                                                            boundary=message_boundary(page[-1])))
+                else:
+                    has_older = bool(page and timeline_rows(session, 1, boundary=message_boundary(page[0])))
+                    has_newer = len(rows) > limit
+        return {"messages": numbered(page), "next_before": encode_cursor(page[0]) if has_older else None,
+                "next_after": encode_cursor(page[-1]) if has_newer else None}
 
     return router
