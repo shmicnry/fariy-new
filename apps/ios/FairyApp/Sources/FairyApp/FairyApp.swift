@@ -18,7 +18,7 @@ struct FairyDesktopApplication: App {
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unifiedCompact)
         .commands { WorkspaceNavigationCommands(selection: $macSection) }
-        MenuBarExtra("Fairy", systemImage: "sparkles") {
+        MenuBarExtra("Fairy", image: "FairyMenuMark") {
             FairyMenuBarView()
                 .environmentObject(model)
                 .environmentObject(petController)

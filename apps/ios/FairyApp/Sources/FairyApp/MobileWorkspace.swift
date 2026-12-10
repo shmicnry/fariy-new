@@ -298,8 +298,10 @@ struct ConversationView: View {
                         Image(uiImage: figure).resizable().scaledToFit()
                             .frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 24)
                     } else {
-                        Image(systemName: "sparkle").font(.system(size: min(96, height * 0.46), weight: .light))
-                            .foregroundStyle(.white.opacity(0.76)).frame(maxWidth: .infinity, alignment: .trailing)
+                        Image("FairyMark").resizable().scaledToFit()
+                            .frame(width: min(96, height * 0.46), height: min(96, height * 0.46))
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                             .padding(.trailing, 30)
                     }
                 }.accessibilityHidden(true)

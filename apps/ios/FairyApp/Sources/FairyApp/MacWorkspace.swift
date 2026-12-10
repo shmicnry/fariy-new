@@ -293,7 +293,15 @@ private struct MacConversation: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
-                    Label("Fairy", systemImage: "sparkle").font(.caption.weight(.semibold)).foregroundStyle(.tint)
+                    Label {
+                        Text("Fairy")
+                    } icon: {
+                        Image(nsImage: NSApplication.shared.applicationIconImage)
+                            .resizable()
+                            .frame(width: 14, height: 14)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tint)
                     if let cloud = turn.cloudUsed { WorkspaceBadge(title: cloud ? "云端辅助" : "本机") }
                     Spacer()
                     Text(displayTime(turn.createdAt)).font(.caption).foregroundStyle(.secondary)
