@@ -173,3 +173,22 @@ def test_search_and_context_reject_invalid_parameters(chat):
     for params in ({}, {"after": "bad"}, {"message_id": "a", "before": "bad"},
                    {"before": "bad", "after": "bad"}, {"message_id": "a", "limit": 0}):
         assert c.get(CONTEXT, params=params).status_code == 422
+
+
+def test_history_pages_negotiate_gzip_without_changing_the_json(chat):
+    c, db = chat
+    for n in range(9):
+        add_turn(db, f"weather-{n}", text=f"Open-Meteo 第 {n} 次预报：" + "未来几日有小雨，请带一把伞。" * 10,
+                 reply=None)
+    for path in (HISTORY, SEARCH + "?q=Open-Meteo", CONTEXT + "?message_id=weather-4-user"):
+        plain = c.get(path, headers={"Accept-Encoding": "identity"})
+        assert "content-encoding" not in plain.headers
+        packed = c.get(path, headers={"Accept-Encoding": "br, gzip"})
+        assert packed.headers.get("content-encoding") == "gzip"
+        assert "accept-encoding" in packed.headers["vary"].lower()
+        assert packed.content == plain.content
+        assert int(packed.headers["content-length"]) < len(plain.content) // 2
+        for encoding in ("", "br", "gzip;q=0, *;q=1"):
+            refused = c.get(path, headers={"Accept-Encoding": encoding})
+            assert "content-encoding" not in refused.headers
+            assert refused.content == plain.content

@@ -1,12 +1,15 @@
 """Session and message projections over canonical turns, including pre-session clients."""
 
 from base64 import b64decode, urlsafe_b64encode
+import gzip
 import json
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.routing import APIRoute
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -494,8 +497,45 @@ def older_page(session, limit, before, *, newest_first=False, filters=(), params
     return {"messages": page, "next_before": next_before}
 
 
+def accepts_history_gzip(headers):
+    # A specific coding takes precedence over the wildcard, including gzip;q=0.
+    qualities = {}
+    for header in headers.getlist("accept-encoding"):
+        for item in header.lower().split(","):
+            coding, _, parameter = item.strip().partition(";")
+            if parameter:
+                name, _, value = parameter.strip().partition("=")
+                try:
+                    quality = float(value) if name.strip() == "q" else 0
+                except ValueError:
+                    quality = 0
+            else:
+                quality = 1
+            qualities[coding.strip()] = quality
+    gzip_quality = qualities.get("gzip", qualities.get("*", 0))
+    return 0 < gzip_quality <= 1 and gzip_quality >= qualities.get("identity", 0)
+
+
+class HistoryJSONRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def history_response(request: Request):
+            response = await handle(request)
+            if len(response.body) >= 500:
+                response.headers.add_vary_header("Accept-Encoding")
+                if accepts_history_gzip(request.headers):
+                    response.body = await run_in_threadpool(gzip.compress, response.body, compresslevel=4, mtime=0)
+                    response.headers["Content-Encoding"] = "gzip"
+                    response.headers["Content-Length"] = str(len(response.body))
+            return response
+
+        return history_response
+
+
 def conversation_routes(service, require_owner):
     router = APIRouter(dependencies=[Depends(require_owner)])
+    history = APIRouter(route_class=HistoryJSONRoute)
     db = service.db
 
     @router.get("/sessions/{sid}", response_model=SessionSummary)
@@ -507,14 +547,14 @@ def conversation_routes(service, require_owner):
             service.active_topic(session, sid)
         fail(404, "record_not_found")
 
-    @router.get("/conversation/messages", response_model=ConversationPage)
+    @history.get("/conversation/messages", response_model=ConversationPage)
     def conversation_messages(limit: int = Query(40, ge=1, le=100),
                               before: str | None = Query(None, min_length=1, max_length=2048)):
         """Return the latest visible owner messages in chronological order, or the page before a cursor."""
         with db.sessions() as session:
             return older_page(session, limit, before)
 
-    @router.get("/conversation/search", response_model=ConversationPage)
+    @history.get("/conversation/search", response_model=ConversationPage)
     def search_messages(q: str = Query("", max_length=500),
                         category: Literal["all", "text", "image", "video", "audio", "file", "link", "favorite"] = "all",
                         since: datetime | None = None, until: datetime | None = None,
@@ -539,7 +579,7 @@ def conversation_routes(service, require_owner):
         with db.sessions() as session:
             return older_page(session, limit, before, newest_first=True, filters=filters, params=params)
 
-    @router.get("/conversation/context", response_model=ConversationContext)
+    @history.get("/conversation/context", response_model=ConversationContext)
     def message_context(message_id: str | None = Query(None, min_length=1, max_length=96),
                         before: str | None = Query(None, min_length=1, max_length=2048),
                         after: str | None = Query(None, min_length=1, max_length=2048),
@@ -577,4 +617,5 @@ def conversation_routes(service, require_owner):
         return {"messages": numbered(page), "next_before": encode_cursor(page[0]) if has_older else None,
                 "next_after": encode_cursor(page[-1]) if has_newer else None}
 
+    router.include_router(history)
     return router

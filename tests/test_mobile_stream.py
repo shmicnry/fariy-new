@@ -58,6 +58,8 @@ def test_disconnected_stream_commits_and_replays_once(tmp_path, monkeypatch):
             resumed.set()
             await asyncio.wait_for(generated.wait(), 1)
             replay = await client.post(path, json=body)
+            assert "content-encoding" not in replay.headers
+            assert replay.headers["content-type"].startswith("application/x-ndjson")
             turn = json.loads(replay.text.splitlines()[-1])["turn"]
             assert turn["id"] == pending_turn["id"]
             assert turn["status"] == "completed" and turn["reply"] == "你好，世界"
