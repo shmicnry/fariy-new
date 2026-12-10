@@ -152,7 +152,19 @@ class Service:
             # Malformed retention metadata must fail closed instead of breaking every read path.
             return False
 
-    def snapshot_source_valid(self, record, revision):
+    def turn_source_visible(self, session, record):
+        if record.kind != "turn":
+            return True
+        data = json.loads(record.payload)
+        if data.get("hidden_roles") or data.get("retried_by"):
+            return False
+        sid = data.get("session_id") or "legacy"
+        topic = session.get(Record, sid)
+        return (topic is None and sid == "legacy") or (
+            topic is not None and topic.scope == "owner" and topic.kind == "chat_session" and topic.status == "active"
+        )
+
+    def snapshot_source_valid(self, record, revision, session=None):
         if not record or record.revision != revision:
             return False
         if record.kind == "turn" and record.status in ("failed", "interrupted"):
@@ -161,7 +173,7 @@ class Service:
             return bool(record.scope == "owner" and data.get("media_type") in ("file", "image")
                         and data.get("media_ref") and "user" not in data.get("hidden_roles", [])
                         and not data.get("retried_by"))
-        return self.source_eligible(record)
+        return self.source_eligible(record) and (session is None or self.turn_source_visible(session, record))
 
     def _memory_candidates(self, s, query):
         items = []
@@ -283,7 +295,7 @@ class Service:
                 data = json.loads(row.payload)
                 ids = [row.id] + data.get("source_ids", [])
                 refs = [s.get(Record, id) for id in ids]
-                if any(not self.source_eligible(x) or x.scope != "owner" for x in refs):
+                if any(not self.source_eligible(x) or x.scope != "owner" or not self.turn_source_visible(s, x) for x in refs):
                     continue
                 if entry.get("recall_mode") == "source_lookup" and not any(
                     ref.kind in ("evidence", "material") and entry["text"]
@@ -372,7 +384,8 @@ class Service:
         }
 
     def start_turn(self, text, key, routing="auto", session_id=None, media_type="text",
-                   media_ref=None, asr_text=None, retry_of=None, device_location=None):
+                   media_ref=None, asr_text=None, retry_of=None, device_location=None, owner_chat=None,
+                   perception_channel=None):
         with self.db.tx() as s:
             metadata = {}
             if session_id:
@@ -425,6 +438,12 @@ class Service:
                     s, "owner", "evidence",
                     {"text": text, "speaker": "owner", "source_type": "user_statement"},
                 )
+            if owner_chat is not None:
+                metadata["owner_chat"] = owner_chat
+            if owner_chat:
+                from .turn_cognition import initial_decision
+
+                metadata["cognition"] = initial_decision(ev.id, perception_channel or media_type, text)
             r = self.db.add(
                 s,
                 "owner",
@@ -463,6 +482,7 @@ class Service:
         practice=None,
         reminder=None,
         reminder_draft_id=None,
+        cognition=None,
     ):
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
@@ -477,7 +497,7 @@ class Service:
                 focus = decision["focus"]
             for source_id, revision in (snapshot or {}).items():
                 source = s.get(Record, source_id)
-                if not self.snapshot_source_valid(source, revision):
+                if not self.snapshot_source_valid(source, revision, s):
                     error = "context_snapshot_invalidated"
                     text = None
             data["source_ids"] = list(
@@ -508,6 +528,11 @@ class Service:
                         self.db.emit(s, "owner", "card.created", {"id": card.id})
                         data["reminder"]["card_id"] = card.id
                         data["reminder"]["card_revision"] = card.revision
+                if data.get("owner_chat") and data.get("cognition"):
+                    from .turn_cognition import finish_decision
+
+                    data["cognition"] = cognition or data["cognition"]
+                    focus = finish_decision(data["cognition"], focus, metadata, reminder, snapshot)
                 if focus:
                     data["focus"] = focus
                 if practice:
@@ -536,6 +561,10 @@ class Service:
             r.payload = json.dumps(data)
             r.revision += 1
             if not error:
+                if data.get("owner_chat"):
+                    from .initiative import observe_completed_turn
+
+                    observe_completed_turn(self.db, s, r, data)
                 self.db.add(
                     s,
                     "owner",

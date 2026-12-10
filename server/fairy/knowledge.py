@@ -349,6 +349,8 @@ class KnowledgeService(LearningService):
             source.payload = json.dumps(d)
             source.revision += 1
             self._notify_revision(s)
+            from .initiative import revoke_derived
+            revoke_derived(self.db, s, [id])
             for job in self.rows(s, "job"):
                 if id in json.loads(job.payload).get(
                     "source_ids", []

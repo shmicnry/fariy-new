@@ -236,6 +236,7 @@ def test_mobile_pcm_call_stays_local_in_selected_topic(factory):
             reply, _ = drain(ws, lambda message: message["type"] == "reply")
             assert reply["text"] == "本地回答"
             turn = next(row for row in client.get("/v2/turns").json() if row["id"] == reply["turn_id"])
+            assert turn["cognition"]["perception"]["channel"] == "audio"
             assert turn["routing"] == "local_only" and turn["session_id"] == topic
             assert [message["content"] for message in client.get(f"/v2/sessions/{topic}/messages").json()] == [
                 "我喜欢温水", "本地回答"

@@ -243,6 +243,8 @@ def session_routes(service):
             if row.status != "deleted":
                 row.status = "deleted"
                 row.revision += 1
+                from .initiative import revoke_topic
+                revoke_topic(db, s, sid)
                 db.emit(s, "owner", "session.deleted", {"session_id": sid})
         return {"session_id": sid}
 
@@ -356,6 +358,9 @@ def session_routes(service):
                 data[action] = sorted(roles)
             row.payload = json.dumps(data)
             row.revision += 1
+            if action in ("hidden_roles", "asr_text"):
+                from .initiative import revoke_derived
+                revoke_derived(db, s, [row.id])
             if action == "hidden_roles":
                 db.emit(s, "owner", "message.deleted", {"session_id":sid, "msg_id":mid, "at": now()})
         return {"msg_id":mid, "favorite":value} if action == "favorite_roles" else {"msg_id":mid}

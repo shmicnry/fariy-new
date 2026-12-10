@@ -359,7 +359,7 @@ def tick(db):
     return False
 
 
-def run_cycle(db, autonomy, state_dir, started_at, cycle):
+def run_cycle(db, autonomy, state_dir, started_at, cycle, *, check_initiative=True):
     tick_ok = False
     error = None
     try:
@@ -397,6 +397,19 @@ def run_cycle(db, autonomy, state_dir, started_at, cycle):
             except Exception:
                 # A database outage must not prevent writing the worker heartbeat.
                 pass
+    if check_initiative:
+        from .initiative import publish_due, reflect_idle
+        try:
+            summary["idle_reflections_created"] = reflect_idle(db)
+            summary["initiative_created"] = bool(publish_due(db))
+        except Exception as exc:
+            error = error or type(exc).__name__
+        try:
+            from .initiative_push import deliver_pending
+            deliver_pending(db)
+        except Exception as exc:
+            # A push transport outage must not roll back the in-app message.
+            summary["initiative_push_error"] = type(exc).__name__
     write_status(
         state_dir,
         {
@@ -448,9 +461,13 @@ def main():
     with WorkerLock(state_dir):
         cycle = 0
         failures = 0
+        next_initiative = 0.0
         while not stopping:
             cycle += 1
-            healthy = run_cycle(db, autonomy, state_dir, started_at, cycle)
+            due = time.monotonic() >= next_initiative
+            if due:
+                next_initiative = time.monotonic() + 60
+            healthy = run_cycle(db, autonomy, state_dir, started_at, cycle, check_initiative=due)
             if args.once:
                 break
             failures = 0 if healthy else min(failures + 1, 5)

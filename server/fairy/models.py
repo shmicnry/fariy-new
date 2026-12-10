@@ -301,7 +301,7 @@ class ModelRouter:
                 raise ModelError("turn_no_longer_pending")
             for id, revision in snapshot.items():
                 r = s.get(Record, id)
-                if not self.service.snapshot_source_valid(r, revision):
+                if not self.service.snapshot_source_valid(r, revision, s):
                     raise ModelError("context_snapshot_invalidated")
             if self.settings.record(s).revision != conf["revision"]:
                 raise ModelError("model_config_changed")
@@ -458,6 +458,8 @@ class ModelRouter:
             "question_subject": context.get("query_subject", "unspecified"),
             "intent": context.get("intent", "general_conversation"),
         }
+        if "turn_attention" in context:
+            frame["turn_attention"] = context["turn_attention"]
         if "chat_capabilities" in context:
             frame["chat_capabilities"] = context["chat_capabilities"]
         if "source_check" in context:
@@ -472,6 +474,9 @@ class ModelRouter:
             "提议不等于保存，需要用户审阅。有提案时只说等待确认，绝不能说“我记住了”“已记住”或“已保存”。只输出符合此 JSON schema 的对象："
             + json.dumps(schema, ensure_ascii=False)
         )
+        if "turn_attention" in context:
+            instruction += ("根据本轮焦点与表达选择回应。prior_owner_statement 是用户在另一段对话的有日期原话，"
+                            "仅在与当前问题有关时自然引用；不能据此推断事情后来完成或如今仍然如此。chat_reflection 是来源支持的待核对观察，可用于回答相关问题。")
         if "assistant_expression" in context:
             instruction += (
                 "assistant_expression 是 Fairy 的本机表达资料。结合当前话题、对方的感受与说话方式自然回应。"
@@ -502,7 +507,7 @@ class ModelRouter:
         for entry in context["entries"]:
             if entry["kind"] == "recent_dialogue":
                 dialogue.append(entry)
-            elif entry.get("recall_mode") == "source_lookup" or entry["kind"] == "active_goal":
+            elif entry.get("recall_mode") == "source_lookup" or entry["kind"] in ("active_goal", "prior_owner_statement"):
                 priority.append(entry)
             else:
                 background.append(entry)

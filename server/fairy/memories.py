@@ -114,6 +114,9 @@ class MemoryService(Service):
     def bump_policy(self, s, suppress=()):
         p = self.policy(s)
         d = json.loads(p.payload)
+        if suppress:
+            from .initiative import revoke_derived
+            revoke_derived(self.db, s, suppress)
         d["suppressed_source_ids"] = sorted(
             set(d["suppressed_source_ids"]) | set(suppress)
         )
@@ -170,6 +173,7 @@ class MemoryService(Service):
                             "source_ids": [goal.id],
                         },
                     )
+                    context["goal_source_ids"] = [row.id for row in [goal, *refs]]
                     snapshot.update({row.id: row.revision for row in [goal, *refs]})
                     focus = "继续相关的进行中目标"
         context["focus"] = focus

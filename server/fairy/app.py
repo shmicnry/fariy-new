@@ -41,6 +41,7 @@ from .assessments import (
 )
 from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
+from .turn_cognition import attend
 from . import chat_reminder_list
 from .chat_reminders import finish_chat_reminder
 from . import chat_voice
@@ -448,9 +449,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             reviewed_memory=owner and model_settings.runtime()["memory_mode"] == "review",
         )
 
-    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, **metadata):
+    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, perception_channel=None, **metadata):
         location_body = device_location.model_dump(mode="json", exclude_none=True) if device_location else None
-        r = service.start_turn(text, key, routing, device_location=location_body, **metadata)
+        if camera_image is not None:
+            perception_channel = "camera"
+        elif device_location is not None:
+            perception_channel = "location"
+        r = service.start_turn(text, key, routing, device_location=location_body, owner_chat=owner_chat,
+                               perception_channel=perception_channel, **metadata)
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
@@ -461,9 +467,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             try:
                 context, snapshot = service.model_context(text, recalled=[], session_id=metadata.get("session_id"))
                 context["attachment"] = {"format": "camera", "name": "当前摄像头画面", "image": camera_image}
+                decision = attend(service, r, text, context, snapshot, conversational=False)
                 result = await router.answer(r, text, routing, context, snapshot)
                 return service.finish_turn(r["id"], text=result.reply, error=result.error,
-                                           metadata=result.route, snapshot=snapshot)
+                                           metadata=result.route, snapshot=snapshot, cognition=decision)
             except asyncio.CancelledError:
                 service.finish_turn(r["id"], error="request_cancelled")
                 raise
@@ -587,6 +594,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if requested or any(item["recall_mode"] == "source_lookup" for item in recalled):
                 context["source_check"] = "verified" if verified else "no_matching_original"
             focus = service.select_focus(text, context, snapshot, requested or verified)
+            decision = None
+            if owner_chat:
+                context["memory_relevance"] = {item["id"]: item["recall_rank"] for item in recalled}
+                decision = await asyncio.to_thread(attend, service, r, text, context, snapshot,
+                                                   conversational=conversational and attachment is None)
+                focus = decision["workspace"]["focus"]
             if attachment is not None:
                 context["attachment"] = attachment
                 routing = "local_only"
@@ -606,6 +619,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             snapshot=snapshot,
             metadata={**result.route, **attachment_route},
             proposals=result.proposals,
+            cognition=decision,
             focus=focus,
         )
 
@@ -1501,6 +1515,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             tx.flush()
             yield
 
+    from .initiative_routes import contact_routes
+    api.include_router(contact_routes(db, file_owner))
     register_mobile_files(api, file_root, file_owner, audit_file_delete)
 
     @api.get("/devices")

@@ -204,18 +204,18 @@ class DuplexSession:
             await self._set_state("idle")
             return
         await self.send({"type": "transcript", "text": text})
-        self._start_turn(text)
+        self._start_turn(text, channel="audio")
 
-    def _start_turn(self, text: str) -> None:
+    def _start_turn(self, text: str, channel: str = "text") -> None:
         current = asyncio.current_task()
         if self.turn_task and self.turn_task is not current and not self.turn_task.done():
             self.turn_task.cancel()
-        self.turn_task = asyncio.create_task(self._turn_body(text))
+        self.turn_task = asyncio.create_task(self._turn_body(text, channel))
 
-    async def _turn_body(self, text: str) -> None:
+    async def _turn_body(self, text: str, channel: str) -> None:
         await self._set_state("thinking")
         try:
-            options = dict(self.turn_options)
+            options = dict(self.turn_options, perception_channel=channel)
             if self.camera_enabled:
                 request_id = uuid4().hex
                 frame = asyncio.get_running_loop().create_future()

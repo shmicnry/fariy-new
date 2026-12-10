@@ -104,6 +104,16 @@ export async function renderCognitionGraph(ui) {
     if (Array.isArray(snapshot.practice_observations)) {
         const last = snapshot.last_decision;
         if (last) info(ui, workbench, '最近完成回合的心光', last.focus);
+        if (last?.cognition) {
+            const {perception, workspace, self, consolidated} = last.cognition;
+            const decision = ui.el('details', undefined, 'record-disclosure');
+            decision.append(ui.el('summary', '查看这一轮经过的四层识海'));
+            info(ui, decision, '前五识 · 输入', perception.channel);
+            info(ui, decision, '意识 · 当前关注', workspace.focus);
+            info(ui, decision, '末那识 · 回应方式', self.stance);
+            info(ui, decision, '阿赖耶识 · 记忆依据', consolidated.mode);
+            workbench.append(decision);
+        }
         const practice = ui.el('details', undefined, 'record-disclosure');
         practice.append(ui.el('summary', '羽毛球陪练与反馈'));
         practice.open = Boolean(snapshot.last_practice);

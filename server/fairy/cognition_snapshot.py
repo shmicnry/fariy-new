@@ -63,6 +63,7 @@ class TurnDecision(BaseModel):
     turn_id: str
     focus: str
     practice: PracticeDecision | None
+    cognition: dict[str, Any] | None = None
     feedback_status: Literal["active", "deleted", "invalidated"] | None
 
 
@@ -221,16 +222,24 @@ def cognition_snapshot(service):
 
         def last_decision(field):
             row = session.scalar(completed.where(payload.has_key(field)).limit(1))
-            if row is None:
+            if row is None or not service.turn_source_visible(session, row):
                 return None
             saved = view(row)
+            if saved.get("cognition"):
+                refs = saved.get("source_ids", [])
+                if suppressed.intersection(refs):
+                    return None
+                for ref in refs:
+                    record = session.get(Record, ref)
+                    if not service.source_eligible(record) or not service.turn_source_visible(session, record):
+                        return None
             feedback = (
                 session.get(Record, "practice-feedback:" + row.id)
                 if saved.get("practice")
                 else None
             )
             return {"turn_id": row.id, "focus": saved["focus"], "practice": saved.get("practice"),
-                    "feedback_status": feedback.status if feedback else None}
+                    "cognition": saved.get("cognition"), "feedback_status": feedback.status if feedback else None}
 
         return {
             "memories": groups["memory"], "courses": groups["course"],
