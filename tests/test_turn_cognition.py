@@ -19,6 +19,8 @@ def chat(tmp_path, monkeypatch):
         if "messages" not in payload:
             return httpx.Response(503)
         prompts.append(payload["messages"])
+        if request.url.host == "provider.test":
+            return httpx.Response(200, json={"choices":[{"message":{"content":"云端回答"}, "finish_reason":"stop"}]})
         return httpx.Response(200, json={"done": True, "message": {"content": json.dumps({
             "reply": "我们一起想想。", "outcome": "answered", "escalation_reason": "none",
         })}})
@@ -167,3 +169,118 @@ def test_legacy_transcript_remains_in_topic_and_reviewed_legacy_memory_can_cross
     after = say("查原文，灰鲸展览的展签上写着什么？", topic())
     assert reviewed["id"] in after["cognition"]["consolidated"]["memory_ids"]
     assert detail in json.dumps(prompts[-1], ensure_ascii=False)
+
+
+def make_confirmed_legacy_turn(service, topic, provider=None):
+    from fairy.store import Record
+
+    original = service.start_turn("青石桥观鸟时，我们看到了白鹭。", "legacy-source", session_id=topic)
+    service.finish_turn(original["id"], text="不应带入其他话题的旧回复",
+                        metadata={"provider": provider} if provider else None)
+    with service.db.tx() as s:
+        row = s.get(Record, original["id"])
+        data = json.loads(row.payload)
+        assert "owner_chat" not in data
+        evidence = s.get(Record, data["evidence_id"])
+        record = service.db.add(s, "owner", "history_claim", {
+            "turn_id": row.id, "evidence_id": evidence.id, "evidence_revision": evidence.revision,
+            "source_ids": [row.id, evidence.id], "confirmed_by": "owner",
+        })
+        data["history_claim"] = record.id
+        row.payload = json.dumps(data)
+        row.revision += 1
+    return original, record.id
+
+
+def test_confirmed_pre_identity_turn_recalls_only_original_and_obeys_revocation(chat):
+    from fairy.store import Record
+    from fairy import initiative
+    from fairy.turn_cognition import attend
+
+    client, say, topic, prompts = chat
+    service = client.app.state.service
+    original_topic, ongoing = topic(), topic()
+    original, claim_id = make_confirmed_legacy_turn(service, original_topic)
+    question = "青石桥观鸟时我们看到了哪种鸟？"
+    used = say(question, ongoing)
+    assert used["cognition"]["consolidated"]["episode_turn_id"] == original["id"]
+    assert {claim_id, original["id"], original["evidence_id"]} <= set(used["source_ids"])
+    prompt = json.dumps(prompts[-1], ensure_ascii=False)
+    assert original["text"] in prompt and "不应带入其他话题的旧回复" not in prompt
+    # The interactive consent is specific to recall. Idle learning and proactive contact still require owner_chat.
+    with service.db.sessions() as s:
+        assert not initiative.eligible_owner_statement(s, s.get(Record, original["id"]), set())
+    pending = service.start_turn(question, "in-flight", session_id=topic(), owner_chat=True)
+    context, refs = service.model_context(question, recalled=[], session_id=pending["session_id"])
+    attend(service, pending, question, context, refs, conversational=True)
+    assert claim_id in refs
+    with service.db.tx() as s:
+        row = s.get(Record, claim_id)
+        row.status = "revoked"
+        row.revision += 1
+    # Even a stale turn pointer cannot grant new or in-flight recall.
+    aborted = service.finish_turn(pending["id"], text="白鹭", snapshot=refs)
+    assert aborted["status"] == "failed" and not aborted["reply"]
+    again = say(question, ongoing)
+    assert original["text"] not in json.dumps(prompts[-1], ensure_ascii=False)
+    assert claim_id not in again["source_ids"] and used["id"] not in again["source_ids"]
+
+
+def test_legacy_claim_is_fenced_by_evidence_revision_and_known_device_identity(chat):
+    from fairy.store import Record
+
+    client, say, topic, prompts = chat
+    service = client.app.state.service
+    original, _ = make_confirmed_legacy_turn(service, topic(), provider="cloud")
+    question = "青石桥观鸟时看到了哪种鸟？"
+    assert say(question, topic())["cognition"]["consolidated"]["episode_turn_id"] == original["id"]
+    with service.db.tx() as s:
+        evidence = s.get(Record, original["evidence_id"])
+        evidence.revision += 1
+    assert say(question, topic())["cognition"]["consolidated"]["episode_turn_id"] is None
+    with service.db.tx() as s:
+        r = s.get(Record, original["id"])
+        d = json.loads(r.payload)
+        claim = s.get(Record, d["history_claim"])
+        p = json.loads(claim.payload)
+        p["evidence_revision"] = evidence.revision
+        claim.payload = json.dumps(p)
+        d["owner_chat"] = False
+        r.payload = json.dumps(d)
+        r.revision += 1
+    assert say(question, topic())["cognition"]["consolidated"]["episode_turn_id"] is None
+
+
+def test_claimed_original_never_enters_outbound_cloud_prompt(chat):
+    from tests.test_p1 import enable
+
+    client, _, topic, prompts = chat
+    enable(client, cloud_context="approved_memories")
+    original, claim_id = make_confirmed_legacy_turn(client.app.state.service, topic())
+    question = "青石桥观鸟时我们遇见哪种鸟？"
+    result = client.post("/v2/turns", headers={"Idempotency-Key": str(uuid4())},
+                         json={"text":question, "session_id":topic(), "routing":"cloud_assist"}).json()
+    assert result["status"] == "completed" and result["model_route"]["cloud_used"]
+    local_prompt, cloud_prompt = (json.dumps(prompt, ensure_ascii=False) for prompt in prompts)
+    assert original["text"] in local_prompt
+    assert all(value not in cloud_prompt for value in ("白鹭", claim_id, original["id"], "prior_owner_statement"))
+
+
+def test_later_rejection_blocks_pending_and_derived_use_of_claim(chat):
+    from fairy.turn_cognition import attend
+
+    client, say, topic, _ = chat
+    service = client.app.state.service
+    original, claim_id = make_confirmed_legacy_turn(service, topic())
+    question = "青石桥观鸟时我们遇见哪种鸟？"
+    ongoing = topic()
+    used = say(question, ongoing)
+    pending = service.start_turn(question, "pending-claim", session_id=topic(), owner_chat=True)
+    context, refs = service.model_context(question, recalled=[], session_id=pending["session_id"])
+    attend(service, pending, question, context, refs, conversational=True)
+    assert claim_id in refs
+    with service.db.tx() as s:
+        service.db.add(s, "owner", "memory_proposal", {"source_ids":[original["evidence_id"]]}, status="rejected")
+    assert service.finish_turn(pending["id"], text="白鹭", snapshot=refs)["status"] == "failed"
+    _, next_refs = service.model_context("好的", recalled=[], session_id=ongoing)
+    assert not {claim_id, used["id"]}.intersection(next_refs)

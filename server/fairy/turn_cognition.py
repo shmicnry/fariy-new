@@ -8,6 +8,7 @@ import re
 from sqlalchemy import text as sql
 
 from .cognition import explicit_recall, relevance
+from .history_claims import current_history_claim
 from .initiative import eligible_owner_statement, relevant_reflections, safe_topic_query
 from .store import Record
 
@@ -65,7 +66,10 @@ def prior_episode(session, service, turn, query, anchors):
                 JOIN records t ON t.id=m.turn_id
                 WHERE m.role='user' AND m.type IN ('text','audio')
                     AND m.session_id<>:topic AND t.scope='owner' AND t.kind='turn' AND t.status='completed'
-                    AND (t.payload::jsonb->>'owner_chat')='true'
+                    AND (t.payload::jsonb->'owner_chat'='true'::jsonb OR (
+                        NOT t.payload::jsonb ? 'owner_chat' AND EXISTS (
+                            SELECT 1 FROM records c WHERE c.id=t.payload::jsonb->>'history_claim'
+                                AND c.kind='history_claim' AND c.scope='owner' AND c.status='active')))
                     AND history_bigrams(m.content || ' ' || coalesce(m.asr_text,'')) @> history_bigrams(cue)
                     AND strpos(lower(m.content),cue)>0 AND length(m.content)<=500
                 ORDER BY m.created_at DESC,m.turn_id DESC LIMIT 8
@@ -76,18 +80,29 @@ def prior_episode(session, service, turn, query, anchors):
     suppressed = set(json.loads(service.policy(session).payload)["suppressed_source_ids"])
     for hit in rows:
         row = session.get(Record, hit.turn_id)
-        data = eligible_owner_statement(session, row, suppressed, allow_audio=True, limit=500)
-        if not data or not service.source_eligible(row):
+        if not service.source_eligible(row):
             continue
+        data = json.loads(row.payload)
+        claim = None
+        if data.get("owner_chat") is True:
+            data = eligible_owner_statement(session, row, suppressed, allow_audio=True, limit=500)
+            if not data:
+                continue
+        else:
+            claim = current_history_claim(session, row, data.get("history_claim"))
+            if not claim:
+                continue
         route = data.get("model_route") or {}
         words = data["text"]
         if (data.get("retried_by") or words == query or words.rstrip().endswith(("?", "？"))
-                or route.get("provider") != "ollama" or route.get("attachment_source_turn_id")
+                or (not claim and route.get("provider") != "ollama") or route.get("attachment_source_turn_id")
                 or data.get("asr_text") not in (None, words)):
             continue
         topic = session.get(Record, hit.session_id)
         evidence = session.get(Record, data["evidence_id"])
         revisions = {row.id: row.revision, evidence.id: evidence.revision}
+        if claim:
+            revisions[claim.id] = claim.revision
         if topic:
             revisions[topic.id] = topic.revision
         if set(revisions) & suppressed:

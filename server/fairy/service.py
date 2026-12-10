@@ -153,6 +153,11 @@ class Service:
             return False
 
     def turn_source_visible(self, session, record):
+        if record.kind == "history_claim":
+            from .history_claims import current_history_claim
+
+            origin_id = json.loads(record.payload).get("turn_id")
+            return bool(origin_id and current_history_claim(session, session.get(Record, origin_id), record.id))
         if record.kind != "turn":
             return True
         data = json.loads(record.payload)

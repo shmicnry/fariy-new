@@ -476,6 +476,7 @@ class ModelRouter:
         )
         if "turn_attention" in context:
             instruction += ("根据本轮焦点与表达选择回应。prior_owner_statement 是用户在另一段对话的有日期原话，"
+                            "分清发言者与被描述的人：原话中提到别人的喜好或经历，回答时保留原话中的人物。"
                             "仅在与当前问题有关时自然引用；不能据此推断事情后来完成或如今仍然如此。chat_reflection 是来源支持的待核对观察，可用于回答相关问题。")
         if "assistant_expression" in context:
             instruction += (

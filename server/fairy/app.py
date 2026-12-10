@@ -1515,6 +1515,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             tx.flush()
             yield
 
+    from .history_claims import history_claim_routes
+    api.include_router(history_claim_routes(db, file_owner))
     from .initiative_routes import contact_routes
     api.include_router(contact_routes(db, file_owner))
     register_mobile_files(api, file_root, file_owner, audit_file_delete)
