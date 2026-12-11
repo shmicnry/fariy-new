@@ -8,7 +8,38 @@ from fairy.app import create_app
 from tests.db import postgres_url
 
 
-def test_chat_reminder_clarifies_then_creates_once_in_the_same_topic(tmp_path, monkeypatch):
+def test_wake_request_schedules_next_six_am_and_preserves_kind_on_edit(tmp_path):
+    app = create_app(postgres_url(tmp_path), token="owner")
+    with TestClient(app) as client:
+        client.headers.update({"Authorization": "Bearer owner", "X-Fairy-Timezone": "Asia/Shanghai"})
+        topic = client.post("/v2/sessions", json={}).json()["session_id"]
+
+        def send(message, key):
+            response = client.post("/v2/turns", json={"text": message, "session_id": topic, "routing": "local_only"},
+                                   headers={"Idempotency-Key": key})
+            response.raise_for_status()
+            return response.json()
+
+        turn = send("6点叫醒我", "wake")
+        reminder = turn["reminder"]
+        created = datetime.fromisoformat(turn["created_at"]).astimezone(ZoneInfo("Asia/Shanghai"))
+        due = created.replace(hour=6, minute=0, second=0, microsecond=0)
+        if due <= created:
+            due += timedelta(days=1)
+        assert reminder["state"] == "created" and reminder["wake_up"] is True
+        assert datetime.fromisoformat(reminder["remind_at"]) == due
+        assert send("6点叫醒我", "wake")["id"] == turn["id"]
+        changed = send("改到早上七点", "move")
+        assert changed["reminder"]["wake_up"] is True
+        assert changed["reminder"]["card_id"] == reminder["card_id"]
+        cards = client.get("/v2/cards").json()
+        assert len(cards) == 1 and cards[0]["wake_up"] is True
+        messages = client.get(f"/v2/sessions/{topic}/messages").json()
+        wake = messages[-1]["wake_reminder"]
+        assert wake["card_id"] == reminder["card_id"] and wake["wake_up"] is True
+
+
+def test_chat_reminder_clarifies_then_creates_once_in_the_same_topic(tmp_path, monkeypatch, record_mobile_call):
     app = create_app(postgres_url(tmp_path), token="owner")
     with TestClient(app) as client:
         client.headers.update({"Authorization": "Bearer owner", "X-Fairy-Timezone": "Asia/Tokyo"})
@@ -27,6 +58,7 @@ def test_chat_reminder_clarifies_then_creates_once_in_the_same_topic(tmp_path, m
         history = client.get(f"/v2/sessions/{topic}/messages").json()
         assert history[-1]["reminder_options"] == first["reminder"]["options"]
         assert client.get("/v2/cards").json() == []
+        record_mobile_call(client, topic)
         reply = send("明天下午", "confirm", streaming=True)
         assert reply["status"] == "completed" and "已创建" in reply["reply"], reply
         assert "15:00" in reply["reply"] and "Asia/Tokyo" in reply["reply"]

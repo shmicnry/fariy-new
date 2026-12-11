@@ -1,19 +1,5 @@
 """Owner-registered autonomy topics: gated proposal, budget, lifecycle, validation."""
 
-import pytest
-from fastapi.testclient import TestClient
-
-from fairy.app import create_app
-from tests.db import postgres_url
-
-
-@pytest.fixture
-def env(tmp_path):
-    app = create_app(postgres_url(tmp_path), token="owner")
-    client = TestClient(app)
-    client.headers["Authorization"] = "Bearer owner"
-    return app, client
-
 
 def configure(client, **overrides):
     payload = {
@@ -46,8 +32,8 @@ def topic_candidates(client):
     ]
 
 
-def test_topics_require_flag_and_allowlist(env):
-    _, client = env
+def test_topics_require_flag_and_allowlist(owner_app):
+    _, client = owner_app
     configure(client, autonomy_topic_enabled=False)
     refresh(client)
     assert topic_candidates(client) == []
@@ -73,8 +59,8 @@ def test_topics_require_flag_and_allowlist(env):
     assert len(topic_candidates(client)) == 1
 
 
-def test_topic_accept_disabled_budget_and_goal_payload(env):
-    _, client = env
+def test_topic_accept_disabled_budget_and_goal_payload(owner_app):
+    _, client = owner_app
     configure(
         client,
         autonomy_enabled=False,
@@ -115,8 +101,8 @@ def test_topic_accept_disabled_budget_and_goal_payload(env):
     assert exhausted.json()["detail"] == "autonomy_budget_exhausted"
 
 
-def test_topic_accept_requires_enough_minutes(env):
-    _, client = env
+def test_topic_accept_requires_enough_minutes(owner_app):
+    _, client = owner_app
     configure(client, autonomy_daily_minutes=10)
     refresh(client)
     candidate = topic_candidates(client)[0]
@@ -128,9 +114,9 @@ def test_topic_accept_requires_enough_minutes(env):
     assert response.json()["detail"] == "autonomy_budget_exhausted"
 
 
-def test_dismissed_topic_stays_dismissed_until_text_changes(env):
+def test_dismissed_topic_stays_dismissed_until_text_changes(owner_app):
     """「暂不处理」持久忽略同一主题文本；改写文本才会产生新候选。"""
-    _, client = env
+    _, client = owner_app
     configure(client)
     refresh(client)
     candidate = topic_candidates(client)[0]
@@ -155,8 +141,8 @@ def test_dismissed_topic_stays_dismissed_until_text_changes(env):
     assert fresh[0]["status"] == "proposed"
 
 
-def test_topic_goal_lifecycle_settles_budget(env):
-    _, client = env
+def test_topic_goal_lifecycle_settles_budget(owner_app):
+    _, client = owner_app
     configure(client)
     refresh(client)
     candidate = topic_candidates(client)[0]
@@ -192,8 +178,8 @@ def test_topic_goal_lifecycle_settles_budget(env):
     assert budget["remaining_items"] == 9
 
 
-def test_topic_validation(env):
-    _, client = env
+def test_topic_validation(owner_app):
+    _, client = owner_app
     for topics in ([""], ["bad\x01topic"], ["x" * 121], [f"t{i}" for i in range(21)]):
         response = client.put(
             "/v2/config", json={"revision": 0, "autonomy_topics": topics}

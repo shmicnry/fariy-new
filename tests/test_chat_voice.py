@@ -102,6 +102,15 @@ def test_repeated_chat_greeting_reuses_compact_audio(tmp_path, monkeypatch):
     assert old.content == original.getvalue()
     assert optimized.headers["Content-Type"] == "audio/mp4"
     assert len(optimized.content) < len(old.content) / 4
+    first_range = c.get("/v2/files/content", params={"path": old_name},
+                        headers={"Accept": "audio/mp4", "Range": "bytes=0-1999"})
+    assert first_range.status_code == 206
+    assert first_range.headers["Content-Range"] == f"bytes 0-1999/{len(optimized.content)}"
+    rest = c.get("/v2/files/content", params={"path": old_name}, headers={
+        "Accept": "audio/mp4", "Range": "bytes=2000-", "If-Match": first_range.headers["ETag"],
+    })
+    assert rest.status_code == 206
+    assert first_range.content + rest.content == optimized.content
 
 
 def test_only_direct_voice_requests_select_audio():
@@ -110,6 +119,8 @@ def test_only_direct_voice_requests_select_audio():
     assert voice_reply_text("你能给我发语音吗")
     assert voice_reply_text("请用语音说：晚安，明天见。") == "晚安，明天见。"
     assert voice_reply_text("发条语音说晚安") == "晚安"
+    assert voice_reply_text("给我发条语音听一下") == voice_reply_text("给我发条语音")
+    assert voice_reply_text("给我发条语音来听听吧")
     for text in ("不要给我发语音", "他问我：你能给我发语音吗", "如何给朋友发语音？", "发语音给小王", "明天提醒我发语音"):
         assert voice_reply_text(text) is None
 

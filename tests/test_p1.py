@@ -1,14 +1,11 @@
-import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from fairy.app import create_app
 from fairy.model_settings import ModelConfig
-from fairy.models import LocalAnswer
 from fairy.store import Record
 from tests.db import postgres_url
 

@@ -17,6 +17,14 @@ def asking_for_overview(text):
     return OVERVIEW.fullmatch(text.removesuffix("呢").removesuffix("啊")) is not None
 
 
+def checks_call_audio(text):
+    phrase = unicodedata.normalize("NFKC", text).strip().rstrip("。?!").strip()
+    return re.fullmatch(
+        r"(?:fairy[,、，\s]*)?(?:你)?(?:能)?[听聽]得?(?:[见見]|到)"
+        r"(?:我(?:[说說][话話]|的[声聲]音)?)?(?:[吗嗎嘛么麼不])", phrase, re.IGNORECASE,
+    ) is not None
+
+
 def describes_tools(text):
     return (any(q in text for q in ("能不能", "你能", "你会", "你可以", "你支持", "可以帮我"))
             and any(word in text for word in ("语音", "视频", "摄像头", "提醒", "表格", "文件", "文档", "联网", "搜索")))

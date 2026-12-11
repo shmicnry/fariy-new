@@ -1,19 +1,5 @@
 """Unattended release/rollback drill for the evolution ledger (no runtime changes)."""
 
-import pytest
-from fastapi.testclient import TestClient
-
-from fairy.app import create_app
-from tests.db import postgres_url
-
-
-@pytest.fixture
-def env(tmp_path):
-    app = create_app(postgres_url(tmp_path), token="owner")
-    client = TestClient(app)
-    client.headers["Authorization"] = "Bearer owner"
-    return app, client
-
 
 def experiment_body(name):
     return {
@@ -55,8 +41,8 @@ def current(client):
     return response.json()
 
 
-def test_unattended_release_rollback_drill(env):
-    _, client = env
+def test_unattended_release_rollback_drill(owner_app):
+    _, client = owner_app
     assert current(client) is None
 
     first = make_approved(client, "实验一", "drill-1")
@@ -96,8 +82,8 @@ def test_unattended_release_rollback_drill(env):
     assert again.json()["detail"] == "experiment_not_rollbackable"
 
 
-def test_release_and_rollback_state_guards(env):
-    _, client = env
+def test_release_and_rollback_state_guards(owner_app):
+    _, client = owner_app
     created = client.post(
         "/v2/evolution/experiments",
         json=experiment_body("守卫实验"),

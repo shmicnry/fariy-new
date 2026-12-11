@@ -1,22 +1,8 @@
-import json
 from datetime import datetime, timedelta, timezone
 
-import pytest
-from fastapi.testclient import TestClient
-
-from fairy.app import create_app
 from fairy.autonomy import AutonomyService
 from fairy.worker import dispatch_due_reminders, run_cycle
 from fairy.store import now
-from tests.db import postgres_url
-
-
-@pytest.fixture
-def env(tmp_path):
-    app = create_app(postgres_url(tmp_path), token="owner")
-    client = TestClient(app)
-    client.headers["Authorization"] = "Bearer owner"
-    return app, client
 
 
 def make_card(client, subtype, remind_at, key):
@@ -31,8 +17,8 @@ def reminder_events(client):
     return [e for e in client.get("/v2/events").json() if e["type"] == "card.reminder_due"]
 
 
-def test_due_reminder_fires_once_and_is_flagged(env):
-    app, client = env
+def test_due_reminder_fires_once_and_is_flagged(owner_app):
+    app, client = owner_app
     past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     card = make_card(client, "reminder", past, "c1")
     fired = dispatch_due_reminders(app.state.db)
@@ -47,8 +33,8 @@ def test_due_reminder_fires_once_and_is_flagged(env):
     assert len(reminder_events(client)) == 1
 
 
-def test_future_and_non_reminder_cards_do_not_fire(env):
-    app, client = env
+def test_future_and_non_reminder_cards_do_not_fire(owner_app):
+    app, client = owner_app
     future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
     past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     make_card(client, "reminder", future, "f1")
@@ -58,15 +44,15 @@ def test_future_and_non_reminder_cards_do_not_fire(env):
     assert reminder_events(client) == []
 
 
-def test_anniversary_due_fires(env):
-    app, client = env
+def test_anniversary_due_fires(owner_app):
+    app, client = owner_app
     past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     card = make_card(client, "anniversary", past, "a1")
     assert dispatch_due_reminders(app.state.db) == [card["id"]]
 
 
-def test_reminders_dispatch_even_when_study_paused(env, tmp_path):
-    app, client = env
+def test_reminders_dispatch_even_when_study_paused(owner_app, tmp_path):
+    app, client = owner_app
     assert client.put("/v2/config", json={"revision": 0, "daily_minutes": 0}).status_code == 200
     past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     make_card(client, "reminder", past, "p1")

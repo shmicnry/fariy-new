@@ -6,7 +6,6 @@ import json
 import re
 from datetime import datetime, timezone
 from itertools import combinations
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 

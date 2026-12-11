@@ -3,6 +3,7 @@
 import errno
 import ctypes
 import fcntl
+import hashlib
 import logging
 import mimetypes
 import os
@@ -11,6 +12,7 @@ import secrets
 import stat
 import sys
 import wave
+from functools import lru_cache
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from email.utils import formatdate
@@ -115,6 +117,13 @@ def file_mime(name):
 
 def file_version(info):
     return f'"{info.st_dev:x}-{info.st_ino:x}-{info.st_ctime_ns:x}-{info.st_mtime_ns:x}-{info.st_size:x}"'
+
+
+@lru_cache(maxsize=4)
+def compact_chat_clip(source):
+    from .chat_voice import compact_voice
+
+    return compact_voice(source)
 
 
 def entry(names, info):
@@ -312,26 +321,29 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
             start, end = 0, size - 1
             etag = file_version(metadata)
             expected = request.headers.get("if-match")
-            if expected is not None and expected != "*" and etag not in (tag.strip() for tag in expected.split(",")):
-                raise HTTPException(412, "file_version_changed", headers={"ETag": etag})
             modified = formatdate(metadata.st_mtime, usegmt=True)
             headers = {"Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": modified,
                        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
             range_header = request.headers.get("range")
             if (request.method == "GET" and request.url.path.endswith("/content")
-                    and request.headers.get("accept") == "audio/mp4" and expected is None
-                    and request.headers.get("if-range") is None and 16_384 <= size <= 8_000_000
+                    and request.headers.get("accept") == "audio/mp4" and 16_384 <= size <= 8_000_000
                     and re.fullmatch(r"Fairy-语音-[a-f0-9-]{36}\.wav", names[-1])):
-                from .chat_voice import compact_voice
-
                 try:
-                    extension, audio = compact_voice(os.pread(fh, size, 0))
+                    extension, audio = compact_chat_clip(os.pread(fh, size, 0))
                 except (OSError, ValueError, wave.Error, EOFError):
                     extension = ".wav"
                 if extension == ".m4a":
-                    return Response(audio, media_type="audio/mp4", headers={
-                        "Cache-Control": "private, no-store", "Vary": "Accept", "X-Content-Type-Options": "nosniff",
-                    })
+                    variant = '"' + hashlib.sha256(audio).hexdigest() + '"'
+                    if expected is not None and expected != "*" and variant not in (tag.strip() for tag in expected.split(",")):
+                        raise HTTPException(412, "file_version_changed", headers={"ETag": variant})
+                    headers.update({"ETag": variant, "Vary": "Accept"})
+                    if range_header and request.headers.get("if-range") in (None, variant):
+                        left, right = byte_range(range_header, len(audio))
+                        headers["Content-Range"] = f"bytes {left}-{right}/{len(audio)}"
+                        return Response(audio[left:right + 1], status_code=206, media_type="audio/mp4", headers=headers)
+                    return Response(audio, media_type="audio/mp4", headers=headers)
+            if expected is not None and expected != "*" and etag not in (tag.strip() for tag in expected.split(",")):
+                raise HTTPException(412, "file_version_changed", headers={"ETag": etag})
             # Last-Modified has one-second precision. Only an exact strong ETag permits validated resume.
             partial = range_header and request.headers.get("if-range") in (None, etag)
             if partial:

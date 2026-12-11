@@ -29,6 +29,14 @@ STUDY_REQUEST = re.compile(
 STUDY_PREVIOUS_TOPIC = re.compile(r"(?:fairy[，, ]*)?(?:请问)?你(?:会不会|能不能|会|能|擅长)(.+?)"
                                   r"(?:吗|嘛|么|呢|呀|啊)?[？?。！!]*", re.I)
 OPEN_LOOP = re.compile(r"下次(?:再)?聊|回头(?:再)?聊|(?:还没|尚未)(?:决定|完成|想好|弄明白)|我(?:明天|后天|下周|接下来|打算|准备)(?:要|去|开始|参加|做|练)?")
+CALL_EXPERIENCE = re.compile(r"(?:我|我们)(?:今天|昨天|上次|上周|最近)(?:去了|参加了|试了|第一次|遇到|完成了|看了|听了|聊了|练了)")
+CALL_PLAN_DETAIL = re.compile(r"^(?:我|我们)(?:最近|接下来|明天|后天|下周)?(?:准备|打算|想要?|要|计划)(?:要)?([^，。；！？,;!?]{2,38})")
+CALL_PROGRESS = re.compile(r"(?:已经|剛剛|刚刚|后来|後來)|(?:练会|練會|完成|搞定|取消|决定好|決定好|还没|還沒)(?:了|呢|$)")
+CALL_SHORT_ANSWER = re.compile(
+    r"(?:[嗯哦啊][，、,\s]*)?(?:那件事[，,\s]*)?(?:[已巳][经經])?"
+    r"(?:[还還][没沒](?:有|呢)?|[还還]在做|(?:完成|搞定|取消|[练練][会會]|[决決]定好)了)[。！!]*"
+)
+CALL_PAUSE = re.compile(r"(?:请|請)?(?:先)?(?:别|別|不要)(?:再|主动|主動)?(?:问了|問了|追问|追問|说话|說話)|(?:让我|讓我)(?:先)?(?:安静|安靜|静一静|靜一靜)(?:一会儿|一會兒|一下)?")
 SENSITIVE = re.compile(r"别记|不要记|别提|不要提|(?:别|不要|不用)(?:再|主动)?跟进|别再聊|不想聊|隐私|秘密|薪资|工资|确诊|诊断|自杀|自残|自伤|住院|生病|抑郁|病情|病人|病历|不想活|绝望|账号|凭证|令牌|授权码|api[-_ ]?key|bearer\s|sk-[a-z\d_-]+", re.I)
 OPT_OUT = re.compile(r"(?:请)?(?:不要|别|停止)(?:再)?主动(?:来)?(?:找我|联系我|给我发消息|聊天)[。！! ]*")
 SNOOZE = re.compile(r"(?:请)?今天(?:先)?(?:不要|别)(?:再)?(?:主动(?:来)?(?:找我|联系我|给我发消息|聊天)|打扰我)[。！! ]*")
@@ -334,6 +342,9 @@ def reflect_idle(db, now=None):
                                      else "对方提到想学的方向，还需要确认具体难点。" if data["category"] == "learning"
                                      else "对方提到一件还有下文的事，结果待确认。"),
                         question="哪一步最想先弄明白？" if data["category"] == "learning" else "这件事后来有新进展吗？")
+            if data.get("call_topic"):
+                data.update(quote=data["call_topic"], observation=f"对方在后来的通话中补充：「{origin['text']}」",
+                            question="接下来聊到这件事时，先接上对方已经说明的进展。")
             if reading:
                 _, material_id, excerpt = reading
                 data["source_ids"].append(material_id)
@@ -345,7 +356,8 @@ def reflect_idle(db, now=None):
                 "type":"learning" if data["category"] == "learning" else "reflection",
                 "origin":"chat_reflection", "status":"proposed", "dedupe_key":"reflection:" + row.id,
                 "title":("聊天交代的学习" if data.get("study_topic") else
-                         "继续学习" if data["category"] == "learning" else "回顾约定") + " · " + words,
+                         "继续学习" if data["category"] == "learning" else
+                         "整理通话进展" if data["category"] == "experience" else "回顾约定") + " · " + words,
                 "reason":data["observation"], "question":data["question"], "estimated_minutes":5,
                 "success_condition":"核对原话和来源后，由主人确认进展。",
                 "source_ids":[*data["source_ids"], row.id],
@@ -397,9 +409,11 @@ def revoke_topic(db, s, sid):
                              Record.status.in_(("active", "pending")))).all()
     outgoing = s.scalars(_records("turn", DATA["session_id"].astext == sid,
                           DATA["model_route"]["provider"].astext == "initiative", Record.status == "completed")).all()
-    for row in [*rows, *outgoing]:
+    calls = s.scalars(_records("call_followup", DATA["session_id"].astext == sid,
+                             Record.status.not_in(("invalidated", "deleted")))).all()
+    for row in [*rows, *outgoing, *calls]:
         _retire(row)
-    revoke_derived(db, s, [row.id for row in [*rows, *outgoing]])
+    revoke_derived(db, s, [row.id for row in [*rows, *outgoing, *calls]])
 
 
 def revoke_derived(db, s, ids):
@@ -407,7 +421,7 @@ def revoke_derived(db, s, ids):
     affected = set(ids)
     while affected:
         rows = s.scalars(select(Record).where(Record.scope == "owner",
-            Record.kind.in_(("chat_reflection", "autonomy_candidate", "goal", "turn", "initiative_delivery")),
+            Record.kind.in_(("chat_reflection", "autonomy_candidate", "goal", "turn", "initiative_delivery", "call_followup")),
             Record.status.not_in(("deleted", "invalidated")), DATA["source_ids"].op("?|")(
                 cast(sorted(affected), ARRAY(Text))))).all()
         affected = set()
@@ -450,6 +464,148 @@ def _unused(s, key):
     return not s.scalar(_records("initiative_attempt", DATA["key"].astext == key).limit(1))
 
 
+def pauses_call_followup(text):
+    phrase = text.strip().rstrip("。！？!?")
+    return bool(CALL_PAUSE.fullmatch(phrase) or OPT_OUT.fullmatch(phrase))
+
+
+def _call_followups_enabled(prefs, current):
+    snooze = _instant(prefs.get("snoozed_until"))
+    return prefs["reflection_enabled"] and (snooze is None or current >= snooze)
+
+
+def _live_call_followup(s, data, current):
+    suppressed = _suppressed(s)
+    return (_call_followups_enabled(_prefs(s), current)
+            and _live_refs(s, data["source_ids"], suppressed)
+            and eligible_owner_statement(s, s.get(Record, data["source_turn_id"]), suppressed, allow_audio=True)
+            and all(s.get(Record, ref).revision == revision for ref, revision in data["revisions"].items()))
+
+
+def reserve_call_followup(db, session_id, now=None):
+    """Choose one grounded question for an open call. Delivery is recorded after audio playback."""
+    current = _clock(now)
+    with db.tx() as s:
+        if not _call_followups_enabled(_prefs(s), current):
+            return None
+        suppressed = _suppressed(s)
+        recent = s.scalars(_owner_turns(session_id).where(
+            Record.created_at >= (current - timedelta(days=14)).isoformat()).limit(24)).all()
+        statements = [(row, eligible_owner_statement(s, row, suppressed, allow_audio=True)) for row in recent]
+        # A sensitive last exchange pauses spontaneous contact, even if an older source is usable.
+        if statements and not statements[0][1]:
+            return None
+        records = s.scalars(_records("call_followup", DATA["session_id"].astext == session_id,
+            Record.created_at >= (current - timedelta(days=14)).isoformat())).all()
+        used_sources = {json.loads(row.payload)["source_turn_id"] for row in records
+                        if row.status in ("heard", "answered") or (
+                            row.status == "playing" and current - _instant(row.created_at) < timedelta(minutes=4))}
+        observations = s.scalars(_latest(_records("chat_reflection", Record.status == "active",
+            DATA["session_id"].astext == session_id, DATA["material_id"].astext.is_not(None))).limit(16)).all()
+        for index, (source, data) in enumerate(statements):
+            if not data or source.id in used_sources or not _unused(s, "open_loop:" + source.id):
+                continue
+            words = data["text"].strip().rstrip("。！!？?")
+            if not 1 < len(words) <= 95 or words.endswith(("吗", "嗎", "么", "麼")) or pauses_call_followup(words):
+                continue
+            observation = next((row for row in observations if json.loads(row.payload)["source_turn_id"] == source.id
+                                and _reflection_live(s, row, suppressed)), None)
+            refs = [source.id, data["evidence_id"]]
+            if observation:
+                notes = json.loads(observation.payload)
+                label = notes.get("study_topic") or words
+                excerpt = re.split(r"[。！？!?；;]", notes["observation"].split("「", 1)[-1])[0].rstrip("」")
+                if not safe_topic_query(excerpt, 60):
+                    continue
+                message = f"上次聊到「{label}」，我在资料里看到「{excerpt}」，你想先试试这一步吗？"
+                refs.extend([observation.id, notes["candidate_id"], *notes["source_ids"]])
+            elif STUDY.search(words):
+                question = "你最想先弄懂哪一部分？"
+            elif OPEN_LOOP.search(words):
+                question = "这件事后来进展怎么样？"
+            elif CALL_EXPERIENCE.search(words):
+                question = "回头想想，哪一段最让你印象深？"
+            else:
+                continue
+            if any(prior and CALL_PROGRESS.search(prior["text"]) and len(tokens(prior["text"]) & tokens(words)) >= 2
+                   for _, prior in statements[:index]):
+                continue
+            if not observation:
+                plan = CALL_PLAN_DETAIL.match(words)
+                if plan and question == "这件事后来进展怎么样？":
+                    message = f"你之前提过要{plan[1]}，后来有进展吗？"
+                elif plan:
+                    message = f"你之前提过想{plan[1]}，{question}"
+                else:
+                    detail = re.split(r"[，。；！？,;!?]", words, maxsplit=1)[0][:50]
+                    message = f"我还在想你说的「{detail}」，{question}"
+            if s.get(Record, session_id):
+                refs.append(session_id)
+            revisions = {ref: s.get(Record, ref).revision for ref in refs}
+            result = db.add(s, "owner", "call_followup", {
+                "session_id": session_id, "source_turn_id": source.id, "source_ids": list(revisions),
+                "revisions": revisions, "topic": words, "question": message,
+            }, "playing")
+            return view(result)
+        return None
+
+
+def call_followup_playable(db, item_id):
+    with db.sessions() as s:
+        row = s.get(Record, item_id)
+        return bool(row and row.status == "playing" and _live_call_followup(s, json.loads(row.payload), _clock()))
+
+
+def finish_call_followup(db, item_id, played):
+    with db.tx() as s:
+        row = s.get(Record, item_id)
+        if not row or row.status != "playing":
+            return False
+        data = json.loads(row.payload)
+        heard = bool(played and _live_call_followup(s, data, _clock()))
+        row.status = "heard" if heard else "interrupted"
+        row.revision += 1
+        key = "open_loop:" + data["source_turn_id"]
+        if heard and _unused(s, key):
+            db.add(s, "owner", "initiative_attempt", {"key": key})
+        return heard
+
+
+def call_followup_context(db, item_id, session_id):
+    with db.sessions() as s:
+        row = s.get(Record, item_id)
+        if not row or row.status != "heard":
+            return None
+        data = json.loads(row.payload)
+        if data["session_id"] != session_id or not _live_call_followup(s, data, _clock()):
+            return None
+        return {"kind": "call_followup", "question": data["question"]}, data["revisions"]
+
+
+def record_call_followup_answer(db, item_id, turn_id):
+    with db.tx() as s:
+        row, turn = s.get(Record, item_id), s.get(Record, turn_id)
+        if not row or row.status != "heard":
+            return
+        data = json.loads(row.payload)
+        answer = eligible_owner_statement(s, turn, _suppressed(s), allow_audio=True)
+        if (not answer or (answer.get("session_id") or "legacy") != data["session_id"]
+                or not _live_call_followup(s, data, _clock()) or pauses_call_followup(answer["text"])):
+            return
+        words = answer["text"]
+        if len(tokens(words) & tokens(data["topic"])) < 2 and not CALL_SHORT_ANSWER.fullmatch(words.strip()):
+            return
+        refs = list(dict.fromkeys([*data["source_ids"], turn_id, answer["evidence_id"]]))
+        data.update(source_ids=refs, answer_turn_id=turn_id)
+        row.payload = json.dumps(data, ensure_ascii=False)
+        row.status = "answered"
+        row.revision += 1
+        db.add(s, "owner", "chat_reflection", {
+            "source_turn_id": turn_id, "source_ids": refs, "session_id": data["session_id"],
+            "category": "experience", "call_topic": data["topic"],
+        }, "pending")
+
+
 def _suggestion(s, current, last_owner, suppressed):
     sid = json.loads(last_owner.payload).get("session_id") or "legacy"
     today = current.astimezone(ZONE).date()
@@ -470,6 +626,7 @@ def _suggestion(s, current, last_owner, suppressed):
             return source, dict(key=key, trigger="anniversary", source_id=card.id, reason="你设的纪念日是今天。",
                                 reply=f"今天是你记下的「{title}」。想聊聊这个日子吗？", refs=[card.id])
     query = _latest(_records("chat_reflection", Record.status == "active",
+                    DATA["category"].astext.is_distinct_from("experience"),
                     DATA["reflected_at"].astext >= (current - timedelta(days=7)).isoformat())).limit(24)
     if _prefs(s)["reflection_enabled"]:
         for reflection in s.scalars(query):

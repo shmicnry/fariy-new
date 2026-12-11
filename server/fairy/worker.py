@@ -360,7 +360,6 @@ def tick(db):
 
 
 def run_cycle(db, autonomy, state_dir, started_at, cycle, *, check_initiative=True):
-    tick_ok = False
     error = None
     try:
         recovered = recover_stale_invocations(db, Service(db))

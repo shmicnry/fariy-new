@@ -27,6 +27,11 @@ def test_location_turns_share_routes_and_keep_coordinates_out_of_weather(tmp_pat
         assert send("turns", "fix", "我具体在哪？", fix).json()["id"] == response.json()["id"]
         assert send("turns", "fix", "我具体在哪？", dict(fix, latitude=0)).status_code == 409
         assert not calls
+        no_fix = send("turns", "no-fix", "你知道我现在在哪里吗？", None).json()
+        assert "没收到你手机的定位" in no_fix["reply"] and not calls
+        ordos = send("turns", "ordos", "你知道我现在在哪里吗？",
+                     dict(fix, longitude=109.78, latitude=39.61, city="鄂尔多斯市", address="鄂尔多斯市")).json()
+        assert "鄂尔多斯" in ordos["reply"] and "上海" not in ordos["reply"] and not calls
         blocked = send("turns/stream", "denied", "我在哪？", {"purpose": "position", "status": "denied"})
         assert blocked.status_code == 200 and "定位权限" in blocked.text
         approx = send("turns", "approx", "我在哪？", dict(fix, status="approximate")).json()

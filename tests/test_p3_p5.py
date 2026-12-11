@@ -12,8 +12,6 @@ import subprocess
 import sys
 
 import httpx
-import pytest
-from fastapi.testclient import TestClient
 
 from fairy.app import create_app
 from fairy.cognition import character_cosine, relevance
@@ -22,16 +20,8 @@ from fairy.worker import WorkerLock, tick, write_status
 from tests.db import postgres_url
 
 
-@pytest.fixture
-def env(tmp_path):
-    app = create_app(postgres_url(tmp_path), token="owner")
-    client = TestClient(app)
-    client.headers["Authorization"] = "Bearer owner"
-    return app, client
-
-
-def test_builtin_skill_install_grant_invoke_and_disable(env):
-    app, client = env
+def test_builtin_skill_install_grant_invoke_and_disable(owner_app):
+    app, client = owner_app
     registry = client.get("/v2/skills/registry").json()
     assert len(registry) == 7
     status_skill = next(
@@ -89,8 +79,8 @@ def test_builtin_skill_install_grant_invoke_and_disable(env):
     )
 
 
-def test_mac_files_realpath_confinement(env, tmp_path):
-    app, client = env
+def test_mac_files_realpath_confinement(owner_app, tmp_path):
+    app, client = owner_app
     allowed = tmp_path / "allowed"
     outside = tmp_path / "outside"
     allowed.mkdir()
@@ -122,8 +112,8 @@ def test_mac_files_realpath_confinement(env, tmp_path):
     assert client.get("/v2/mac/apps").json()["launch_available"] is False
 
 
-def test_mac_create_file_is_scoped_exclusive_and_verified(env, tmp_path):
-    app, client = env
+def test_mac_create_file_is_scoped_exclusive_and_verified(owner_app, tmp_path):
+    app, client = owner_app
     allowed = tmp_path / "allowed"
     outside = tmp_path / "outside"
     allowed.mkdir()
@@ -203,8 +193,8 @@ def test_mac_create_file_is_scoped_exclusive_and_verified(env, tmp_path):
     )
 
 
-def test_config_allowlists_are_bounded_and_normalized(env):
-    app, client = env
+def test_config_allowlists_are_bounded_and_normalized(owner_app):
+    app, client = owner_app
     base = {"revision": 0}
     assert (
         client.put(
@@ -245,8 +235,8 @@ def test_config_allowlists_are_bounded_and_normalized(env):
     ]
 
 
-def test_mac_open_app_requires_all_scopes_and_has_no_arbitrary_arguments(env):
-    app, client = env
+def test_mac_open_app_requires_all_scopes_and_has_no_arbitrary_arguments(owner_app):
+    app, client = owner_app
     registry = client.get("/v2/skills/registry").json()
     skill = next(item for item in registry if item["implementation"] == "mac_open_app")
     installed = client.post("/v2/skills/registry/" + skill["id"] + "/install").json()
@@ -306,8 +296,8 @@ def test_mac_open_app_requires_all_scopes_and_has_no_arbitrary_arguments(env):
     assert result.json()["result"]["verification"].endswith("not_verified")
 
 
-def test_mac_ax_tree_requires_helper_and_tcc(env):
-    app, client = env
+def test_mac_ax_tree_requires_helper_and_tcc(owner_app):
+    app, client = owner_app
     registry = client.get("/v2/skills/registry").json()
     skill = next(item for item in registry if item["implementation"] == "mac_ax_tree")
     installed = client.post("/v2/skills/registry/" + skill["id"] + "/install").json()
@@ -328,8 +318,8 @@ def test_mac_ax_tree_requires_helper_and_tcc(env):
     assert result.status_code == (403 if helper else 503)
 
 
-def test_autonomy_candidates_require_budget_and_create_goal(env):
-    app, client = env
+def test_autonomy_candidates_require_budget_and_create_goal(owner_app):
+    app, client = owner_app
     material = app.state.service.material("课程", "植物需要水分。", "material")
     tick(app.state.db)
     course = app.state.service.list("course")[0]
@@ -361,8 +351,8 @@ def test_autonomy_candidates_require_budget_and_create_goal(env):
     assert budget["used_items"] == 1 and budget["remaining_minutes"] == 5
 
 
-def test_autonomy_item_limit_blocks_second_candidate(env):
-    app, client = env
+def test_autonomy_item_limit_blocks_second_candidate(owner_app):
+    app, client = owner_app
     courses = []
     for index in range(2):
         created = app.state.service.material(
@@ -433,8 +423,8 @@ def prepared_autonomy_goal(app, client, title="执行账本课程"):
     return accepted.json()["goal"]
 
 
-def test_autonomy_goal_ledger_measures_actual_time(env):
-    app, client = env
+def test_autonomy_goal_ledger_measures_actual_time(owner_app):
+    app, client = owner_app
     goal = prepared_autonomy_goal(app, client)
     listed = client.get("/v2/autonomy/goals").json()
     assert listed[0]["id"] == goal["id"]
@@ -479,8 +469,8 @@ def test_autonomy_goal_ledger_measures_actual_time(env):
     assert budget["used_seconds"] >= 125
 
 
-def test_worker_pauses_goal_at_reserved_budget(env):
-    app, client = env
+def test_worker_pauses_goal_at_reserved_budget(owner_app):
+    app, client = owner_app
     goal = prepared_autonomy_goal(app, client)
     started = client.post(
         "/v2/autonomy/goals/" + goal["id"] + "/start",
@@ -501,8 +491,8 @@ def test_worker_pauses_goal_at_reserved_budget(env):
     assert goal_now["spent_seconds"] == 900
 
 
-def test_budget_cannot_drop_below_open_reservation(env):
-    app, client = env
+def test_budget_cannot_drop_below_open_reservation(owner_app):
+    app, client = owner_app
     prepared_autonomy_goal(app, client)
     config = client.get("/v2/config").json()[0]
     reduced = client.put(
@@ -524,8 +514,8 @@ def test_budget_cannot_drop_below_open_reservation(env):
     assert reduced.json()["detail"] == "autonomy_budget_below_committed_usage"
 
 
-def test_single_refresh_deduplicates_world_conflicts(env):
-    app, client = env
+def test_single_refresh_deduplicates_world_conflicts(owner_app):
+    app, client = owner_app
     service = app.state.service
     red = service.material("红色样本", "样品呈红色。", "red-material")["material"]
     blue = service.material("蓝色样本", "样品呈蓝色。", "blue-material")["material"]
@@ -586,8 +576,8 @@ def test_semantic_embeddings_are_local_and_cached(tmp_path, monkeypatch):
     assert cosine(first[0], first[1]) == 0
 
 
-def test_worker_status_endpoint_and_stale_lock_recovery(env, tmp_path):
-    app, client = env
+def test_worker_status_endpoint_and_stale_lock_recovery(owner_app, tmp_path):
+    app, client = owner_app
     state = tmp_path / "worker-state"
     state.mkdir()
     write_status(
@@ -642,8 +632,8 @@ def test_macos_worker_service_dry_run_generates_valid_plist(tmp_path):
     assert payload["EnvironmentVariables"]["FAIRY_STATE_DIR"] == str(tmp_path / "state")
 
 
-def test_expired_skill_grant_cannot_invoke(env):
-    app, client = env
+def test_expired_skill_grant_cannot_invoke(owner_app):
+    app, client = owner_app
     registry = client.get("/v2/skills/registry").json()
     skill = next(
         item for item in registry if item["implementation"] == "mac_status"
@@ -672,8 +662,8 @@ def test_expired_skill_grant_cannot_invoke(env):
     ).status_code == 409
 
 
-def test_failed_skill_invocation_is_persisted_and_audited(env, monkeypatch):
-    app, client = env
+def test_failed_skill_invocation_is_persisted_and_audited(owner_app, monkeypatch):
+    app, client = owner_app
     registry = client.get("/v2/skills/registry").json()
     skill = next(
         item for item in registry if item["implementation"] == "mac_status"
@@ -711,8 +701,8 @@ def test_failed_skill_invocation_is_persisted_and_audited(env, monkeypatch):
     )
 
 
-def test_isolated_evolution_lab_never_changes_runtime(env):
-    app, client = env
+def test_isolated_evolution_lab_never_changes_runtime(owner_app):
+    app, client = owner_app
     body = {
         "name": "回答约束实验",
         "baseline": "baseline",
@@ -767,8 +757,8 @@ def test_isolated_evolution_lab_never_changes_runtime(env):
     assert rolled_back.json()["status"] == "rolled_back"
 
 
-def test_evolution_cannot_approve_non_improving_baseline(env):
-    app, client = env
+def test_evolution_cannot_approve_non_improving_baseline(owner_app):
+    app, client = owner_app
     body = {
         "name": "无提升实验",
         "baseline": "baseline",
@@ -800,8 +790,8 @@ def test_evolution_cannot_approve_non_improving_baseline(env):
     )
 
 
-def test_pwa_shell_is_served_and_does_not_cache_api(env):
-    app, client = env
+def test_pwa_shell_is_served_and_does_not_cache_api(owner_app):
+    app, client = owner_app
     manifest = client.get("/assets/manifest.webmanifest")
     assert manifest.status_code == 200
     assert manifest.json()["display"] == "standalone"
@@ -830,8 +820,8 @@ def test_pwa_shell_is_served_and_does_not_cache_api(env):
     assert "continuous-surface" in app_script
 
 
-def test_local_voice_status_and_tts(env, monkeypatch):
-    app, client = env
+def test_local_voice_status_and_tts(owner_app, monkeypatch):
+    app, client = owner_app
     monkeypatch.delenv("FAIRY_WHISPER_CLI", raising=False)
     monkeypatch.delenv("FAIRY_WHISPER_MODEL", raising=False)
     status = client.get("/v2/voice/status")
@@ -857,8 +847,8 @@ def test_local_voice_status_and_tts(env, monkeypatch):
         assert missing.json()["detail"] == "local_asr_not_configured"
 
 
-def test_lan_hosts_require_explicit_allowlist(env, monkeypatch):
-    app, client = env
+def test_lan_hosts_require_explicit_allowlist(owner_app, monkeypatch):
+    app, client = owner_app
     assert client.get("/v2/capabilities", headers={"Host": "fairy.example"}).status_code == 421
     monkeypatch.setenv("FAIRY_ALLOW_LAN", "1")
     monkeypatch.setenv("FAIRY_ALLOWED_HOSTS", "fairy.example")

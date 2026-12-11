@@ -390,9 +390,9 @@ class Service:
 
     def start_turn(self, text, key, routing="auto", session_id=None, media_type="text",
                    media_ref=None, asr_text=None, retry_of=None, device_location=None, owner_chat=None,
-                   perception_channel=None):
+                   perception_channel=None, call_only=False):
         with self.db.tx() as s:
-            metadata = {}
+            metadata = {"call_only": True} if call_only else {}
             if session_id:
                 self.active_topic(s, session_id)
                 metadata["session_id"] = session_id
@@ -534,6 +534,8 @@ class Service:
                     if reminder["state"] == "created":
                         payload = self.card_payload(reminder["title"][:160], reminder["title"],
                                                     "reminder", reminder["remind_at"])
+                        if reminder.get("wake_up"):
+                            payload["wake_up"] = True
                         card = self.db.add(s, "owner", "card", payload)
                         self.db.emit(s, "owner", "card.created", {"id": card.id})
                         data["reminder"]["card_id"] = card.id

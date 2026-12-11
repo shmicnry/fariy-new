@@ -59,7 +59,7 @@ def voice_reply_text(text):
     if not match:
         return None
     tail = text[match.end():].strip()
-    if re.fullmatch(r"(?:吗|么|吧|好吗|可以吗)?[？?。！!]*", tail):
+    if re.fullmatch(r"[，,\s]*(?:来?听(?:一下|一听|听)?)?(?:吗|嘛|么|吧|好吗|可以吗)?[？?。！!]*", tail):
         return _GREETING
     # Only speak supplied words after an explicit content marker.
     if match.group().endswith("用语音说"):

@@ -5,8 +5,9 @@ import binascii
 import hashlib
 import tempfile
 import json
+import logging
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 import os
 import secrets
 from pathlib import Path
@@ -22,7 +23,7 @@ from .memories import MemoryService
 from .cognition import accessible_memories, current_balance_question, explicit_recall
 from .practice import practice_mode, record_feedback
 from .pet_state import read_pet_state
-from .device_location import DeviceLocation, location_answer
+from .device_location import DeviceLocation, asks_current_position, location_answer
 from .persona import read_persona
 from .conversation_affect import conversation_tone
 from .cognition_snapshot import CognitionSnapshot, cognition_snapshot
@@ -56,7 +57,8 @@ from . import chat_capabilities, chat_search, initiative, web_search
 from .weather import CityForecasts
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
-from .duplex import DuplexRuntime, DuplexSession
+from .duplex import DuplexRuntime, DuplexSession, valid_camera_jpeg
+from .mobile_duplex import MobileCalls
 from .mobile_stream import MobileTurnStreams
 from .mobile_status import register_mobile_status, video_room
 from .web_login import COOKIE, WebLogin, matching_origin
@@ -90,6 +92,11 @@ class TurnInput(Text):
     asr_text: str | None = Field(default=None, max_length=16000)
 
     routing: Literal["auto", "local_only", "cloud_assist"] = "auto"
+
+
+class CallFrame(Text):
+    session_id: str = Field(min_length=1, max_length=64)
+    jpeg: str = Field(min_length=1, max_length=400_000)
 
 
 class PracticeFeedback(Strict):
@@ -387,9 +394,19 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        async def warm_voice():
+            try:
+                await asyncio.to_thread(voice.warm_up)
+            except Exception as exc:
+                logging.getLogger("uvicorn.error").warning("Local voice warm-up failed: %s", type(exc).__name__)
+
+        warmup = asyncio.create_task(warm_voice())
         try:
             yield
         finally:
+            warmup.cancel()
+            await asyncio.gather(warmup, return_exceptions=True)
+            mobile_calls.close()
             await streams.shutdown()
 
     app = FastAPI(title="Fairy Core", version="0.3.0", lifespan=lifespan)
@@ -450,7 +467,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             study=owner and initiative.preferences(db)["reflection_enabled"],
         )
 
-    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, perception_channel=None, **metadata):
+    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, perception_channel=None, call_followup_id=None, **metadata):
         location_body = device_location.model_dump(mode="json", exclude_none=True) if device_location else None
         if camera_image is not None:
             perception_channel = "camera"
@@ -463,12 +480,20 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return view(service.get(s, r["id"]))
         if r.get("session_id"):
             metadata["session_id"] = r["session_id"]
-        question = chat_voice.voice_answer_question(text) if owner_chat and metadata.get("media_type", "text") in ("audio", "text") else None
+        call_followup = None
+        if call_followup_id and owner_chat and metadata.get("call_only"):
+            call_followup = initiative.call_followup_context(db, call_followup_id, metadata.get("session_id") or "legacy")
+        question = chat_voice.voice_answer_question(text) if (owner_chat and not metadata.get("call_only")
+                   and metadata.get("media_type", "text") in ("audio", "text")) else None
         if camera_image is not None and owner_chat and routing == "local_only":
             try:
                 context, snapshot = service.model_context(text, recalled=[], session_id=metadata.get("session_id"))
                 context["attachment"] = {"format": "camera", "name": "当前摄像头画面", "image": camera_image}
                 decision = attend(service, r, text, context, snapshot, conversational=False)
+                if call_followup:
+                    entry, refs = call_followup
+                    context["entries"].append(entry)
+                    snapshot.update(refs)
                 result = await router.answer(r, text, routing, context, snapshot)
                 return service.finish_turn(r["id"], text=result.reply, error=result.error,
                                            metadata=result.route, snapshot=snapshot, cognition=decision)
@@ -487,7 +512,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             except Exception:
                 return service.finish_turn(r["id"], error="location_unavailable")
         else:
-            finished = await reply_to_turn(r, question or text, routing, preview, owner_chat, timezone_name, metadata)
+            finished = await reply_to_turn(
+                r, question or text, routing, preview, owner_chat, timezone_name, metadata,
+                live_audio=owner_chat and metadata.get("call_only", False) and perception_channel == "audio",
+                call_followup=call_followup,
+            )
         route = finished.get("model_route") or {}
         voice_note = owner_chat and metadata.get("media_type") == "audio"
         if (not (question or voice_note) or "reply_media_ref" in route or "voice_error" in route
@@ -506,13 +535,17 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             chat_voice.discard_chat_voice(file_root, media_ref)
         return updated
 
-    async def reply_to_turn(r, text, routing, preview, owner_chat, timezone_name, metadata):
+    async def reply_to_turn(r, text, routing, preview, owner_chat, timezone_name, metadata, *, live_audio=False,
+                            call_followup=None):
         snapshot = {}
         attachment_route = {}
         tone = None
         try:
             media_type = metadata.get("media_type", "text")
             conversational = media_type in ("text", "audio")
+            if live_audio and chat_capabilities.checks_call_audio(text):
+                return service.finish_turn(r["id"], text="听得见，我在。", focus="确认通话声音",
+                                           metadata={"provider": "reflex", "cloud_used": False})
             feature = chat_capabilities.feature_inquiry(text) if conversational else None
             if feature and owner_chat:
                 actions = chat_actions(owner_chat)
@@ -525,6 +558,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 reply = "你可以这样用我：\n\n" + "\n\n".join(actions.values())
                 return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities"})
             if conversational and owner_chat:
+                if asks_current_position(text):
+                    return service.finish_turn(r["id"], text="我这次还没收到你手机的定位。请在 iPhone 聊天里点「＋ → 位置」，我会用这次的位置回答。",
+                                               metadata={"provider": "iphone_location", "cloud_used": False})
                 schedule = chat_reminder_list.answer_if_requested(service, text, timezone_name)
                 if schedule is not None:
                     reply, sources = schedule
@@ -537,7 +573,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if study_topic is not None:
                     return service.finish_turn(r["id"], metadata={"provider": "learning", "cloud_used": False},
                                                study_topic=study_topic)
-                spoken = await chat_voice.chat_voice_reply(text, r["id"], voice, file_root, preview)
+                spoken = None if metadata.get("call_only") else await chat_voice.chat_voice_reply(
+                    text, r["id"], voice, file_root, preview)
                 if spoken is not None:
                     reply, route = spoken
                     media_ref = route.get("reply_media_ref")
@@ -583,6 +620,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 text, recalled=recalled, session_id=metadata.get("session_id"),
                 attachment_source=attachment_route.get("attachment_source_turn_id")
             )
+            if live_audio:
+                context["live_audio"] = True
             snapshot = {**context_snapshot, **snapshot}
             if owner_chat and conversational and attachment is None and context.get("query_subject") != "owner":
                 state = await asyncio.to_thread(read_pet_state, service, autonomy)
@@ -609,6 +648,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if attachment is not None:
                 context["attachment"] = attachment
                 routing = "local_only"
+            if call_followup and not context.get("query_subject"):
+                entry, refs = call_followup
+                context["entries"].append(entry)
+                snapshot.update(refs)
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)
@@ -630,6 +673,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         )
 
     duplex = DuplexRuntime(db, service, run_turn, voice)
+    mobile_calls = MobileCalls(duplex)
     app.state.duplex = duplex
 
     app.state.worker_state_dir = os.getenv("FAIRY_STATE_DIR", "var")
@@ -852,7 +896,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     AND topic.kind='chat_session' AND topic.status='deleted'
                     AND topic.id=coalesce(records.payload::jsonb->>'session_id','legacy'))"""),
                 Record.scope == "owner", Record.kind == "turn",
-                Record.status.not_in(("deleted", "invalidated")),
+                Record.status.not_in(("deleted", "invalidated", "call_summary")),
+                sql_text("records.payload::jsonb->>'call_only' IS DISTINCT FROM 'true'"),
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(limit)).all()
             return [view(row) for row in reversed(recent)]
 
@@ -1617,6 +1662,16 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def calls():
         fail(501, "media_transport_not_implemented")
 
+    api.include_router(mobile_calls.routes(auth, owner_only))
+
+    @api.post("/duplex/frame")
+    async def call_frame(body: CallFrame, request: Request, k=Depends(key), principal=Depends(auth)):
+        owner_only(principal)
+        if not valid_camera_jpeg(body.jpeg):
+            fail(422, "camera_frame_unavailable")
+        return await run_turn(body.text, k, "local_only", session_id=body.session_id, owner_chat=True,
+                              timezone_name=request.headers.get("x-fairy-timezone"), camera_image=body.jpeg)
+
     @app.websocket("/ws/v1/chat")
     @app.websocket("/v2/duplex/ws")
     async def duplex_ws(websocket: WebSocket):
@@ -1678,15 +1733,20 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return
             turn_options = {"session_id": topic, "routing": "local_only"}
         turn_options["owner_chat"] = device_id is None
+        if hello.get("mobile_call") is True and device_id is None and turn_options.get("routing") == "local_only":
+            turn_options["call_only"] = True
         if isinstance(hello.get("timezone"), str):
             turn_options["timezone_name"] = hello["timezone"]
-        session = DuplexSession(websocket, duplex, "dx-" + secrets.token_hex(8), turn_options)
+        session = DuplexSession(websocket, duplex, "dx-" + secrets.token_hex(8), turn_options,
+                                client_speech=hello.get("client_speech") is True,
+                                segmented_audio=hello.get("segmented_audio") is True)
         duplex.sessions.add(session)
         await session.send({
             "type": "ready",
             "session_id": session.session_id,
             "topic_id": turn_options.get("session_id"),
             "routing": turn_options.get("routing", "auto"),
+            "mobile_call": session.call_only,
             "state": "idle",
             "voice": voice.status(),
             "capabilities": {"barge_in": True, "backchannel_ignore": True, "delegation": True,

@@ -106,6 +106,7 @@ def previous_turn(service, turn):
     with service.db.sessions() as session:
         row = session.scalar(select(Record).where(
             Record.scope == "owner", Record.kind == "turn",
+            Record.status != "call_summary",
             tuple_(Record.created_at, Record.id) < (turn["created_at"], turn["id"]),
             sql("coalesce(payload::jsonb->>'session_id','legacy') = :topic").bindparams(topic=turn.get("session_id") or "legacy"),
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
@@ -163,6 +164,32 @@ def _request_parts(phrase):
     if timing:
         return TAIL.sub("", task[timing.end():]), timing[0]
     return task, ""
+
+
+def wake_expression(phrase):
+    polite = r"(?:请问|麻烦|请)?(?:你)?(?:能不能|可以|能|记得)?(?:帮我)?(?:在)?"
+    action = r"(?:叫醒我|叫我起床|喊我起床)"
+    end = r"(?:一下|吧|吗|么)?[?？]?"
+    match = re.fullmatch(rf"{polite}(.*?)(?:的时候|时)?[,，\s]*{action}{end}", phrase)
+    if not match:
+        match = re.fullmatch(rf"{polite}{action}(?:在)?\s*(.*?){end}", phrase)
+    if match:
+        expression = expand_day(match[1].strip())
+        if not expression or WHEN.fullmatch(expression) or RELATIVE.fullmatch(expression):
+            return expression
+    return None
+
+
+def resolve_wake_time(expression, now):
+    clock = WHEN.fullmatch(expression)
+    if not clock:
+        return resolve_time(expression, now)
+    if clock["period"] is None and clock["digital"] is None and 1 <= number(clock["h"]) < 12:
+        expression = (clock["day"] or "") + "早上" + expression[clock.start("h"):]
+    date, question = resolve_time(expression, now)
+    if question and not clock["day"]:
+        return resolve_time("明天" + expression, now)
+    return date, question
 
 
 CANCEL = {"算了", "取消", "不用了", "取消提醒", "取消这个提醒", "把提醒取消", "不用提醒我了", "算了,不用提醒我了"}
@@ -260,10 +287,12 @@ def ask_for_title(service, turn, prior, expression, zone, due):
 
 def finish_chat_reminder(service, turn, timezone_name=None):
     phrase = unicodedata.normalize("NFKC", turn["text"]).strip().strip("。!！").strip()
-    parts = request_parts(phrase)
+    wake = wake_expression(phrase)
+    parts = ("起床", wake) if wake is not None else request_parts(phrase)
     draft_id = edit = snapshot = None
     prior = previous_turn(service, turn) if parts is None or parts[0] in REFERENCE else None
     previous = (prior or {}).get("reminder") or {}
+    wake_up = wake is not None or (parts is None and previous.get("wake_up") is True)
     if parts is not None:
         task, expression = parts
     elif previous.get("state") == "pending":
@@ -298,7 +327,7 @@ def finish_chat_reminder(service, turn, timezone_name=None):
         timezone_name = previous.get("timezone") or timezone_name
         if phrase in CANCEL:
             return service.finish_turn(turn["id"], text=f"好，已取消“{task}”的提醒。",
-                                       reminder={"state": "cancelled", "title": task, "edit": edit})
+                                       reminder={"state": "cancelled", "title": task, "edit": edit, "wake_up": wake_up})
         move = MOVE.fullmatch(phrase)
         if not move:
             return None
@@ -316,12 +345,14 @@ def finish_chat_reminder(service, turn, timezone_name=None):
         due = datetime.fromisoformat(fixed_time)
         question = "这个时间已经过去了。想换到什么时候？" if due <= instant else None
     else:
-        due, question = resolve_time(expression, instant)
+        due, question = (resolve_wake_time if wake_up else resolve_time)(expression, instant)
     if parts is not None and task in REFERENCE:
         return ask_for_title(service, turn, prior, expression, zone, due)
     if not task or len(task) > 2000:
         return service.finish_turn(turn["id"], text="请把提醒内容和时间一起告诉我，例如“明天下午三点提醒我喝水”。")
     reminder = {"title": task, "timezone": zone.key}
+    if wake_up:
+        reminder["wake_up"] = True
     if edit:
         reminder["edit"] = edit
     if question:
@@ -333,4 +364,6 @@ def finish_chat_reminder(service, turn, timezone_name=None):
         reminder.update(state="rescheduled" if edit else "created", remind_at=due.isoformat())
         reply = (f"好，“{task}”改到 {due:%Y-%m-%d %H:%M}（{zone.key}）提醒你。" if edit else
                  f"已创建“{task}”提醒，时间是 {due:%Y-%m-%d %H:%M}（{zone.key}）。")
+        if wake_up:
+            reply = f"好，叫醒时间是 {due:%m月%d日 %H:%M}（{zone.key}）。手机会显示闹钟是否设好。"
     return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id, snapshot=snapshot)

@@ -1,8 +1,12 @@
 """Full-duplex voice: VAD, WebSocket protocol, barge-in vs backchannel,
 background work delivery lifecycle, restart recovery, and contrast-based
 evolution composition (ideas absorbed from Realtime-Venus / Harness2)."""
+import asyncio
+import base64
+import json
 import struct
 import time
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -11,9 +15,10 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from fairy.app import create_app
+from fairy import initiative
 from fairy.duplex import EnergyVad, split_sentences, wav_wrap
 from tests.db import postgres_url
-from tests.test_p1 import local, post
+from tests.test_p1 import local, post, saved_memory
 
 
 def frame(amp: int) -> bytes:
@@ -52,6 +57,437 @@ def auth(ws):
     ready = ws.receive_json()
     assert ready["type"] == "ready"
     return ready
+
+
+def test_mobile_voice_call_uses_server_audio_without_creating_chat_messages(factory):
+    app, c = factory()
+    fake_voice(app, transcript="这是通话里的问题")
+    app.state.voice.speak = lambda text: wav_wrap(LOUD)
+    with c, c.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy",
+                      "routing": "local_only", "mobile_call": True})
+        ready = ws.receive_json()
+        assert ready["type"] == "ready" and ready["mobile_call"]
+        ws.send_bytes(LOUD * 32)
+        ws.send_bytes(SILENT * 35)
+        speech, seen = drain(ws, lambda m: m.get("type") == "speech")
+        assert speech["audio_base64"]
+        assert not any(m.get("type") in {"transcript", "reply"} for m in seen)
+        assert c.get("/v2/conversation/messages").json()["messages"] == []
+        assert c.get("/v2/turns").json() == []
+
+
+@pytest.mark.parametrize(("transcript", "expected"), [
+    ("Fairy，你听得见我吗？", "听得见"),
+    ("你聽得見我說話嗎？", "听得见"),
+    ("我喜欢喝什么？", "温水"),
+])
+def test_mobile_call_answers_connection_check_and_confirmed_memory_without_generation(factory, transcript, expected):
+    model_requests, spoken = [], []
+
+    def model(request):
+        if request.url.path == "/api/chat":
+            model_requests.append(request)
+        return local("模型回答。")
+
+    app, c = factory(model)
+    fake_voice(app, transcript=transcript)
+
+    def speak(text):
+        spoken.append(text)
+        return wav_wrap(LOUD)
+
+    app.state.voice.speak = speak
+    with c:
+        saved_memory(c, "我喜欢喝温水。")
+        with c.websocket_connect("/v2/duplex/ws") as ws:
+            ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy",
+                          "routing": "local_only", "mobile_call": True})
+            assert ws.receive_json()["mobile_call"]
+            ws.send_bytes(LOUD * 32)
+            ws.send_bytes(SILENT * 35)
+            drain(ws, lambda m: m["type"] == "speech")
+    assert any(expected in text for text in spoken)
+    assert model_requests == []
+
+
+@pytest.mark.parametrize(("transcript", "voice_unavailable", "models"), [
+    ("这周过得有点快。", False, ["voice-fixture"]),
+    ("这周过得有点快。", True, ["voice-fixture", "fixture"]),
+    ("请详细推导等差数列的求和公式。", False, ["fixture"]),
+])
+def test_mobile_call_model_selection(factory, monkeypatch, transcript, voice_unavailable, models):
+    monkeypatch.setenv("FAIRY_CALL_MODEL", "voice-fixture")
+    payloads = []
+
+    def model(request):
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        if voice_unavailable and payload["model"] == "voice-fixture":
+            return httpx.Response(404)
+        return local("这是一条简短的语音回复。")
+
+    app, c = factory(model)
+    fake_voice(app, transcript=transcript)
+    app.state.voice.speak = lambda text: wav_wrap(LOUD)
+    with c, c.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy",
+                      "routing": "local_only", "mobile_call": True})
+        assert ws.receive_json()["mobile_call"]
+        ws.send_bytes(LOUD * 32)
+        ws.send_bytes(SILENT * 35)
+        drain(ws, lambda m: m["type"] == "speech")
+    assert [payload["model"] for payload in payloads] == models
+    assert all(payload["think"] is False for payload in payloads)
+
+
+def test_short_noise_does_not_cancel_a_reply_that_is_thinking(factory):
+    app, c = factory()
+    fake_voice(app)
+
+    async def answer(*args, **kwargs):
+        await asyncio.sleep(0.15)
+        return {"id": "test-voice", "reply": "四十二。"}
+
+    app.state.duplex.run_turn = answer
+    with c, c.websocket_connect("/v2/duplex/ws") as ws:
+        auth(ws)
+        ws.send_json({"type": "text", "text": "请回答四十二。"})
+        drain(ws, is_state("thinking"))
+        ws.send_bytes(LOUD * 5)
+        ws.send_bytes(SILENT * 35)
+        first, _ = drain(ws, lambda m: m["type"] == "speech" or is_state("idle")(m))
+        assert first["type"] == "speech"
+
+
+def test_silent_mobile_call_follows_up_on_an_experience_and_remembers_the_answer(factory, monkeypatch):
+    monkeypatch.setattr("fairy.duplex.CALL_FOLLOWUP_IDLE_SECONDS", .01, raising=False)
+    spoken = []
+    requests = []
+
+    def model(request):
+        if request.url.path == "/api/chat":
+            requests.append(json.loads(request.content))
+        return local("听起来练习已经有进展了。")
+
+    app, c = factory(model)
+    service = app.state.service
+    original = service.start_turn("我准备练钢琴和弦，下次再聊练习进度", "call-story", owner_chat=True)
+    service.finish_turn(original["id"], text="好，回头聊。")
+
+    def speak(text):
+        spoken.append(text)
+        return wav_wrap(LOUD * 4)
+
+    fake_voice(app, transcript="钢琴和弦已经练会了。")
+    app.state.voice.speak = speak
+    with c:
+        mobile = "/v2/duplex/mobile"
+        session = c.post(mobile, json={"session_id": "legacy"}).json()
+        call = mobile + "/" + session["session_id"]
+        assert c.post(call + "/audio", json={"sequence": 0, "pcm": base64.b64encode(SILENT * 20).decode()}).is_success
+        cursor = 0
+        for _ in range(3):
+            page = c.get(call + "/events", params={"after": cursor}).json()
+            cursor = page["cursor"]
+            speech = next((event for event in page["events"] if event["type"] == "speech"), None)
+            if speech:
+                break
+        assert speech and speech["kind"] == "initiative" and speech["audio_parts"] > 0
+        assert not requests and spoken[0] == "你之前提过要练钢琴和弦，后来有进展吗？"
+        ack = {"type": "playback_ack", "item_id": speech["item_id"], "playback_id": speech["playback_id"],
+               "seq": speech["seq"], "played": True}
+        assert c.post(call + "/control", json=ack).is_success
+
+        pcm = base64.b64encode(LOUD * 18 + SILENT * 36).decode()
+        assert c.post(call + "/audio", json={"sequence": 1, "pcm": pcm}).is_success
+        for _ in range(9):
+            page = c.get(call + "/events", params={"after": cursor}).json()
+            cursor = page["cursor"]
+            if any(event["type"] == "speech" and event["kind"] == "reply" for event in page["events"]):
+                break
+        experience, = service.list("call_followup")
+        assert experience["status"] == "answered" and original["id"] in experience["source_ids"]
+        assert experience["answer_turn_id"] in experience["source_ids"]
+        assert "call_followup" in requests[-1]["messages"][1]["content"]
+        assert [turn["id"] for turn in c.get("/v2/turns").json()] == [original["id"]]
+        assert c.delete(call).is_success
+    later = datetime.now(timezone.utc) + timedelta(minutes=11)
+    assert initiative.reflect_idle(app.state.db, later) == 1
+    with app.state.db.sessions() as session:
+        learned, = initiative.relevant_reflections(session, "legacy", "钢琴和弦", now=later)
+    assert "已经练会了" in learned["observation"]
+    assert original["id"] in learned["source_revisions"]
+    assert not initiative.reserve_call_followup(app.state.db, "legacy", now=later)
+
+
+def test_call_followup_respects_reflection_setting_and_private_sources(factory):
+    app, _ = factory()
+    service = app.state.service
+    source = service.start_turn("我还没决定要不要聊工资", "private-call-story", owner_chat=True)
+    service.finish_turn(source["id"], text="知道了。")
+    assert initiative.reserve_call_followup(app.state.db, "legacy") is None
+    source = service.start_turn("我准备练钢琴和弦", "visible-call-story", owner_chat=True)
+    service.finish_turn(source["id"], text="知道了。")
+    initiative.set_preferences(app.state.db, reflection_enabled=False)
+    assert initiative.reserve_call_followup(app.state.db, "legacy") is None
+
+
+def test_unplayed_call_question_can_be_reconsidered_but_revoked_source_cannot(factory):
+    app, _ = factory()
+    service, db = app.state.service, app.state.db
+    source = service.start_turn("我昨天去了音乐会", "revocable-call-story", owner_chat=True)
+    service.finish_turn(source["id"], text="回头聊。")
+    first = initiative.reserve_call_followup(db, "legacy")
+    assert first and initiative.call_followup_playable(db, first["id"])
+    assert not initiative.reserve_call_followup(db, "legacy")
+    assert not initiative.finish_call_followup(db, first["id"], played=False)
+    second = initiative.reserve_call_followup(db, "legacy")
+    assert second and second["id"] != first["id"]
+    with db.tx() as session:
+        initiative.revoke_derived(db, session, [source["id"]])
+    assert not initiative.call_followup_playable(db, second["id"])
+    assert not initiative.finish_call_followup(db, second["id"], played=True)
+
+
+def test_unrelated_response_is_not_learned_as_progress_on_a_call_followup(factory):
+    app, _ = factory()
+    service, db = app.state.service, app.state.db
+    source = service.start_turn("我准备练钢琴和弦", "followup-piano", owner_chat=True)
+    service.finish_turn(source["id"], text="想起来再聊。")
+    followup = initiative.reserve_call_followup(db, "legacy")
+    assert initiative.finish_call_followup(db, followup["id"], played=True)
+    answer = service.start_turn("我已经吃完饭了", "unrelated-call-answer", owner_chat=True, call_only=True)
+    service.finish_turn(answer["id"], text="吃过了呀。")
+    initiative.record_call_followup_answer(db, followup["id"], answer["id"])
+    attempt, = service.list("call_followup")
+    assert attempt["status"] == "heard" and "answer_turn_id" not in attempt
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("現在幾點了？", "点"),
+    ("你現在在哪裡？", "测试市"),
+])
+def test_call_time_and_host_location_use_tools_without_camera_or_model(factory, monkeypatch, question, expected):
+    monkeypatch.setenv("FAIRY_HOST_CITY", "测试市")
+    app, c = factory(lambda request: pytest.fail("Call facts should skip model generation"))
+    spoken = []
+
+    def speak(text):
+        spoken.append(text)
+        return wav_wrap(LOUD)
+
+    app.state.voice.speak = speak
+    with c, c.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy", "routing": "local_only",
+                      "mobile_call": True, "timezone": "Asia/Shanghai"})
+        assert ws.receive_json()["mobile_call"]
+        ws.send_json({"type": "camera_mode", "enabled": True})
+        ws.send_json({"type": "text", "text": question})
+        message, _ = drain(ws, lambda e: e["type"] in ("speech", "request_frame", "error"))
+        assert message["type"] == "speech"
+        assert expected in "".join(spoken)
+
+
+def test_mobile_call_requests_fresh_phone_location_and_waits_for_farewell_playback(factory):
+    app, c = factory(lambda request: pytest.fail("Location and hangup should not need a model"))
+    utterances = iter(["我的當前位置在哪裡？", "我先掛了，拜拜。"])
+    app.state.voice.transcribe = lambda body: {"text": next(utterances)}
+    spoken = []
+
+    def speak(text):
+        spoken.append(text)
+        return wav_wrap(LOUD * 4)
+
+    app.state.voice.speak = speak
+    with c:
+        mobile = "/v2/duplex/mobile"
+        ready = c.post(mobile, json={"session_id": "legacy", "device_location": True})
+        assert ready.is_success
+        call = mobile + "/" + ready.json()["session_id"]
+        cursor = 0
+
+        def event_of(kind):
+            nonlocal cursor
+            for _ in range(5):
+                response = c.get(call + "/events", params={"after": cursor})
+                assert response.is_success
+                page = response.json()
+                cursor = page["cursor"]
+                found = next((e for e in page["events"] if e["type"] == kind), None)
+                if found:
+                    return found
+            pytest.fail(f"No event {kind}")
+
+        def played(event):
+            return c.post(call + "/control", json={"type": "playback_ack", "played": True,
+                "item_id": event["item_id"], "playback_id": event["playback_id"], "seq": event["seq"]})
+
+        packet = base64.b64encode(LOUD * 18 + SILENT * 36).decode()
+        assert c.post(call + "/audio", json={"sequence": 0, "pcm": packet}).is_success
+        request = event_of("request_location")
+        location = {"purpose": "position", "status": "precise", "latitude": 30.0, "longitude": 110.0,
+                    "accuracy_m": 8, "city": "测试市", "address": "测试路",
+                    "measured_at": datetime.now(timezone.utc).isoformat()}
+        assert c.post(call + "/control", json={"type": "device_location", "id": request["id"], "location": location}).is_success
+        reply = event_of("speech")
+        assert "测试路" in "".join(spoken)
+        assert played(reply).is_success
+        assert c.post(call + "/audio", json={"sequence": 1, "pcm": packet}).is_success
+        farewell = event_of("speech")
+        assert farewell["kind"] == "farewell" and "再见" in "".join(spoken)
+        assert c.get(call).is_success
+        assert played(farewell).is_success
+        assert event_of("call_ended")["reason"] == "user_hangup"
+        assert c.get(call).status_code == 404
+
+
+def test_mobile_call_can_deliver_audio_in_ordered_small_messages(factory):
+    import base64
+
+    app, c = factory()
+    clip = wav_wrap(LOUD * 18)
+    app.state.voice.speak = lambda _: clip
+    with c, c.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy", "routing": "local_only",
+                      "mobile_call": True, "segmented_audio": True})
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"type": "text", "text": "请回答四十二。"})
+        speech, _ = drain(ws, lambda m: m["type"] == "speech")
+        parts = [ws.receive_json() for _ in range(speech.get("audio_parts", 0))]
+        assert len(parts) > 1 and speech["audio_base64"] is None
+        assert all(part["type"] == "speech_audio" and part["playback_id"] == speech["playback_id"]
+                   and part["seq"] == speech["seq"] and part["index"] == index and len(part["audio"]) <= 3072
+                   for index, part in enumerate(parts))
+        assert base64.b64decode("".join(part["audio"] for part in parts)) == clip
+        ws.send_json({"type": "playback_started", "playback_id": speech["playback_id"]})
+        drain(ws, is_state("speaking"))
+        ws.send_json({"type": "playback_ack", "item_id": speech["item_id"],
+                      "playback_id": speech["playback_id"], "seq": speech["seq"], "played": True})
+        drain(ws, is_state("idle"))
+
+
+def test_mobile_http_call_retries_uplink_and_replays_unread_audio(factory, monkeypatch):
+    import base64
+    import zlib
+
+    app, c = factory()
+    fake_voice(app, transcript="请回答四十二。")
+    app.state.voice.speak = lambda _: wav_wrap(LOUD * 24)
+    monkeypatch.setattr("fairy.duplex.compact_voice", lambda audio: ("audio/wav", audio))
+    with c:
+        body = {"session_id": "legacy", "timezone": "Asia/Shanghai", "call_id": "mc-" + "a" * 32}
+        start = c.post("/v2/duplex/mobile", json=body)
+        assert start.status_code == 200
+        assert start.json()["type"] == "ready"
+        assert start.json()["capabilities"]["audio_deflate"]
+        url = "/v2/duplex/mobile/" + start.json()["session_id"]
+        original = LOUD * 20 + SILENT * 65
+        compressed = zlib.compress(original, wbits=-15)
+        audio = {"sequence": 0, "encoding": "deflate", "pcm": base64.b64encode(compressed).decode()}
+        assert start.json()["session_id"] == body["call_id"]
+        assert c.get(url).json() == start.json()
+        for invalid in (compressed[:-1], compressed + compressed, zlib.compress(bytes(64002), wbits=-15)):
+            assert c.post(url + "/audio", json={**audio, "pcm": base64.b64encode(invalid).decode()}).status_code == 422
+        assert c.post(url + "/audio", json=audio).status_code == 200
+        assert c.post("/v2/duplex/mobile", json=body).json() == start.json()
+        assert c.post(url + "/audio", json=audio).status_code == 200
+        skipped = {**audio, "sequence": 10}
+        assert c.post(url + "/audio", json=skipped).status_code == 409
+        cursor, speech = 0, None
+        for _ in range(16):
+            page = c.get(url + "/events", params={"after": cursor}).json()
+            if speech := next((row for row in page["events"] if row["type"] == "speech"), None):
+                assert c.get(url + "/events", params={"after": cursor}).json()["events"][0] == page["events"][0]
+                break
+            cursor = page["cursor"]
+        assert speech and speech["audio_parts"] > 0
+        start_audio = page["cursor"]
+        small_page = c.get(url + "/events", params={"after": start_audio}).json()
+        batched = c.get(url + "/events", params={"after": start_audio, "audio_batch": True}).json()
+        assert len(small_page["events"]) == 2
+        assert len(batched["events"]) == 4
+        assert batched["events"][:2] == small_page["events"]
+        assert batched["cursor"] == start_audio + len(batched["events"])
+        assert all(event["type"] == "speech_audio" and event["playback_id"] == speech["playback_id"]
+                   for event in batched["events"])
+        assert c.get("/v2/conversation/messages").json()["messages"] == []
+        assert c.delete(url).status_code == 200
+        assert c.get(url + "/events").status_code == 404
+
+
+def test_mobile_call_orders_compact_audio_and_keeps_samples_for_asr(factory):
+    import base64
+
+    app, c = factory()
+    received = []
+
+    def transcribe(body):
+        received.append(base64.b64decode(body.audio_base64))
+        return {"text": "请回答四十二。"}
+
+    app.state.voice.transcribe = transcribe
+    app.state.voice.speak = lambda _: wav_wrap(LOUD * 10)
+    with c:
+        ready = c.post("/v2/duplex/mobile", json={"session_id": "legacy"}).json()
+        assert ready["capabilities"]["audio_mulaw_8k"]
+        url = "/v2/duplex/mobile/" + ready["session_id"]
+
+        def upload(sequence, frames):
+            return c.post(url + "/audio", json={"sequence": sequence, "encoding": "mulaw_8k",
+                                                "pcm": base64.b64encode(frames).decode()})
+
+        assert upload(1, bytes([255]) * 4800).status_code == 200
+        assert upload(1, bytes([255]) * 4800).status_code == 200
+        assert not received
+        assert upload(0, bytes([183]) * 3200).status_code == 200
+        cursor = 0
+        for _ in range(12):
+            page = c.get(url + "/events", params={"after": cursor}).json()
+            cursor = page["cursor"]
+            if any(event["type"] == "speech" for event in page["events"]):
+                break
+        assert len(received) == 1
+        assert wav_wrap(frame(3004) * 20 + SILENT * 30) == received[0]
+
+
+def test_mobile_http_video_uses_spoken_input_and_returns_audio(factory):
+    import base64
+    import json
+
+    seen_images = []
+
+    def model(request):
+        messages = json.loads(request.content).get("messages", [])
+        seen_images.extend(messages[-1].get("images", []) if messages else [])
+        return local("我看到红色。")
+
+    app, c = factory(model)
+    fake_voice(app, transcript="眼前是什么颜色？")
+    app.state.voice.speak = lambda _: wav_wrap(LOUD * 10)
+    image = base64.b64encode(b"\xff\xd8\xffcamera\xff\xd9").decode()
+    with c:
+        ready = c.post("/v2/duplex/mobile", json={"session_id": "legacy"}).json()
+        url = "/v2/duplex/mobile/" + ready["session_id"]
+        assert c.post(url + "/control", json={"type": "camera_mode", "enabled": True}).status_code == 200
+        audio = base64.b64encode(LOUD * 15 + SILENT * 35).decode()
+        assert c.post(url + "/audio", json={"sequence": 0, "pcm": audio}).status_code == 200
+        cursor = 0
+        for _ in range(16):
+            page = c.get(url + "/events", params={"after": cursor}).json()
+            cursor = page["cursor"]
+            for event in page["events"]:
+                if event["type"] == "request_frame":
+                    time.sleep(4.2)  # Capture and relay can outlast the WebSocket deadline.
+                    frame = {"type": "camera_frame", "id": event["id"], "jpeg": image}
+                    assert c.post(url + "/control", json=frame).status_code == 200
+                elif event["type"] == "error":
+                    pytest.fail(event["detail"])
+                elif event["type"] == "speech_audio":
+                    assert seen_images == [image]
+                    assert c.get("/v2/conversation/messages").json()["messages"] == []
+                    return
+        pytest.fail("No audio returned after the camera frame")
 
 
 def drain(ws, predicate, cap=60):
@@ -663,12 +1099,13 @@ def test_private_video_requests_current_frame_and_routes_it_to_local_vision(fact
             vision_calls.append(body)
         return local("我看到红色。")
     app, client = factory(model)
-    fake_voice(app)
+    fake_voice(app, transcript="眼前是什么颜色？")
     with client.websocket_connect("/v2/duplex/ws") as ws:
         ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy", "routing": "local_only"})
         assert ws.receive_json()["capabilities"]["camera_frames"]
         ws.send_json({"type": "camera_mode", "enabled": True})
-        ws.send_json({"type": "text", "text": "眼前是什么颜色？"})
+        ws.send_bytes(LOUD * 32)
+        ws.send_bytes(SILENT * 35)
         request, _ = drain(ws, lambda m: m["type"] == "request_frame")
         ws.send_json({"type": "camera_frame", "id": "stale", "jpeg": ""})
         ws.send_json({"type": "camera_frame", "id": request["id"], "jpeg": image})
@@ -678,6 +1115,48 @@ def test_private_video_requests_current_frame_and_routes_it_to_local_vision(fact
         assert vision_calls[0]["model"] == "qwen3-vl:4b-instruct"
         assert vision_calls[0]["messages"][-1]["images"] == [image]
         assert image not in client.get("/v2/sessions/legacy/messages").text
+
+
+def test_video_http_fallback_uses_the_same_local_vision_path(factory):
+    import base64
+    import json
+
+    image = base64.b64encode(b"\xff\xd8\xffcamera\xff\xd9").decode()
+    frames = []
+
+    def model(request):
+        messages = json.loads(request.content).get("messages", [{}])
+        frames.extend(messages[-1].get("images") or [])
+        return local("我看到红色。")
+
+    _, client = factory(model)
+    response = client.post("/v2/duplex/frame", headers={"Idempotency-Key": "frame"},
+                           json={"text": "看看当前画面", "session_id": "legacy", "jpeg": image})
+    assert response.status_code == 200
+    assert response.json()["reply"] == "我看到红色。"
+    assert frames == [image]
+    assert image not in client.get("/v2/sessions/legacy/messages").text
+    repeat = client.post("/v2/duplex/frame", headers={"Idempotency-Key": "frame"},
+                         json={"text": "看看当前画面", "session_id": "legacy", "jpeg": image})
+    assert repeat.json()["id"] == response.json()["id"] and frames == [image]
+    assert client.post("/v2/duplex/frame", headers={"Idempotency-Key": "bad-frame"},
+                       json={"text": "看看", "session_id": "legacy", "jpeg": "Zm9v"}).status_code == 422
+
+
+def test_native_call_uses_phone_speech_without_waiting_for_server_audio(factory):
+    app, client = factory(lambda request: local("四十二。"))
+    server_synthesis = []
+    app.state.voice.speak = lambda text: server_synthesis.append(text) or b"RIFFfake"
+    with client.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy",
+                      "routing": "local_only", "client_speech": True})
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"type": "text", "text": "请回答四十二"})
+        speech, _ = drain(ws, lambda frame: frame["type"] == "speech")
+        assert speech["text"] and speech["audio_base64"] is None and server_synthesis == []
+        ws.send_json({"type": "playback_ack", "item_id": speech["item_id"], "seq": speech["seq"],
+                      "playback_id": speech["playback_id"], "played": True, "outcome": "played"})
+        assert drain(ws, is_state("idle"))[0]["state"] == "idle"
 
 
 def test_video_rejects_missing_frame_instead_of_guessing(factory):
@@ -691,3 +1170,58 @@ def test_video_rejects_missing_frame_instead_of_guessing(factory):
         ws.send_json({"type": "camera_frame", "id": req["id"], "jpeg": "bad"})
         error, _ = drain(ws, lambda m: m["type"] == "error")
         assert error["detail"] == "camera_frame_unavailable"
+
+@pytest.mark.parametrize("question", [
+    "你知道我所处的地点吗？",
+    "你能告訴我，我現在處在哪裡嗎？",
+    "Fairy，查一下我现在所在的位置。",
+])
+def test_live_call_understands_natural_phone_location_requests(question):
+    from fairy.call_intents import call_intent
+
+    assert call_intent(question) == "phone_position"
+
+
+def test_live_call_does_not_request_location_for_general_conversation():
+    from fairy.call_intents import call_intent
+
+    for question in ("你了解我所在的城市历史吗？", "别获取我现在的位置", "可以把我的位置发给别人吗"):
+        assert call_intent(question) is None
+
+
+def test_mobile_call_summaries_share_the_visible_timeline(factory):
+    from uuid import uuid4
+
+    app, c = factory()
+    with c:
+        mobile = "/v2/duplex/mobile"
+        history = "/v2/conversation/messages"
+
+        def start(mode, summary_id):
+            result = c.post(mobile, json={"session_id": "legacy", "call_mode": mode, "history_id": str(summary_id)})
+            assert result.is_success, result.text
+            return mobile + "/" + result.json()["session_id"]
+
+        def microphone(call):
+            silent = base64.b64encode(SILENT * 12).decode()
+            assert c.post(call + "/audio", json={"sequence": 0, "pcm": silent}).is_success
+
+        video_id = uuid4()
+        call = start("video", video_id)
+        microphone(call)
+        assert c.get(history).json()["messages"] == []
+        assert c.delete(call, params={"interrupted": "true"}).is_success
+        call = start("video", video_id)
+        microphone(call)
+        assert c.delete(call).is_success
+        assert c.delete(call).status_code == 404
+        assert c.delete(start("voice", uuid4())).is_success
+
+        rows = c.get(history).json()["messages"]
+        assert [row["type"] for row in rows] == ["call_video", "call_voice"]
+        assert rows[0]["content"].startswith("视频通话 · ")
+        assert rows[1]["content"] == "语音通话 · 已取消"
+        assert all(row["media_ref"] is None and row["asr_text"] is None for row in rows)
+        assert c.get("/v2/turns").json() == []
+        assert c.delete("/v2/sessions/legacy/messages/" + rows[0]["msg_id"]).is_success
+        assert len(c.get(history).json()["messages"]) == 1

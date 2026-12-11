@@ -2,7 +2,7 @@
 
 from sqlalchemy import text
 
-CURRENT_VERSION = 5
+CURRENT_VERSION = 6
 
 
 def migrate(engine, metadata):
@@ -33,7 +33,7 @@ def migrate(engine, metadata):
             from .sessions import install_history
 
             install_history(conn)
-        elif version < 4:
+        elif version < 6:
             from .sessions import install_message_projection
 
             install_message_projection(conn)

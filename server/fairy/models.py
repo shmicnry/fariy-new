@@ -305,12 +305,16 @@ class ModelRouter:
                     raise ModelError("context_snapshot_invalidated")
             if self.settings.record(s).revision != conf["revision"]:
                 raise ModelError("model_config_changed")
-            rows = self.service.rows(s, "model_invocation")
-            if any(
-                json.loads(r.payload).get("turn_id") == turn_id
-                and json.loads(r.payload).get("phase") == phase
-                for r in rows
-            ):
+            same_phase = []
+            for row in self.service.rows(s, "model_invocation"):
+                prior = json.loads(row.payload)
+                if prior.get("turn_id") == turn_id and prior.get("phase") == phase:
+                    same_phase.append((prior.get("reason"), row.status))
+            # A call can use its regular model once after a known voice-model result.
+            completed_voice_attempt = (phase == "local" and reason == "voice_fallback" and
+                                       same_phase in ([('voice_primary', 'failed')],
+                                                      [('voice_primary', 'succeeded')]))
+            if same_phase and not completed_voice_attempt:
                 raise ModelError("invocation_already_dispatched")
             if phase == "cloud":
                 usage = self._cloud_usage(s)
@@ -478,6 +482,10 @@ class ModelRouter:
             instruction += ("根据本轮焦点与表达选择回应。prior_owner_statement 是用户在另一段对话的有日期原话，"
                             "分清发言者与被描述的人：原话中提到别人的喜好或经历，回答时保留原话中的人物。"
                             "仅在与当前问题有关时自然引用；不能据此推断事情后来完成或如今仍然如此。chat_reflection 是来源支持的待核对观察，可用于回答相关问题。")
+        if context.get("live_audio"):
+            instruction += "这是语音通话。先说重点，日常问答和闲聊通常一两句。用户明确要详情或必要步骤时可以展开。"
+        if any(entry["kind"] == "call_followup" for entry in context["entries"]):
+            instruction += "call_followup 是你刚刚在通话中问过的一句话。若用户在回答它，就接着这个进展聊。若用户换了话题，跟随用户的新话题。"
         if "assistant_expression" in context:
             instruction += (
                 "assistant_expression 是 Fairy 的本机表达资料。结合当前话题、对方的感受与说话方式自然回应。"
@@ -508,7 +516,7 @@ class ModelRouter:
         for entry in context["entries"]:
             if entry["kind"] == "recent_dialogue":
                 dialogue.append(entry)
-            elif entry.get("recall_mode") == "source_lookup" or entry["kind"] in ("active_goal", "prior_owner_statement"):
+            elif entry.get("recall_mode") == "source_lookup" or entry["kind"] in ("active_goal", "prior_owner_statement", "call_followup"):
                 priority.append(entry)
             else:
                 background.append(entry)
@@ -570,11 +578,11 @@ class ModelRouter:
             messages[-1]["images"] = [attachment["image"]]
         return messages, omitted
 
-    async def local(self, turn_id, text, context, conf, snapshot, preview=None):
+    async def local(self, turn_id, text, context, conf, snapshot, preview=None, *, reason="primary"):
         if not conf["ollama_model"]:
             raise ModelError("model_not_configured")
         messages, omitted = self.local_messages(text, context, conf)
-        invocation = self.reserve(turn_id, "local", conf, snapshot, "primary")
+        invocation = self.reserve(turn_id, "local", conf, snapshot, reason)
         try:
             url = conf["ollama_base_url"] + "/api/chat"
             timeout = conf["local_timeout_seconds"]
@@ -827,6 +835,14 @@ class ModelRouter:
 
     async def answer(self, turn, text, routing, context, snapshot, preview=None):
         attachment = context.get("attachment")
+        live_audio = context.get("live_audio", False)
+        grounded = None if attachment else ground_personal_answer(context)
+        if live_audio and grounded:
+            return Result(reply=grounded["reply"], route={
+                "provider": "memory", "model": "confirmed_facts", "cloud_used": False,
+                "answer_basis": grounded["basis"], "question_subject": context["query_subject"],
+                "used_memory_ids": grounded["memory_ids"],
+            })
         file_fallback = None
         if attachment:
             # Private file content and related questions stay with the local route.
@@ -845,6 +861,7 @@ class ModelRouter:
         classifier = "keywords"
         if (
             task == "chat"
+            and not live_audio
             and conf.get("smart_task_routing", True)
             and any(
                 route.get("local") not in (None, "default")
@@ -873,14 +890,34 @@ class ModelRouter:
             }
         )
         reason = None
-        grounded = None if attachment else ground_personal_answer(context)
         try:
             # Sources that might be revised or invalidated must pass final snapshot validation
             # before any of their contents are displayed on a device.
             can_preview = preview and not grounded and not attachment and routing == "local_only" and not context["entries"]
-            answer, omitted, invocation = await self.local(
-                turn["id"], text, context, conf, snapshot, **({"preview": preview} if can_preview else {})
-            )
+            call_model = os.getenv("FAIRY_CALL_MODEL", "").strip() if live_audio else ""
+            if (call_model and call_model != conf["ollama_model"] and task == "chat" and not attachment
+                    and context.get("source_check") is None
+                    and not any(word in text for word in ("仔细", "详细", "深入", "分析"))):
+                call_conf = {**conf, "ollama_model": call_model,
+                             "local_timeout_seconds": min(8, conf["local_timeout_seconds"]),
+                             "local_max_output_tokens": min(384, conf["local_max_output_tokens"])}
+                try:
+                    fast_answer = await self.local(turn["id"], text, context, call_conf, snapshot,
+                                                   reason="voice_primary")
+                except ModelError as exc:
+                    if exc.code not in ("local_unavailable", "invalid_response"):
+                        raise
+                    fast_answer = None
+                if fast_answer and fast_answer[0].outcome != "needs_cloud":
+                    answer, omitted, invocation = fast_answer
+                    result.route.update(model=call_model, local_profile="voice_call")
+                else:
+                    answer, omitted, invocation = await self.local(turn["id"], text, context, conf, snapshot,
+                                                                   reason="voice_fallback")
+            else:
+                answer, omitted, invocation = await self.local(
+                    turn["id"], text, context, conf, snapshot, **({"preview": preview} if can_preview else {})
+                )
             result.reply = answer.reply
             if attachment and attachment.get("format") == "document" and attachment["name"] not in result.reply:
                 result.reply += f"\n\n参考附件：《{attachment['name']}》"

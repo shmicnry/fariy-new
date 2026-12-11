@@ -1,19 +1,5 @@
 """Pet mood derives from persisted signals; appearance config is validated and survives full PUT."""
 
-import pytest
-from fastapi.testclient import TestClient
-
-from fairy.app import create_app
-from tests.db import postgres_url
-
-
-@pytest.fixture
-def env(tmp_path):
-    app = create_app(postgres_url(tmp_path), token="owner")
-    client = TestClient(app)
-    client.headers["Authorization"] = "Bearer owner"
-    return app, client
-
 
 def configure(client, **overrides):
     payload = {
@@ -52,8 +38,8 @@ def accept_topic_goal(client):
     return accepted.json()["goal"]
 
 
-def test_appearance_config_validation(env):
-    _, client = env
+def test_appearance_config_validation(owner_app):
+    _, client = owner_app
     for overrides in (
         {"pet_skin": "catgirl"},
         {"pet_skin": "live2d"},
@@ -67,8 +53,8 @@ def test_appearance_config_validation(env):
         assert response.status_code == 422, (overrides, response.text)
 
 
-def test_default_state_is_calm_with_builtin_appearance(env):
-    _, client = env
+def test_default_state_is_calm_with_builtin_appearance(owner_app):
+    _, client = owner_app
     state = pet_state(client)
     assert state["mood"] == "calm"
     assert state["label"] == "平静待机"
@@ -82,8 +68,8 @@ def test_default_state_is_calm_with_builtin_appearance(env):
     }
 
 
-def test_pending_approval_drives_waiting_then_resolves(env):
-    _, client = env
+def test_pending_approval_drives_waiting_then_resolves(owner_app):
+    _, client = owner_app
     proposed = client.post(
         "/v2/approvals",
         json={"title": "保存笔记", "text": "用户喜欢温水。"},
@@ -112,8 +98,8 @@ def test_pending_approval_drives_waiting_then_resolves(env):
     assert state["signals"]["pending_approvals"] == 0
 
 
-def test_goal_lifecycle_drives_busy_then_fulfilled(env):
-    _, client = env
+def test_goal_lifecycle_drives_busy_then_fulfilled(owner_app):
+    _, client = owner_app
     configure(client)
     goal = accept_topic_goal(client)
     assert goal["status"] == "planned"
@@ -139,8 +125,8 @@ def test_goal_lifecycle_drives_busy_then_fulfilled(env):
     assert state["signals"]["active_goals"] == 0
 
 
-def test_exhausted_budget_drives_resting(env):
-    _, client = env
+def test_exhausted_budget_drives_resting(owner_app):
+    _, client = owner_app
     configure(client, autonomy_daily_minutes=20)
     accept_topic_goal(client)
     state = pet_state(client)
@@ -149,8 +135,8 @@ def test_exhausted_budget_drives_resting(env):
     assert "预算" in state["reasons"][0]
 
 
-def test_full_config_put_preserves_topics_and_appearance(env):
-    _, client = env
+def test_full_config_put_preserves_topics_and_appearance(owner_app):
+    _, client = owner_app
     configure(
         client,
         pet_enabled=True,

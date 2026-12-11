@@ -159,6 +159,10 @@ class VoiceService:
                 self._chat_greeting = (text, encode(self.speak(text)))
             return self._chat_greeting[1]
 
+    def warm_up(self):
+        if self._ready():
+            self.speak("你好。")
+
     def speak(self, text):
         if self._configured():
             return self._fairy_speech(text)

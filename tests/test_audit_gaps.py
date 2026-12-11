@@ -3,7 +3,6 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 from fairy.app import create_app
-from fairy.learning import LearningService
 from fairy.knowledge import KnowledgeService
 from fairy.worker import tick
 from tests.db import postgres_url

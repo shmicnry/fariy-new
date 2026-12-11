@@ -138,7 +138,7 @@ try {
   if (!/温水|溫水/.test(trA.msg.text)) throw new Error(`transcript missing 温水: ${trA.msg.text}`);
   const replyA = await c.wait((m) => m.type === "reply", 120000, mark, "reply A");
   if (!replyA.msg.text) throw new Error("empty reply A");
-  const idleA = await c.wait((m) => m.type === "state" && m.state === "idle", 120000, replyA.index, "idle after A");
+  await c.wait((m) => m.type === "state" && m.state === "idle", 120000, replyA.index, "idle after A");
   const itemA = c.items.get(replyA.msg.turn_id);
   if (!itemA || !itemA.chunks.length) throw new Error("no speech chunks for A");
   if (!itemA.chunks.some((s) => s.audio_base64 && s.sample_rate === 22050)) throw new Error("no local TTS audio for A");

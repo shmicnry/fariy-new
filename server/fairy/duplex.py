@@ -16,21 +16,40 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import math
 import sys
+import time
 import wave
 from array import array
 from collections import deque
 from uuid import uuid4
 
-from fastapi import HTTPException
+from fastapi import HTTPException, WebSocket
+from pydantic import ValidationError
 
+from . import initiative
+from .call_intents import call_fact, call_intent
+from .chat_voice import compact_voice
+from .device_location import DeviceLocation, location_answer
 from .service import fail
 from .store import now, view
 from .speech_text import bounded_phrases, split_sentences, spoken_answer
 from .voice import TranscriptionInput
 
 FRAME_BYTES = 640  # 20ms of PCM16LE mono @16kHz
+LOG = logging.getLogger("uvicorn.error")
+CALL_FOLLOWUP_IDLE_SECONDS = 18
+
+
+def valid_camera_jpeg(image):
+    if not isinstance(image, str) or not 0 < len(image) <= 400_000:
+        return False
+    try:
+        raw = base64.b64decode(image, validate=True)
+    except ValueError:
+        return False
+    return raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9")
 
 
 class EnergyVad:
@@ -100,13 +119,15 @@ def wav_wrap(pcm: bytes, rate: int = 16000) -> bytes:
 class DuplexSession:
     """One WebSocket conversation: VAD -> ASR -> turn -> chunked TTS playback."""
 
-    def __init__(self, ws, runtime: "DuplexRuntime", session_id: str, turn_options=None) -> None:
+    def __init__(self, ws, runtime: "DuplexRuntime", session_id: str, turn_options=None, *,
+                 client_speech=False, segmented_audio=False, camera_timeout=4, device_location=False) -> None:
         self.ws = ws
         self.runtime = runtime
         self.session_id = session_id
         self.turn_options = turn_options or {}
         self.state = "idle"
         self.closed = False
+        self.ending = False
         self.vad = EnergyVad()
         self.preroll: deque[bytes] = deque(maxlen=4)
         self.utterance = bytearray()
@@ -114,7 +135,18 @@ class DuplexSession:
         self.playback: dict | None = None
         self.speech_lock = asyncio.Lock()
         self.camera_enabled = False
+        self.call_only = self.turn_options.get("call_only", False)
+        self.client_speech = client_speech and not self.call_only
+        self.segmented_audio = segmented_audio and self.call_only
+        self.camera_timeout = camera_timeout
         self.frame_request = None
+        self.location_enabled = device_location
+        self.location_request = None
+        self.call_followup_task: asyncio.Task | None = None
+        self.heard_call_followup: str | None = None
+        self.last_call_activity = time.monotonic()
+        self.last_call_audio = None
+        self.call_followups_paused = False
 
     async def send(self, payload: dict) -> None:
         if self.closed:
@@ -122,8 +154,7 @@ class DuplexSession:
         try:
             await self.ws.send_json(payload)
         except Exception:
-            self.closed = True
-            self._stop_playback()
+            self.close()
 
     async def _set_state(self, state: str) -> None:
         self.state = state
@@ -138,16 +169,23 @@ class DuplexSession:
         return None
 
     async def handle_audio(self, pcm: bytes) -> None:
+        if self.ending:
+            return
         if len(pcm) > 65536:
             await self.send({"type": "error", "detail": "audio_chunk_too_large"})
             return
         events = self.vad.push(pcm)
+        if self.call_only and pcm:
+            self.last_call_audio = time.monotonic()
         started = any(e["event"] == "speech_start" for e in events)
         ended = [e for e in events if e["event"] in ("speech_end", "speech_discarded")]
         if started:
-            if self.state == "thinking" and self.turn_task and not self.turn_task.done():
-                self.turn_task.cancel()
-            if self.state in ("idle", "thinking"):
+            self.last_call_activity = time.monotonic()
+            if (self.playback and self.playback["kind"] == "initiative"
+                    and self.segmented_audio and not self.playback["started"]):
+                if item := self._stop_playback():
+                    await self.send(item)
+            if self.state == "idle":
                 await self._set_state("listening")
             self.utterance = bytearray(b"".join(self.preroll))
             self.preroll.clear()
@@ -157,7 +195,7 @@ class DuplexSession:
             self.preroll.append(pcm)
         for event in events:
             await self.send({"type": "vad", **event})
-        if self.state == "speaking" and (
+        if self.state == "speaking" and (not self.segmented_audio or (self.playback or {}).get("started")) and (
             (self.vad.in_speech and self.vad.voiced_ms >= 500)
             or any(e["event"] == "speech_end" and e.get("voiced_ms", 0) >= 500 for e in ended)
         ):
@@ -176,12 +214,16 @@ class DuplexSession:
             await self.send({"type": "backchannel", "duration_ms": event["duration_ms"]})
             return
         if event["event"] == "speech_discarded":
-            await self._set_state("idle")
+            if self.state == "listening":
+                await self._set_state("idle")
             return
+        if self.turn_task and not self.turn_task.done():
+            self.turn_task.cancel()
         self.turn_task = asyncio.create_task(self._process(audio))
 
     async def _process(self, audio: bytes) -> None:
         await self._set_state("thinking")
+        started = time.monotonic()
         try:
             result = await asyncio.to_thread(
                 self.runtime.voice.transcribe,
@@ -192,18 +234,26 @@ class DuplexSession:
                 ),
             )
         except HTTPException as exc:
+            if self.call_only:
+                LOG.info("Mobile call ASR returned HTTP %d", exc.status_code)
             await self.send({"type": "asr_error", "detail": str(exc.detail)})
             await self._set_state("idle")
             return
         except Exception:
+            if self.call_only:
+                LOG.info("Mobile call ASR failed")
             await self.send({"type": "asr_error", "detail": "local_asr_failed"})
             await self._set_state("idle")
             return
         text = (result.get("text") or "").strip()
+        if self.call_only:
+            LOG.info("Mobile call ASR %s in %.2fs", "completed" if text else "empty", time.monotonic() - started)
         if not text:
+            await self.send({"type": "asr_error", "detail": "empty_transcript"})
             await self._set_state("idle")
             return
-        await self.send({"type": "transcript", "text": text})
+        if not self.call_only:
+            await self.send({"type": "transcript", "text": text})
         self._start_turn(text, channel="audio")
 
     def _start_turn(self, text: str, channel: str = "text") -> None:
@@ -213,26 +263,53 @@ class DuplexSession:
         self.turn_task = asyncio.create_task(self._turn_body(text, channel))
 
     async def _turn_body(self, text: str, channel: str) -> None:
+        intent = call_intent(text) if self.call_only else None
+        if intent == "hang_up":
+            await self._hang_up()
+            return
         await self._set_state("thinking")
+        started = time.monotonic()
         try:
             options = dict(self.turn_options, perception_channel=channel)
-            if self.camera_enabled:
+            followup_id = self.heard_call_followup
+            if followup_id:
+                options["call_followup_id"] = followup_id
+                self.heard_call_followup = None
+            if self.call_only and initiative.pauses_call_followup(text):
+                self.call_followups_paused = True
+            if self.camera_enabled and intent is None:
                 request_id = uuid4().hex
                 frame = asyncio.get_running_loop().create_future()
                 self.frame_request = (request_id, frame)
+                frame_started = time.monotonic()
                 try:
                     await self.send({"type": "request_frame", "id": request_id})
-                    image = await asyncio.wait_for(frame, 4)
+                    image = await asyncio.wait_for(frame, self.camera_timeout)
                     if not image:
+                        if self.call_only:
+                            LOG.info("Mobile call camera did not provide a JPEG")
                         raise HTTPException(422, "camera_frame_unavailable")
+                    if self.call_only:
+                        LOG.info("Mobile call camera frame accepted in %.2fs", time.monotonic() - frame_started)
                     options["camera_image"] = image
                 except TimeoutError:
+                    if self.call_only:
+                        LOG.info("Mobile call camera frame timed out after %.1fs", self.camera_timeout)
                     raise HTTPException(408, "camera_frame_unavailable")
                 finally:
                     if self.frame_request and self.frame_request[0] == request_id:
                         self.frame_request = None
-            async with self.runtime.turn_gate:
-                result = await self.runtime.run_turn(text, "duplex-" + uuid4().hex, **options)
+            queue_seconds = 0.0
+            if intent:
+                reply = await self._phone_position(text) if intent == "phone_position" else call_fact(
+                    intent, self.turn_options.get("timezone_name"))
+                result = {"id": "call-" + uuid4().hex, "reply": reply, "model_route": {"provider": intent}}
+                followup_id = None
+            else:
+                queued_at = time.monotonic()
+                async with self.runtime.turn_gate:
+                    queue_seconds = time.monotonic() - queued_at
+                    result = await self.runtime.run_turn(text, "duplex-" + uuid4().hex, **options)
         except asyncio.CancelledError:
             raise
         except HTTPException as exc:
@@ -247,15 +324,68 @@ class DuplexSession:
             await self.send({"type": "error", "detail": str(result.get("error") or "model_failed")})
             await self._set_state("idle")
             return
+        if followup_id:
+            try:
+                initiative.record_call_followup_answer(self.runtime.db, followup_id, result["id"])
+            except Exception:
+                LOG.exception("Could not save the answer to a call follow-up")
         reply = result.get("reply") or ""
-        await self.send({"type": "reply", "text": reply, "turn_id": result["id"], "route": result.get("model_route")})
+        if self.call_only:
+            route = result.get("model_route") or {}
+            LOG.info("Mobile call answer generated in %.2fs (queue=%.2fs provider=%s model=%s)",
+                     time.monotonic() - started, queue_seconds, route.get("provider", "local"), route.get("model", "-"))
+        if not self.call_only:
+            await self.send({"type": "reply", "text": reply, "turn_id": result["id"], "route": result.get("model_route")})
         async with self.speech_lock:
             if self.closed:
                 return
-            await self._set_state("speaking")
+            if not self.segmented_audio:
+                await self._set_state("speaking")
             await self.speak(result["id"], reply, kind="reply")
-            if self.state == "speaking":
+            self.last_call_activity = time.monotonic()
+            if self.state in ("thinking", "speaking"):
                 await self._set_state("idle")
+
+    async def _phone_position(self, text):
+        if not self.location_enabled:
+            return "这个版本的 App 还无法在通话中传定位，你可以在聊天里用位置功能。"
+        request_id = uuid4().hex
+        result = asyncio.get_running_loop().create_future()
+        self.location_request = (request_id, result)
+        try:
+            await self.send({"type": "request_location", "id": request_id})
+            try:
+                fix = await asyncio.wait_for(result, timeout=33)
+            except TimeoutError:
+                LOG.info("Mobile call received no phone location response before timeout")
+                fix = DeviceLocation(purpose="position", status="unavailable")
+        finally:
+            if self.location_request and self.location_request[0] == request_id:
+                self.location_request = None
+        reply, _ = await location_answer(fix, text, None)
+        if fix.status in ("precise", "approximate") and "过期" not in reply and (fix.address or fix.city):
+            place = (fix.address if fix.status == "precise" else None) or fix.city
+            if place and not any(word in text for word in ("经纬度", "經緯度")):
+                return f"你现在{'大约' if fix.status == 'approximate' else ''}在{place}。"
+        return reply
+
+    async def _hang_up(self):
+        self.ending = True
+        self.call_followups_paused = True
+        if item := self._stop_playback():
+            await self.send(item)
+        await self._set_state("ending")
+        try:
+            async with asyncio.timeout(12):
+                async with self.speech_lock:
+                    await self.speak("farewell-" + uuid4().hex, "好，再见。", kind="farewell")
+        except TimeoutError:
+            pass
+        if not self.closed:
+            await self.send({"type": "call_ended", "reason": "user_hangup"})
+            self.close()
+            if isinstance(self.ws, WebSocket):
+                await self.ws.close(code=1000)
 
     async def speak(self, item_id: str, text: str, kind: str) -> str:
         text = spoken_answer(text)
@@ -270,6 +400,7 @@ class DuplexSession:
             "total": len(chunks),
             "acknowledged": set(),
             "text_only": set(),
+            "started": False,
             "playback_failed": False,
             "stopped": False,
             "done": asyncio.Event(),
@@ -279,23 +410,40 @@ class DuplexSession:
             if not chunks:
                 pb["done"].set()
             for seq, chunk in enumerate(chunks):
-                if pb["stopped"]:
+                if pb["stopped"] or (kind == "initiative" and (
+                        self.vad.in_speech or not initiative.call_followup_playable(self.runtime.db, item_id))):
+                    pb["stopped"] = True
                     break
-                try:
-                    audio = await asyncio.to_thread(self.runtime.voice.speak, chunk)
-                    audio_b64 = base64.b64encode(audio).decode()
-                except Exception:
-                    audio_b64 = None  # text-only fallback keeps non-mac hosts usable
-                if pb["stopped"]:
+                audio_b64 = None
+                if not self.client_speech:
+                    try:
+                        audio = await asyncio.to_thread(self._synthesize, chunk)
+                        audio_b64 = base64.b64encode(audio).decode()
+                    except Exception:
+                        pass  # Legacy clients can still display the text.
+                if pb["stopped"] or (kind == "initiative" and (
+                        self.vad.in_speech or not initiative.call_followup_playable(self.runtime.db, item_id))):
+                    pb["stopped"] = True
                     break
-                if not audio_b64:
+                if not audio_b64 and not self.client_speech:
                     pb["text_only"].add(seq)
+                part_size = 3072
+                fragment_count = (len(audio_b64) + part_size - 1) // part_size if self.segmented_audio and audio_b64 else 0
                 await self.send({
                     "type": "speech", "item_id": item_id, "playback_id": pb["playback_id"], "kind": kind,
-                    "seq": seq, "total": len(chunks), "text": chunk,
-                    "audio_base64": audio_b64, "sample_rate": 22050,
+                    "seq": seq, "total": len(chunks), "text": "" if self.call_only else chunk,
+                    "audio_base64": None if fragment_count else audio_b64,
+                    "audio_parts": fragment_count, "sample_rate": 22050,
                     "final": seq == len(chunks) - 1,
                 })
+                for index in range(fragment_count):
+                    if self.closed or pb["stopped"]:
+                        break
+                    offset = index * part_size
+                    await self.send({"type": "speech_audio", "playback_id": pb["playback_id"], "seq": seq,
+                                     "index": index, "audio": audio_b64[offset:offset + part_size]})
+                if self.call_only and audio_b64 and not self.closed and not pb["stopped"]:
+                    LOG.info("Mobile call audio sent (part count=%d)", fragment_count or 1)
             if not pb["stopped"]:
                 try:
                     await asyncio.wait_for(pb["done"].wait(), timeout=180)
@@ -310,6 +458,47 @@ class DuplexSession:
             if self.playback is pb:
                 self.playback = None
 
+    async def watch_call_followups(self) -> None:
+        topic = self.turn_options["session_id"]
+        next_check = self.last_call_activity
+        while not self.closed and not self.call_followups_paused:
+            await asyncio.sleep(0.5)
+            current = time.monotonic()
+            if (current < next_check or current - self.last_call_activity < CALL_FOLLOWUP_IDLE_SECONDS
+                    or self.last_call_audio is None or current - self.last_call_audio > 5
+                    or not self.can_deliver()):
+                continue
+            next_check = current + 20
+            try:
+                item = initiative.reserve_call_followup(self.runtime.db, topic)
+            except Exception:
+                LOG.exception("Could not select an in-call follow-up")
+                continue
+            if not item:
+                continue
+            outcome = None
+            try:
+                async with self.speech_lock:
+                    if not self.closed and not self.vad.in_speech and self.state == "idle":
+                        if not self.segmented_audio:
+                            await self._set_state("speaking")
+                        outcome = await self.speak(item["id"], item["question"], kind="initiative")
+                        if self.state == "speaking":
+                            await self._set_state("idle")
+            finally:
+                if initiative.finish_call_followup(self.runtime.db, item["id"], outcome == "played"):
+                    self.heard_call_followup = item["id"]
+            return
+
+    def _synthesize(self, text: str) -> bytes:
+        started = time.monotonic()
+        audio = self.runtime.voice.speak(text)
+        if not self.call_only:
+            return audio
+        compact = compact_voice(audio)[1]
+        LOG.info("Mobile call audio generated in %.2fs (%d bytes)", time.monotonic() - started, len(compact))
+        return compact
+
     def ack(self, item_id: str, seq: int, played: bool, playback_id: str | None = None, outcome=None) -> None:
         pb = self.playback
         if not pb or pb["item_id"] != item_id:
@@ -321,6 +510,8 @@ class DuplexSession:
         displayed = outcome == "displayed" and seq in pb["text_only"]
         if pb["stopped"]:
             return
+        if self.call_only:
+            LOG.info("Mobile call playback %s", "played" if played else "failed" if outcome == "failed" else "stopped")
         if outcome == "failed" or (not played and not displayed):
             pb["playback_failed"] = outcome == "failed"
             pb["stopped"] = True
@@ -364,17 +555,27 @@ class DuplexSession:
                 future = self.frame_request[1]
                 if not future.done():
                     image = msg.get("jpeg")
-                    raw = b""
-                    if isinstance(image, str) and 0 < len(image) <= 400_000:
-                        try:
-                            raw = base64.b64decode(image, validate=True)
-                        except ValueError:
-                            pass
-                    future.set_result(image if raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9") else None)
+                    future.set_result(image if valid_camera_jpeg(image) else None)
+        elif kind == "device_location":
+            if self.location_request and msg.get("id") == self.location_request[0]:
+                future = self.location_request[1]
+                try:
+                    fix = DeviceLocation.model_validate(msg.get("location"))
+                except ValidationError:
+                    return
+                if not future.done() and fix.purpose == "position":
+                    LOG.info("Mobile call phone location result: %s", fix.status)
+                    future.set_result(fix)
         elif kind == "interrupt":
             await self.interrupt()
         elif kind == "playback_ack":
             self.ack(msg.get("item_id"), msg.get("seq"), msg.get("played"), msg.get("playback_id"), msg.get("outcome"))
+        elif kind == "playback_started" and self.segmented_audio:
+            if (pb := self.playback) and pb["playback_id"] == msg.get("playback_id") and not pb["stopped"]:
+                pb["started"] = True
+                LOG.info("Mobile call playback started")
+                if not self.ending:
+                    await self._set_state("speaking")
         elif kind == "delegate":
             text = str(msg.get("text") or "").strip()[:16000]
             if not text:
@@ -399,8 +600,10 @@ class DuplexSession:
 
     def close(self) -> None:
         self.closed = True
-        if self.turn_task and not self.turn_task.done():
+        if self.turn_task and self.turn_task is not asyncio.current_task() and not self.turn_task.done():
             self.turn_task.cancel()
+        if self.call_followup_task and not self.call_followup_task.done():
+            self.call_followup_task.cancel()
         self._stop_playback()
         self.runtime.sessions.discard(self)
 
@@ -562,6 +765,8 @@ class DuplexRuntime:
             await asyncio.sleep(self.poll_interval)
 
     def adopt_completed(self, session: DuplexSession) -> None:
+        if session.call_only and session.turn_options.get("owner_chat") and session.call_followup_task is None:
+            session.call_followup_task = asyncio.create_task(session.watch_call_followups())
         for work in self.service.list("duplex_work"):
             if work.get("state") == "COMPLETED" and work["id"] not in self.works:
                 self.works[work["id"]] = asyncio.create_task(self._deliver_guarded(work["id"]))

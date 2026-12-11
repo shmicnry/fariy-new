@@ -6,6 +6,22 @@ from typing import Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
+CURRENT_POSITION = re.compile(
+    r"(?:(?:你)?(?:知不知道|知道|能告诉我|可以告诉我)|麻烦告诉我|请告诉我)?"
+    r"(?:现在|目前|当前|此刻)?我(?:现在|目前|当前|此刻|具体|到底)*"
+    r"在(?:哪(?:个城市|个地方|个区|里|儿)?|什么(?:城市|地方|位置))(?:吗|呢|吧)?"
+    r"|(?:请|帮我)?(?:获取|查询|查一下|告诉我)?我(?:的)?(?:当前|现在|具体|实时|精确)*"
+    r"(?:定位|位置|经纬度|地址)(?:在?哪(?:里|儿)?)?(?:吗|呢|吧)?"
+    r"|(?:你能|你可以|能不能|可不可以)(?:获取|查看|查到)我(?:的)?(?:当前|现在|具体|精确)*"
+    r"(?:定位|位置|经纬度)(?:吗|呢)?"
+)
+
+
+def asks_current_position(text):
+    clean = re.sub(r"\s+", "", text).strip("。！？?!，,.")
+    return CURRENT_POSITION.fullmatch(clean) is not None
+
+
 class DeviceLocation(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     purpose: Literal["position", "weather"]

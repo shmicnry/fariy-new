@@ -27,7 +27,8 @@ def install_message_projection(connection):
             coalesce((p->'favorite_roles') @> jsonb_build_array(m.role), false) AS favorite
         FROM (SELECT id, created_at, payload::jsonb AS p FROM records
               WHERE scope = 'owner' AND kind = 'turn'
-              AND status NOT IN ('deleted','invalidated')) t
+              AND status NOT IN ('deleted','invalidated')
+              AND payload::jsonb->>'call_only' IS DISTINCT FROM 'true') t
         CROSS JOIN LATERAL (VALUES
             ('user', coalesce(p->>'media_type','text'), p->>'text',
              p->>'media_ref', p->>'asr_text', created_at),
@@ -114,6 +115,17 @@ TURN_DETAILS = """
     r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
     CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{model_route,voice_error}' END AS voice_error,
     r.payload::jsonb->'reminder'->>'state' AS reminder_state,
+    CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,wake_up}' = 'true'
+              AND r.payload::jsonb#>>'{reminder,state}' IN ('created','rescheduled')
+              AND EXISTS (SELECT 1 FROM records alarm
+                          WHERE alarm.id = r.payload::jsonb#>>'{reminder,card_id}'
+                            AND alarm.scope='owner' AND alarm.kind='card' AND alarm.status='active'
+                            AND alarm.payload::jsonb->>'remind_at' = r.payload::jsonb#>>'{reminder,remind_at}')
+         THEN jsonb_build_object('state', r.payload::jsonb#>>'{reminder,state}',
+             'card_id', r.payload::jsonb#>>'{reminder,card_id}',
+             'title', r.payload::jsonb#>>'{reminder,title}',
+             'remind_at', r.payload::jsonb#>>'{reminder,remind_at}', 'wake_up', true)
+         END AS wake_reminder,
     CASE WHEN coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
          THEN r.payload::jsonb->'reminder'->'options' END AS reminder_options,
     (r.status IN ('failed','interrupted') AND r.payload::jsonb->>'routing'='local_only'
@@ -411,6 +423,7 @@ class ConversationMessage(BaseModel):
     turn_error: str | None
     voice_error: str | None
     reminder_state: str | None
+    wake_reminder: dict | None
     reminder_options: list[str] | None
     retryable: bool | None
     position: int = Field(description="Zero-based chronological position within this page.")

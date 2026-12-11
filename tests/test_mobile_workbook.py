@@ -188,7 +188,7 @@ def test_ordinary_prompt_omits_private_attachment_answer(tmp_path):
     assert "191" in json.dumps(related, ensure_ascii=False)
 
 
-def test_continuous_followups_through_turn_api_keep_original_workbook(tmp_path, monkeypatch):
+def test_continuous_followups_through_turn_api_keep_original_workbook(tmp_path, monkeypatch, record_mobile_call):
     import httpx
 
     root = tmp_path / "files"
@@ -222,6 +222,7 @@ def test_continuous_followups_through_turn_api_keep_original_workbook(tmp_path, 
         assert result["model_route"]["attachment_source_turn_id"] == first["id"]
         context = prompts[-1][1]["content"]
         assert "月度销售" in context and "其他话题材料" not in context
+        record_mobile_call(client, result.get("session_id") or "legacy")
     send("说说登山装备")
     send("为什么？")
     assert "月度销售" not in prompts[-1][1]["content"]

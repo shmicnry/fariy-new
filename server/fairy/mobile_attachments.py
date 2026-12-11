@@ -133,11 +133,12 @@ def turn_attachment(db, root, question, turn, metadata, allow_attachment_history
     expected = None
     with db.sessions() as s:
         if not explicit:
-            # Read one immediate predecessor, even if hidden or failed. Skipping it
-            # could revive an older conversation after the owner changed subjects.
+            # Call summaries have no conversational content. A hidden or failed
+            # message still marks a possible topic change.
             previous = s.execute(sql("""
                 SELECT id,revision,status,payload::jsonb AS data FROM records
                 WHERE scope='owner' AND kind='turn' AND id<>:current AND created_at<=:time
+                  AND status<>'call_summary'
                   AND coalesce(payload::jsonb->>'session_id','legacy')=:session
                 ORDER BY created_at DESC,id DESC LIMIT 1
             """), options).mappings().first()

@@ -160,7 +160,7 @@ def test_five_day_weather_stream_delivers_forecasts_and_saves_reply(tmp_path, mo
         assert upstream_calls == ["geocoding-api.open-meteo.com", "api.open-meteo.com"]
 
 
-def test_weather_followups_reuse_only_the_active_public_forecast(tmp_path, monkeypatch):
+def test_weather_followups_reuse_only_the_active_public_forecast(tmp_path, monkeypatch, record_mobile_call):
     from fairy.weather import CityForecasts
 
     monkeypatch.setenv("FAIRY_SEARXNG_PORT", "8081")
@@ -182,6 +182,7 @@ def test_weather_followups_reuse_only_the_active_public_forecast(tmp_path, monke
             return json.loads(response.text.splitlines()[-1])["turn"]
 
         send("上海今天天气", "forecast")
+        record_mobile_call(c, topic)
         assert "上海 明天" in (send("那明天呢？", "next-day")["reply"] or "")
         assert "合肥 明天" in (send("那合肥呢？", "next-city")["reply"] or "")
         send("明天呢", "other-topic", other)
