@@ -30,6 +30,31 @@ public func tccStatus() -> [String: Any] {
     ]
 }
 
+// Only a foreground setup invocation may ask macOS for consent. The status
+// probe, the worker and all normal actions remain non-interactive.
+public enum PermissionPrompt: String {
+    case accessibility = "request-accessibility"
+    case screenRecording = "request-screen-recording"
+
+    public init?(command: String, isApp: Bool) {
+        guard isApp else { return nil }
+        self.init(rawValue: command)
+    }
+
+    @MainActor
+    public func request() {
+        switch self {
+        case .accessibility:
+            guard !AXIsProcessTrusted() else { return }
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        case .screenRecording:
+            guard !CGPreflightScreenCaptureAccess() else { return }
+            _ = CGRequestScreenCaptureAccess()
+        }
+    }
+}
+
 public func runningApplications() -> [[String: Any]] {
     NSWorkspace.shared.runningApplications
         .filter { $0.activationPolicy != .prohibited }

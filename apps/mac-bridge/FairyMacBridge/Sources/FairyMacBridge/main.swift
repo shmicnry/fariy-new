@@ -6,11 +6,19 @@ import Foundation
 func main() async throws {
     let arguments = CommandLine.arguments
     let command = arguments.count > 1 ? arguments[1] : "status"
+    if arguments.count == 2,
+        let prompt = PermissionPrompt(
+            command: command, isApp: Bundle.main.bundleURL.pathExtension == "app")
+    {
+        prompt.request()
+        try writeJSON(tccStatus())
+        return
+    }
     switch command {
     case "status":
         try writeJSON([
             "bridge": "fairy-mac-bridge",
-            "version": "0.2.1",
+            "version": "0.2.2",
             "home_actions": true,
             "home_window_ocr": true,
             "read_only": false,

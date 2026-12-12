@@ -7,6 +7,17 @@ import PDFKit
 import XCTest
 
 final class BridgeTests: XCTestCase {
+    func testOnlyExplicitAppCommandsCanPromptForAnIndividualPermission() {
+        for command in ["home", "home-idle", "status", "applications", "ax-tree", "ocr", ""] {
+            XCTAssertNil(PermissionPrompt(command: command, isApp: true))
+        }
+        for command in ["request-accessibility", "request-screen-recording"] {
+            XCTAssertNil(PermissionPrompt(command: command, isApp: false))
+        }
+        XCTAssertEqual(PermissionPrompt(command: "request-accessibility", isApp: true), .accessibility)
+        XCTAssertEqual(PermissionPrompt(command: "request-screen-recording", isApp: true), .screenRecording)
+    }
+
     private func temporaryURL(extension pathExtension: String) -> URL {
         URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("fairy-bridge-\(UUID().uuidString)")

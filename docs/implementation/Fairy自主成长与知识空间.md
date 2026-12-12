@@ -2,9 +2,16 @@
 
 ## 在后端 Mac 上授权桌面操作
 
-先确认网页「本机授权 → 权限检测」指向运行服务的 Mac。用该 Mac 的图形登录账号打开「系统设置 → 隐私与安全」，在「辅助功能」中添加并启用 `FairyMacBridge.app`。需要识别游戏或抖音窗口时，在「录屏与系统录音」中也启用它。若应用装在用户的应用程序目录，可在文件选择器按 ⇧⌘G 输入 `~/Applications/`。授权后回网页点「重新检测本机权限」，确认常驻服务看到的两项结果。
+先确认网页「本机授权 → 权限检测」指向运行服务的 Mac。新版显示为 `Fairy Desktop`，旧版显示为 `FairyMacBridge`。用该 Mac 的图形登录账号打开「系统设置 → 隐私与安全」，在「辅助功能」中启用实际部署的应用。需要识别游戏或抖音窗口时，在「录屏与系统录音」中也启用它。授权后回网页点「重新检测本机权限」，确认常驻服务看到的两项结果。
 
-部署时让 API 和 worker 使用同一份签名应用。桥接程序路径应指向 `FairyMacBridge.app/Contents/MacOS/FairyMacBridge`，可使用运行目录中的符号链接或为两个服务设置 `FAIRY_MAC_BRIDGE_EXECUTABLE`。后端解析此路径后通过 macOS 启动服务调用应用。直接运行裸文件时，系统对调用方的权限判断可能不同。重装服务会重新复制桥接文件，需复查指向、签名和授权。迁移到另一台 Mac 后要重新授权并确认居家设置。
+若已安装 0.2.2 或更高版本的签名应用，可在后端 Mac 依次执行下列命令，让应用自己发起授权请求。请先确认第一项再执行第二项。系统决定是否显示弹窗，已有选择时可直接在系统设置中核对。普通状态检查和后台活动都不会发起授权请求。
+
+```sh
+open -n "$HOME/Applications/Fairy Desktop.app" --args request-accessibility
+open -n "$HOME/Applications/Fairy Desktop.app" --args request-screen-recording
+```
+
+部署时让 API 和 worker 使用同一份签名应用。桥接程序路径应指向 `Fairy Desktop.app/Contents/MacOS/FairyMacBridge`，兼容旧版 `FairyMacBridge.app`。可使用运行目录中的符号链接或为两个服务设置 `FAIRY_MAC_BRIDGE_EXECUTABLE`。后端解析此路径后通过 macOS 启动服务调用应用。直接运行裸文件时，系统对调用方的权限判断可能不同。重装服务会重新复制桥接文件，需复查指向、签名和授权。迁移到另一台 Mac 后要重新授权并确认居家设置。
 
 「Fairy 的家 → 立即停止」可暂停居家活动。要撤销系统授权，请在后端 Mac 的同一设置页关闭应用开关。
 

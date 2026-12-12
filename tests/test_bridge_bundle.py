@@ -11,9 +11,9 @@ from fairy.home_desktop import HomeDesktop, desktop_idle
 from fairy.mac_bridge import MacBridge
 
 
-@pytest.fixture
-def bundled(tmp_path, monkeypatch):
-    app = tmp_path / "User Applications" / "FairyMacBridge.app"
+@pytest.fixture(params=["FairyMacBridge.app", "Fairy Desktop.app"])
+def bundled(tmp_path, monkeypatch, request):
+    app = tmp_path / "User Applications" / request.param
     binary = app / "Contents/MacOS/FairyMacBridge"
     binary.parent.mkdir(parents=True)
     binary.touch()
