@@ -18,7 +18,7 @@ func main() async throws {
     case "status":
         try writeJSON([
             "bridge": "fairy-mac-bridge",
-            "version": "0.2.2",
+            "version": "0.2.4",
             "home_actions": true,
             "home_window_ocr": true,
             "read_only": false,

@@ -4,6 +4,12 @@ import ScreenCaptureKit
 
 private let windowUnavailable = BridgeError(errorDescription: "window_ocr_unavailable")
 
+// This helper runs without an AppKit event loop. ScreenCaptureKit assumes
+// a CoreGraphics display connection already exists when it creates a filter.
+func connectWindowServer(_ mainDisplay: () -> CGDirectDisplayID = CGMainDisplayID) throws {
+    guard mainDisplay() != kCGNullDirectDisplay else { throw windowUnavailable }
+}
+
 struct WindowCandidate {
     let id: CGWindowID
     let bundleID: String

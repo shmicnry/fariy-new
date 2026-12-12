@@ -44,6 +44,16 @@ struct HomeRequest: Decodable {
         }
     }
 
+    // NSWorkspace has already verified the active PID, bundle and bundle URL.
+    // Never override a conflicting system-wide answer or a missing permission.
+    func acceptsAppFocus(
+        _ error: AXError, pid: pid_t, owner: pid_t, frontmost: Bool?, main: Bool
+    ) -> Bool {
+        guard error == .cannotComplete, pid > 0, owner == pid else { return false }
+        if let frontmost { return frontmost }
+        return main && (action == "observe" || action == "scan")
+    }
+
     func operation(isGame: Bool = false) throws -> HomeOperation {
         guard !bundleID.isEmpty, control == nil || action == "click" else { throw denied }
         let extensions: [String]
@@ -153,7 +163,11 @@ struct HomeFocus {
                 "AXWindow", "AXWebArea", "AXGroup", "AXScrollArea", "AXImage",
                 "AXList", "AXTable", "AXOutline", "AXStaticText", "AXApplication",
             ]
-            if !safe.contains(role ?? "") && !(request.activity == "read" && role == "AXTextArea") {
+            let boardTile = request.action == "scan" && request.activity == "game"
+                && bundleID == "com.apple.Chess" && role == "AXButton"
+            if !safe.contains(role ?? "") && !boardTile
+                && !(request.activity == "read" && role == "AXTextArea")
+            {
                 throw BridgeError(errorDescription: "unsafe_focus")
             }
         }
@@ -161,14 +175,14 @@ struct HomeFocus {
 }
 
 private func focusedElement(
-    _ root: AXUIElement, _ key: String, windowRead: ((AXError) -> AXUIElement?)? = nil
+    _ root: AXUIElement, _ key: String, corroborate: ((AXError) -> AXUIElement?)? = nil
 ) throws -> AXUIElement {
     var value: CFTypeRef?
     let error = AXUIElementCopyAttributeValue(root, key as CFString, &value)
     guard error == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
         // Only the fixed attribute name and OS code, never window titles or text.
         FileHandle.standardError.write(Data("focus: \(key) \(error.rawValue)\n".utf8))
-        if let fallback = windowRead?(error) { return fallback }
+        if let fallback = corroborate?(error) { return fallback }
         throw mismatch
     }
     return value as! AXUIElement
@@ -248,7 +262,23 @@ private func checkActiveApp(_ request: HomeRequest, pid: pid_t, appURL: URL) thr
         app.bundleURL?.resolvingSymlinksInPath() == appURL.resolvingSymlinksInPath()
     else { throw mismatch }
     if request.action != "open" || request.activity == "douyin" {
-        let front = try focusedElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute)
+        let front = try focusedElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) {
+            error in
+            guard error == .cannotComplete else { return nil }
+            let target = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(target, 0.4)
+            var owner: pid_t = 0
+            guard let window = try? focusedElement(target, kAXFocusedWindowAttribute),
+                AXUIElementGetPid(window, &owner) == .success
+            else { return nil }
+            let frontmost = attribute(target, kAXFrontmostAttribute as CFString) as? Bool
+            let main = attribute(window, kAXMainAttribute as CFString) as? Bool == true
+            guard request.acceptsAppFocus(
+                error, pid: pid, owner: owner, frontmost: frontmost, main: main),
+                app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            else { return nil }
+            return target
+        }
         var activePID: pid_t = 0
         guard AXUIElementGetPid(front, &activePID) == .success, activePID == pid else { throw mismatch }
     }
@@ -331,6 +361,7 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
     let operation = try request.operation(
         isGame: category.hasPrefix("public.app-category.")
             && (category.hasSuffix("-games") || category == "public.app-category.games"))
+    try connectWindowServer()
     if operation != .open || request.activity == "douyin" {
         guard AXIsProcessTrusted() else { throw accessibility }
     }

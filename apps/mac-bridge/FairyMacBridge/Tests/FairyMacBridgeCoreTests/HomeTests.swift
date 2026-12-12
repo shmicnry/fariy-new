@@ -5,6 +5,43 @@ import XCTest
 @testable import FairyMacBridgeCore
 
 final class HomeTests: XCTestCase {
+    func testDisplayConnectionIsInitializedBeforeUsingWindowFilters() throws {
+        var probes = 0
+        try connectWindowServer {
+            probes += 1
+            return 1
+        }
+        XCTAssertEqual(probes, 1)
+        XCTAssertThrowsError(try connectWindowServer { kCGNullDirectDisplay }) { error in
+            XCTAssertEqual(error.localizedDescription, "window_ocr_unavailable")
+        }
+    }
+
+    func testApplicationFocusCanBeCorroboratedWhenSystemWideQueryFails() {
+        let view = HomeRequest(activity: "game", action: "scan", bundleID: "com.apple.Chess")
+        let move = HomeRequest(activity: "game", action: "left", bundleID: "com.apple.Chess")
+        for request in [view, move] {
+            XCTAssertTrue(request.acceptsAppFocus(.cannotComplete, pid: 75, owner: 75, frontmost: true, main: true))
+            XCTAssertFalse(request.acceptsAppFocus(.cannotComplete, pid: 75, owner: 76, frontmost: true, main: true))
+            XCTAssertFalse(request.acceptsAppFocus(.cannotComplete, pid: 75, owner: 75, frontmost: false, main: true))
+            XCTAssertFalse(request.acceptsAppFocus(.apiDisabled, pid: 75, owner: 75, frontmost: true, main: true))
+            XCTAssertFalse(request.acceptsAppFocus(.success, pid: 75, owner: 75, frontmost: true, main: true))
+            XCTAssertFalse(request.acceptsAppFocus(.cannotComplete, pid: 75, owner: 75, frontmost: nil, main: false))
+        }
+        XCTAssertTrue(view.acceptsAppFocus(.cannotComplete, pid: 75, owner: 75, frontmost: nil, main: true))
+        XCTAssertFalse(move.acceptsAppFocus(.cannotComplete, pid: 75, owner: 75, frontmost: nil, main: true))
+    }
+
+    func testChessBoardTileCanBeReadButCannotReceiveKeys() throws {
+        let scan = HomeRequest(activity: "game", action: "scan", bundleID: "com.apple.Chess")
+        var focus = HomeFocus(bundleID: scan.bundleID, pid: 3, role: "AXButton")
+        try focus.validate(scan, expectedPID: 3)
+        let move = HomeRequest(activity: "game", action: "left", bundleID: scan.bundleID)
+        XCTAssertThrowsError(try focus.validate(move, expectedPID: 3))
+        focus.secure = true
+        XCTAssertThrowsError(try focus.validate(scan, expectedPID: 3))
+    }
+
     func testWindowOnlyFocusIsLimitedToPassiveChecksOnVerifiedNativeWindows() {
         for (activity, action, bundle, allowed) in [
             ("game", "observe", "com.apple.Chess", true),
