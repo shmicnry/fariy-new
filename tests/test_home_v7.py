@@ -13,6 +13,41 @@ from fairy.mac_bridge import MacBridge
 from fastapi import HTTPException
 
 
+_WAIT_RACE = "Unable to block on applications (initial call to kevent() failed: No such process)"
+
+
+@pytest.mark.parametrize(
+    "reply,launcher_error,ok",
+    [
+        ('{"idle":true}', _WAIT_RACE, True),
+        ('{"bridge":"fairy-mac-bridge"}', _WAIT_RACE, True),
+        ("", _WAIT_RACE, False),
+        ('{"idle":true', _WAIT_RACE, False),
+        ('{"idle":true}{"idle":false}', _WAIT_RACE, False),
+        ('{"error":"focus_mismatch"}', _WAIT_RACE, False),
+        ('{"idle":true}', "launch failed", False),
+        ("null", _WAIT_RACE, False),
+    ],
+)
+def test_completed_one_shot_app_may_exit_before_open_registers_wait(
+    tmp_path, monkeypatch, reply, launcher_error, ok
+):
+    target = tmp_path / "Fairy Desktop.app/Contents/MacOS/FairyMacBridge"
+    target.parent.mkdir(parents=True)
+    target.touch()
+    calls = []
+
+    def launch(args, **kwargs):
+        calls.append(args)
+        Path(args[args.index("--stdout") + 1]).write_text(reply)
+        return subprocess.CompletedProcess(args, 1, "", launcher_error + "\n")
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    result = bridge_process.run_bridge(target, "status", timeout=3)
+    assert (result.returncode == 0) is ok
+    assert len(calls) == 1
+
+
 def test_messaging_streams_stay_in_memory_and_launch_once(tmp_path, monkeypatch):
     target = tmp_path / "Fairy Desktop.app/Contents/MacOS/FairyMacBridge"
     target.parent.mkdir(parents=True)

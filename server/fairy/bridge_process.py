@@ -128,6 +128,21 @@ def run_private_bridge(
                     write(json.dumps({"permit": stage, "ms": milliseconds}).encode())
 
 
+def _finished_before_wait(result, output):
+    # macOS open -W can lose the race to a short-lived app. The private
+    # stream belongs to this launch alone. Do not launch it again, even
+    # when the response was incomplete. Callers still validate each schema.
+    if result.returncode != 1 or (result.stderr or "").strip() != (
+        "Unable to block on applications (initial call to kevent() failed: No such process)"
+    ):
+        return False
+    try:
+        reply = json.loads(output)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(reply, dict) and bool(reply) and "error" not in reply
+
+
 def run_bridge(
     executable: Path, *args: str, timeout: int, payload: str | None = None
 ) -> subprocess.CompletedProcess:
@@ -162,4 +177,6 @@ def run_bridge(
         output = out.read_text(encoding="utf-8")
         error = err.read_text(encoding="utf-8")
         code = result.returncode or int(not output.strip())
+        if code and _finished_before_wait(result, output):
+            code = 0
         return subprocess.CompletedProcess(command, code, output, error)
