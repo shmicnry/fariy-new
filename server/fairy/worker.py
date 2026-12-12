@@ -361,33 +361,31 @@ def tick(db):
 
 def run_cycle(db, autonomy, state_dir, started_at, cycle, *, check_initiative=True):
     error = None
+    summary = {
+        "model_invocations_recovered": 0,
+        "tick_processed": False,
+        "reminders_dispatched": 0,
+        "autonomy_candidates_created": 0,
+        "autonomy_goals_stopped": 0,
+        "source_refresh_status": None,
+    }
+    # User deadlines have their own transaction and precede background work.
     try:
-        recovered = recover_stale_invocations(db, Service(db))
-        tick_ok = tick(db)
-        reminders = dispatch_due_reminders(db)
-        source_result = refresh_due_source(db, autonomy)
-        stopped = autonomy.enforce_budget()
-        created = autonomy.refresh()
-        summary = {
-            "model_invocations_recovered": len(recovered),
-            "tick_processed": tick_ok,
-            "reminders_dispatched": len(reminders),
-            "autonomy_candidates_created": len(created),
-            "autonomy_goals_stopped": len(stopped),
-            "source_refresh_status": (
-                source_result["status"] if source_result is not None else None
-            ),
-        }
+        summary["reminders_dispatched"] = len(dispatch_due_reminders(db))
     except Exception as exc:
-        summary = {
-            "model_invocations_recovered": 0,
-            "tick_processed": False,
-            "reminders_dispatched": 0,
-            "autonomy_candidates_created": 0,
-            "autonomy_goals_stopped": 0,
-            "source_refresh_status": None,
-        }
-        error = type(exc).__name__
+        error = summary["reminder_error"] = type(exc).__name__
+    try:
+        summary["model_invocations_recovered"] = len(recover_stale_invocations(db, Service(db)))
+        summary["tick_processed"] = tick(db)
+        source_result = refresh_due_source(db, autonomy)
+        if source_result is not None:
+            summary["source_refresh_status"] = source_result["status"]
+        summary["autonomy_goals_stopped"] = len(autonomy.enforce_budget())
+        summary["autonomy_candidates_created"] = len(autonomy.refresh())
+    except Exception as exc:
+        summary["background_error"] = type(exc).__name__
+        error = error or summary["background_error"]
+    if error:
         previous = read_status(state_dir) or {}
         if previous.get("error") != error:
             try:

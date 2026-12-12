@@ -16,6 +16,7 @@ from .service import Service, fail
 from .store import Record, view
 
 
+DELIVERY_WINDOW = timedelta(minutes=30)
 ZONE = ZoneInfo("Asia/Shanghai")
 DEFAULTS = dict(enabled=False, reflection_enabled=True, quiet_start="22:00", quiet_end="08:00",
                 daily_limit=3, weekly_limit=7, snoozed_until=None)
@@ -723,7 +724,7 @@ def deliverable(s, turn_id, *, now=None):
     row = s.get(Record, turn_id)
     if not _locale_allowed(_prefs(s), current) or not _visible_contact(s, row):
         return False
-    if not timedelta(0) <= current - _instant(row.created_at) <= timedelta(minutes=30):
+    if not timedelta(0) <= current - _instant(row.created_at) <= DELIVERY_WINDOW:
         return False
     if _occupied(s, current):
         return False

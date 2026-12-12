@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from . import initiative
 from .store import Record
@@ -71,20 +71,35 @@ def _send(cert, key, destination, packet, notification_id):
     return "retry"
 
 
-def _claim(db, now):
+def _close_if_finished(row, receipts, devices):
+    eligible = [device for device in devices if device.created_at <= row.created_at]
+    if all(receipts.get(device.id, {}).get("finished") for device in eligible):
+        # Completion means no targets remain. APNs acceptance is per device.
+        row.status = "completed" if receipts else "skipped"
+        return True
+    return False
+
+
+def _claim(db, now, *, configured=True):
     with db.tx() as s:
-        devices = _installations(s)
-        if not devices:
+        recent = (now - initiative.DELIVERY_WINDOW).isoformat()
+        pending = (Record.scope == "owner", Record.kind == "initiative_delivery",
+                   Record.status == "queued")
+        s.execute(update(Record).where(*pending, Record.created_at < recent)
+                  .values(status="expired"))
+        if not configured:
             return
-        recent = (now - timedelta(minutes=30)).isoformat()
-        queued = s.scalars(select(Record).where(Record.scope == "owner", Record.kind == "initiative_delivery",
-                            Record.status == "queued", Record.created_at >= recent)
-                            .order_by(Record.created_at.desc()).limit(20)).all()
+        devices = _installations(s)
+        queued = s.scalars(select(Record).where(*pending, Record.created_at >= recent,
+                            Record.created_at <= now.isoformat())
+                            .order_by(Record.created_at, Record.id).limit(20)).all()
         for row in queued:
             data = json.loads(row.payload)
+            receipts = data.setdefault("attempts", {})
+            if _close_if_finished(row, receipts, devices):
+                continue
             if not initiative.deliverable(s, data["turn_id"], now=now):
                 continue
-            receipts = data.setdefault("attempts", {})
             for device in devices:
                 if device.created_at > row.created_at:
                     continue
@@ -101,9 +116,8 @@ def _claim(db, now):
 
 def deliver_pending(db):
     cert, key = os.environ.get("FAIRY_APNS_CERT_FILE"), os.environ.get("FAIRY_APNS_KEY_FILE")
-    if not cert or not Path(cert).is_file():
-        return
-    claim = _claim(db, datetime.now(timezone.utc))
+    configured = bool(cert and Path(cert).is_file())
+    claim = _claim(db, datetime.now(timezone.utc), configured=configured)
     if claim is None:
         return
     rid, did, revision, destination, packet, attempts = claim
@@ -120,4 +134,6 @@ def deliver_pending(db):
             entry = data.get("attempts", {}).get(did, {})
             if entry.get("count") == attempts:
                 entry["finished"] = True
+                entry["result"] = result
+                _close_if_finished(row, data["attempts"], _installations(s))
                 row.payload = json.dumps(data)
