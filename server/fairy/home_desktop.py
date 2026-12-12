@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import plistlib
 import re
 import stat
 import subprocess
 from pathlib import Path
 
+from .bridge_process import run_bridge
 from .document_extract import mac_bridge_helper
 from .home_storage import EXTENSIONS, FairyHome, _media_kind
 from .mac_bridge import MacBridge
@@ -114,14 +114,7 @@ _ERRORS = {
 def desktop_idle() -> bool:
     """Only an affirmative local GUI probe may release an automatic desktop action."""
     try:
-        process = subprocess.run(
-            [str(mac_bridge_helper()), "home-idle"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-            env={"PATH": os.defpath},
-        )
+        process = run_bridge(mac_bridge_helper(), "home-idle", timeout=2)
         if process.returncode or not process.stdout or len(process.stdout) > 128:
             return False
         result = json.loads(process.stdout)
@@ -242,15 +235,11 @@ class HomeDesktop:
         if control:
             request["control"] = control
         try:
-            helper = mac_bridge_helper()
-            process = subprocess.run(
-                [str(helper), "home"],
-                input=json.dumps(request),
-                capture_output=True,
-                text=True,
+            process = run_bridge(
+                mac_bridge_helper(),
+                "home",
+                payload=json.dumps(request),
                 timeout=30 if action == "scan" else 15,
-                check=False,
-                env={"PATH": os.defpath},
             )
         except subprocess.TimeoutExpired:
             fail(504, "mac_home_timeout")

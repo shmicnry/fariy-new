@@ -10,6 +10,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .bridge_process import run_bridge
+from .document_extract import mac_bridge_helper
 from .service import fail
 
 
@@ -56,27 +58,8 @@ class MacBridge:
 
     @staticmethod
     def _helper_status():
-        configured = os.getenv("FAIRY_MAC_BRIDGE_EXECUTABLE", "").strip()
-        default = (
-            Path(__file__).resolve().parents[2]
-            / "apps"
-            / "mac-bridge"
-            / "FairyMacBridge"
-            / ".build"
-            / "release"
-            / "FairyMacBridge"
-        )
-        executable = Path(configured) if configured else default
-        if not executable.is_file():
-            return None
         try:
-            process = subprocess.run(
-                [str(executable), "status"],
-                capture_output=True,
-                text=True,
-                timeout=4,
-                check=False,
-            )
+            process = run_bridge(mac_bridge_helper(), "status", timeout=4)
             if process.returncode != 0:
                 return None
             payload = json.loads(process.stdout)
@@ -360,30 +343,12 @@ class MacBridge:
         helper = self._helper_status()
         if helper is None:
             fail(503, "mac_bridge_helper_unavailable")
-        configured = os.getenv("FAIRY_MAC_BRIDGE_EXECUTABLE", "").strip()
-        executable = (
-            Path(configured)
-            if configured
-            else Path(__file__).resolve().parents[2]
-            / "apps"
-            / "mac-bridge"
-            / "FairyMacBridge"
-            / ".build"
-            / "release"
-            / "FairyMacBridge"
-        )
-        command = [str(executable), "ax-tree"]
+        args = ["ax-tree"]
         if bundle_id:
-            command.append(bundle_id)
+            args.append(bundle_id)
         try:
-            process = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            process = run_bridge(mac_bridge_helper(), *args, timeout=8)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             fail(503, "mac_ax_tree_failed")
         if process.returncode != 0:
             if "accessibility_permission_required" in process.stderr:
