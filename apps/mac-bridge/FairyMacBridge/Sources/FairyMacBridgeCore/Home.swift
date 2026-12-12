@@ -29,6 +29,21 @@ struct HomeRequest: Decodable {
         case appPath = "app_path"
     }
 
+    // A native board can own the key window without a first responder. This
+    // exception never permits posting a key, pressing a button or reading a browser.
+    func allowsWindowRead(_ error: AXError, standard: Bool, sensitive: Bool) -> Bool {
+        guard standard, !sensitive, error == .noValue || error == .attributeUnsupported else {
+            return false
+        }
+        switch (activity, bundleID, action) {
+        case ("game", "com.apple.Chess", "observe"), ("game", "com.apple.Chess", "scan"),
+            ("desktop", "com.apple.calculator", "observe"):
+            return true
+        default:
+            return false
+        }
+    }
+
     func operation(isGame: Bool = false) throws -> HomeOperation {
         guard !bundleID.isEmpty, control == nil || action == "click" else { throw denied }
         let extensions: [String]
@@ -145,10 +160,17 @@ struct HomeFocus {
     }
 }
 
-private func focusedElement(_ root: AXUIElement, _ key: String) throws -> AXUIElement {
-    guard let value = attribute(root, key as CFString),
-        CFGetTypeID(value) == AXUIElementGetTypeID()
-    else { throw mismatch }
+private func focusedElement(
+    _ root: AXUIElement, _ key: String, windowRead: ((AXError) -> AXUIElement?)? = nil
+) throws -> AXUIElement {
+    var value: CFTypeRef?
+    let error = AXUIElementCopyAttributeValue(root, key as CFString, &value)
+    guard error == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        // Only the fixed attribute name and OS code, never window titles or text.
+        FileHandle.standardError.write(Data("focus: \(key) \(error.rawValue)\n".utf8))
+        if let fallback = windowRead?(error) { return fallback }
+        throw mismatch
+    }
     return value as! AXUIElement
 }
 
@@ -172,6 +194,7 @@ private struct WindowContent {
     var button: AXUIElement?
     var webArea: AXUIElement?
     var ambiguousPage = false
+    var sensitive = false
 
     // Read static labels only. Never export editable values, another browser tab,
     // the system-wide tree, or any chat content from a general-purpose app.
@@ -183,6 +206,9 @@ private struct WindowContent {
             let (element, inWebArea) = queue[index]
             index += 1
             let role = textValue(attribute(element, kAXRoleAttribute as CFString))
+            if ["AXSheet", "AXDialog", "AXTextField", "AXTextArea", "AXComboBox"].contains(role) {
+                sensitive = true
+            }
             if ["AXTextField", "AXTextArea", "AXComboBox", "AXToolbar", "AXMenuBar"].contains(role) {
                 continue
             }
@@ -238,7 +264,16 @@ private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> 
     content.inspect(window, request: request)
     // Re-read the focused window, element and document after traversing the tree.
     guard CFEqual(window, try focusedElement(root, kAXFocusedWindowAttribute)) else { throw mismatch }
-    let focused = try focusedElement(root, kAXFocusedUIElementAttribute)
+    let focused = try focusedElement(root, kAXFocusedUIElementAttribute) { error in
+        var owner: pid_t = 0
+        let standard =
+            AXUIElementGetPid(window, &owner) == .success && owner == pid
+            && textValue(attribute(window, kAXRoleAttribute as CFString)) == "AXWindow"
+            && textValue(attribute(window, kAXSubroleAttribute as CFString)) == "AXStandardWindow"
+            && (attribute(window, kAXModalAttribute as CFString) as? Bool) == false
+        return request.allowsWindowRead(error, standard: standard, sensitive: content.sensitive)
+            ? window : nil
+    }
     let role = textValue(attribute(focused, kAXRoleAttribute as CFString))
     let secure =
         textValue(attribute(focused, kAXSubroleAttribute as CFString)) == "AXSecureTextField"

@@ -1,9 +1,30 @@
+import ApplicationServices
 import CoreGraphics
 import XCTest
 
 @testable import FairyMacBridgeCore
 
 final class HomeTests: XCTestCase {
+    func testWindowOnlyFocusIsLimitedToPassiveChecksOnVerifiedNativeWindows() {
+        for (activity, action, bundle, allowed) in [
+            ("game", "observe", "com.apple.Chess", true),
+            ("game", "scan", "com.apple.Chess", true),
+            ("desktop", "observe", "com.apple.calculator", true),
+            ("desktop", "click", "com.apple.calculator", false),
+            ("game", "left", "com.apple.Chess", false),
+            ("game", "scan", "com.example.Game", false),
+            ("douyin", "scan", "com.apple.Safari", false),
+        ] {
+            let request = HomeRequest(activity: activity, action: action, bundleID: bundle)
+            for error in [AXError.noValue, .attributeUnsupported, .cannotComplete, .apiDisabled, .success] {
+                let safe = allowed && [.noValue, .attributeUnsupported].contains(error)
+                XCTAssertEqual(request.allowsWindowRead(error, standard: true, sensitive: false), safe)
+                XCTAssertFalse(request.allowsWindowRead(error, standard: false, sensitive: false))
+                XCTAssertFalse(request.allowsWindowRead(error, standard: true, sensitive: true))
+            }
+        }
+    }
+
     func testActionsBelongToTheIntendedAppAndActivity() throws {
         let next = HomeRequest(activity: "douyin", action: "next", bundleID: "com.apple.Safari")
         XCTAssertEqual(try next.operation(), .key(125))
