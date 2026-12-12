@@ -1,0 +1,157 @@
+.tide-match {
+    container-type: inline-size;
+    margin-block: 14px 22px;
+    color: var(--ink);
+}
+
+.tide-match > strong {
+    display: block;
+    margin-block-end: 10px;
+    font-size: 18px;
+}
+
+.tide-match .tide-alert:empty,
+.tide-match select[hidden] {
+    display: none;
+}
+
+.tide-match .tide-alert { color: var(--danger); }
+.tide-match select { margin-top: 14px; width: min(100%, 28rem); }
+
+.tide-display {
+    display: grid;
+    align-items: center;
+    gap: 14px;
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.tide-field {
+    width: min(100%, 430px);
+    min-width: 0;
+    margin-inline: auto;
+    padding: clamp(8px, 2.4cqi, 16px);
+    border-radius: 22px;
+    background:
+        radial-gradient(ellipse at 100% 0%, #435884 0%, transparent 55%),
+        radial-gradient(ellipse at 0% 110%, #156374 0%, transparent 65%),
+        linear-gradient(154deg, #183556, #0b2442);
+    box-shadow: inset 0 1px 1px #ffffff33, 0 12px 24px -18px #082e55b3;
+}
+
+.tide-legend,
+.tide-legend > span {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+}
+
+.tide-legend {
+    padding: 3px 4px 10px;
+    color: #f1f9ff;
+    font-size: 13px;
+    flex-wrap: wrap;
+    gap: 7px 14px;
+    border-bottom: 1px solid #d8ebff26;
+}
+
+.tide-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.tide-board { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+
+.tide-match .tide-board button.tide-column {
+    display: flex;
+    width: 100%;
+    min-width: 0;
+    flex-direction: column;
+    align-items: center;
+    gap: clamp(4px, 1.4cqi, 9px);
+    padding: 3px 5% 5%;
+    margin: 0;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    box-shadow: none;
+    color: #deefff;
+    opacity: 1;
+    font-variant-numeric: tabular-nums;
+    overflow: clip;
+}
+
+.tide-match .tide-board button.tide-column:disabled { cursor: default; }
+
+.tide-match .tide-board button.tide-column:not(:disabled):is(:hover, :focus-visible) {
+    background: #6cffde30;
+    color: #b3fff4;
+}
+
+.tide-match .tide-board button.tide-column:focus-visible { outline: 2px solid #b3fff4; }
+.tide-index { display: grid; place-items: center; min-height: 26px; }
+.tide-column:enabled .tide-index::after {
+    content: '';
+    border: 4px solid transparent;
+    border-top-color: #89f4e8;
+    border-bottom: 0;
+}
+
+.tide-cell {
+    width: 100%;
+    aspect-ratio: 1;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: #0318318a;
+    box-shadow: inset 0 2px 5px #020f26a8, 0 1px 1px #c0ecff33;
+}
+
+.tide-stone {
+    display: block;
+    position: relative;
+    width: 91%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    box-shadow: inset 0 1px 2px #ffffffb3, inset 0 -3px 4px #001e4436;
+}
+
+.tide-legend .tide-stone { width: 17px; }
+.tide-side-1 { background: radial-gradient(circle at 33% 20%, #d5fffa, #68e5d8 55%, #27bcae); }
+.tide-side-2 { background: radial-gradient(circle at 33% 20%, #fff0c3, #ffba74 54%, #f17e53); }
+.tide-stone::before {
+    content: '';
+    position: absolute;
+    width: 45%;
+    aspect-ratio: 1;
+    inset: 27.5%;
+}
+
+.tide-side-1::before {
+    background: #11736e;
+    clip-path: polygon(50% 0%, 67% 33%, 100% 50%, 67% 67%, 50% 100%, 33% 67%, 0% 50%, 33% 33%);
+}
+
+.tide-side-2::before {
+    border-radius: 50%;
+    background: radial-gradient(circle, transparent 40%, #ac482c 44%);
+}
+
+.tide-latest { outline: 2px dashed #fff; outline-offset: 1px; }
+.tide-winner { outline: 3px solid #fff; box-shadow: 0 0 12px 2px #fff7adcc; z-index: 1; }
+.tide-tools { min-width: 0; }
+.tide-tools p { font-size: 14px; line-height: 1.65; margin-block: 6px 10px; }
+.tide-match .tide-tools button { margin: 0; }
+.tide-stats { min-height: 5em; }
+
+@container (min-width: 640px) {
+    .tide-display {
+        grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+        gap: 24px;
+    }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .tide-drop { animation: tide-drop-in 370ms cubic-bezier(.43, 0, .8, .38) both; }
+    @keyframes tide-drop-in {
+        from { transform: translateY(var(--drop)); }
+        77% { transform: translateY(0); }
+        91% { transform: translateY(-12%); }
+        to { transform: translateY(0); }
+    }
+}

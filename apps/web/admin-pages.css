@@ -317,6 +317,20 @@ main[data-route="cards"] .card-workspace { grid-template-columns:minmax(0,1fr); 
 }
 
 .home-panel, .home-original { overflow-wrap: anywhere; }
+.home-panel .home-day {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 22px;
+    align-items: baseline;
+    margin: 20px 0 12px;
+    padding: 14px 18px;
+    border-radius: 14px;
+    color: var(--ink);
+    background: color-mix(in srgb, #35a69c 10%, transparent);
+    font-variant-numeric: tabular-nums;
+}
+.home-day strong { margin-inline-end: auto; }
+.home-day span { font-size: 14px; }
 .home-original p { white-space: pre-wrap; }
 .home-original .button-row { flex-wrap: wrap; }
 .home-panel .home-grid {

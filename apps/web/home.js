@@ -1,5 +1,9 @@
 import {growthPanel} from './home_growth.js';
 import {spacePanel} from './home_spaces.js';
+import {matchPanel} from './home_match.js';
+import {mediaPanel} from './home_media.js';
+import {feedPanel} from './home_feed.js';
+import {wechatPanel} from './home_wechat.js';
 
 const activities = {
     game: '玩游戏', read: '看书', music: '听歌', video: '看视频', douyin: '浏览抖音', desktop: '操作应用'
@@ -17,6 +21,12 @@ const states = {
     running: '进行中', completed: '已执行', cancelled: '已停止', unknown: '待核实',
     blocked: '待协助', revoked: '已撤回'
 };
+
+const evidence = {
+    playback_unverified: '播放未核实', feed_unverified: '浏览未完全核实',
+    feed_verified: '已核对作品', input_posted_effect_unverified: '操作效果未核实'
+};
+const receipt = item => evidence[item.verification] || states[item.status];
 
 export async function homePanel(ui, config) {
     const {el, api, panel, button, confirmButton, controlLabel, validateFields} = ui;
@@ -154,14 +164,34 @@ export async function homePanel(ui, config) {
     }));
     if (!active) return home;
 
-    const run = args => update('actions', 'POST', args);
+    const run = async args => {
+        const item = await update('actions', 'POST', args);
+        const ok = item.status === 'completed' && !item.verification?.includes('unverified');
+        ui.showToast(item.summary || receipt(item), ok ? 'success' : 'error');
+        return false;
+    };
+    if (state.day) {
+        const day = el('div', undefined, 'home-day');
+        const mode = !prefs.autonomous ? '按指令活动' : state.day.quiet ? '静默中' :
+            !state.day.remaining ? '今日额度已用完' : '可自主安排';
+        day.append(el('strong', '今天 · ' + mode),
+            el('span', '自主活动 ' + state.day.used + ' / ' + prefs.daily_limit + ' 次'),
+            el('span', state.help.length ? state.help.length + ' 件事需要你帮忙' : '没有待处理的求助'));
+        home.append(day);
+    }
     const quick = bar();
-    if (prefs.activities.includes('game')) quick.append(button('玩一局', () => run({activity: 'game'})));
+    if (prefs.activities.includes('game')) quick.append(button('玩一局消星棋', () => run({activity: 'game'})));
     if (prefs.activities.includes('read')) quick.append(button('读一本书', () => run({activity: 'read'})));
     if (prefs.desktop_enabled && prefs.activities.includes('douyin')) {
         quick.append(button('打开抖音', () => run({activity: 'douyin'})));
     }
     home.append(quick);
+    const controlsUI = {ui, section, bar, note, input, select, check};
+    const panels = [];
+    if (prefs.activities.includes('game')) panels.push(matchPanel(controlsUI));
+    if (prefs.desktop_enabled && prefs.activities.includes('douyin')) feedPanel({...controlsUI, state, run});
+    if (prefs.desktop_enabled && prefs.activities.includes('desktop')) panels.push(wechatPanel(controlsUI));
+    await Promise.all(panels);
     if (prefs.desktop_enabled) {
         const desk = section('桌面操作');
         desk.append(note('请保持目标应用在前台。输入只允许固定的播放器控制、翻页、游戏方向键和计算器按键。'));
@@ -190,14 +220,14 @@ export async function homePanel(ui, config) {
     const recent = state.recent;
     if (recent.length) {
         const last = recent[0];
-        home.append(el('h3', '最近一次 · ' + states[last.status]), el('p', last.summary || '正在执行…'), note(last.reason));
+        home.append(el('h3', '最近一次 · ' + receipt(last)), el('p', last.summary || '正在执行…'), note(last.reason));
         if (last.wish) home.append(note('当时的想法 · ' + last.wish));
         if (last.lesson) home.append(note(last.lesson));
         if (last.observation) home.append(note(last.observation));
         const log = section('查看活动与调整偏好');
         for (const item of recent) {
             const row = el('article', undefined, 'memory-row');
-            row.append(el('h3', activities[item.activity] + ' · ' + states[item.status]),
+            row.append(el('h3', activities[item.activity] + ' · ' + receipt(item)),
                 note(new Date(item.created_at).toLocaleString() + ' · ' + item.reason), el('p', item.summary || '处理中…'));
             if (item.wish) row.append(note(item.wish));
             if (item.lesson) row.append(note(item.lesson));
@@ -214,6 +244,7 @@ export async function homePanel(ui, config) {
     if (!compartment) return home;
     const {space, path, payload, original, sharing, canSearch, canImport} = compartment;
     state = {...state, ...compartment.state};
+    await mediaPanel({...controlsUI, state, space, update});
     if (canImport) {
         const title = input(home, '笔记标题', 'input', {required: true, maxChars: 160});
         const text = input(home, '笔记正文', 'textarea', {required: true, maxChars: 256000, rows: 3});

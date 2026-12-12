@@ -225,6 +225,8 @@ export async function renderMac(ui) {
             ['系统辅助功能', permission(state.accessibility_permission), state.accessibility_permission === true ? 'success' : 'neutral'],
             ['系统屏幕录制', permission(state.screen_recording_permission), state.screen_recording_permission === true ? 'success' : 'neutral'],
             ['应用启动', state.execute_action_available ? '允许列表已配置' : '未启用'],
+            ['抖音作品核对', state.feed_evidence ? '支持作品编号' : '需要新版桌面助手'],
+            ['微信单聊组件', state.wechat_read && state.wechat_send ? '可申请临时授权' : '仅可手工接力'],
             ['创建文件', state.file_create_action_available ? '允许目录已配置' : '未启用'],
         ]));
         boundaries.replaceChildren(
@@ -325,6 +327,12 @@ export async function renderMac(ui) {
             'Preview', 'Books', 'TextEdit', 'Chess', 'Calculator'])].join('\n');
         appInput.dispatchEvent(new Event('input'));
         execute.checked = true;
+        return false;
+    }, 'secondary'));
+    applications.append(button('添加微信到允许列表', async () => {
+        appInput.value = [...new Set([...lines(appInput), 'WeChat'])].join('\n');
+        appInput.dispatchEvent(new Event('input'));
+        ui.showToast('勾选允许应用启动并保存设备范围后，在家中单独申请微信权限。');
         return false;
     }, 'secondary'));
     directories.append(fileWriteLabel);

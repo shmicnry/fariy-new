@@ -3,7 +3,7 @@ import ApplicationServices
 import Foundation
 
 enum HomeOperation: Equatable {
-    case open, observe, scan
+    case open, observe, scan, startPlayer
     case key(CGKeyCode)
     case button(String)
 }
@@ -22,10 +22,14 @@ struct HomeRequest: Decodable {
     var appPath: String?
     var device: UInt64?
     var inode: UInt64?
+    var postID: String?
+    var expectedPID: pid_t?
 
     enum CodingKeys: String, CodingKey {
         case activity, action, path, control, device, inode
         case bundleID = "bundle_id"
+        case postID = "post_id"
+        case expectedPID = "expected_pid"
         case appPath = "app_path"
     }
 
@@ -36,7 +40,9 @@ struct HomeRequest: Decodable {
             return false
         }
         switch (activity, bundleID, action) {
-        case ("game", "com.apple.Chess", "observe"), ("game", "com.apple.Chess", "scan"),
+        case ("music", "com.apple.QuickTimePlayerX", "observe"),
+            ("video", "com.apple.QuickTimePlayerX", "observe"),
+            ("game", "com.apple.Chess", "observe"), ("game", "com.apple.Chess", "scan"),
             ("desktop", "com.apple.calculator", "observe"):
             return true
         default:
@@ -56,6 +62,9 @@ struct HomeRequest: Decodable {
 
     func operation(isGame: Bool = false) throws -> HomeOperation {
         guard !bundleID.isEmpty, control == nil || action == "click" else { throw denied }
+        if let postID {
+            guard activity == "douyin", ["open", "next"].contains(action), isPostID(postID) else { throw denied }
+        }
         let extensions: [String]
         switch activity {
         case "douyin" where ["com.apple.Safari", "com.google.Chrome"].contains(bundleID):
@@ -76,12 +85,19 @@ struct HomeRequest: Decodable {
             throw denied
         }
         if let path {
-            guard action == "open", path.hasPrefix("/"),
+            guard ["open", "play_file"].contains(action), path.hasPrefix("/"),
                 extensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
             else {
                 throw denied
             }
         }
+        if action == "play_file" {
+            guard bundleID == "com.apple.QuickTimePlayerX", ["music", "video"].contains(activity),
+                appPath == nil, path != nil, device != nil, inode != nil, let expectedPID, expectedPID > 0
+            else { throw denied }
+            return .startPlayer
+        }
+        guard expectedPID == nil else { throw denied }
         switch (activity, action) {
         case (_, "open"): return .open
         case (_, "observe"): return .observe
@@ -106,7 +122,13 @@ struct HomeRequest: Decodable {
 
     // Re-check the identity the server approved immediately before asking Launch Services.
     func launchURL() throws -> URL? {
-        if activity == "douyin" { return URL(string: "https://www.douyin.com/") }
+        if activity == "douyin" {
+            if let postID {
+                guard isPostID(postID) else { throw denied }
+                return URL(string: "https://www.douyin.com/video/" + postID)
+            }
+            return URL(string: "https://www.douyin.com/")
+        }
         guard let path else { return nil }
         let url = URL(fileURLWithPath: path)
         guard url.resolvingSymlinksInPath().path == path,
@@ -124,7 +146,7 @@ struct HomeRequest: Decodable {
 func loginRequired(_ labels: [String]) -> Bool {
     let prompts = [
         "扫码登录", "扫描二维码登录", "验证码登录", "密码登录", "请先登录", "登录后继续",
-        "登录后观看", "sign in to continue", "log in to continue",
+        "登录后观看", "请完成验证", "安全验证", "拖动滑块", "sign in to continue", "log in to continue",
     ]
     return labels.contains { label in prompts.contains { label.localizedCaseInsensitiveContains($0) } }
 }
@@ -141,19 +163,9 @@ struct HomeFocus {
     func validate(_ request: HomeRequest, expectedPID: pid_t) throws {
         guard bundleID == request.bundleID, pid == expectedPID else { throw mismatch }
         if request.activity == "douyin" {
-            let wrongPage = BridgeError(errorDescription: "document_mismatch")
-            let locations = [document, webURL].compactMap { $0 }.filter { !$0.isEmpty }
-            guard !locations.isEmpty else { throw wrongPage }
-            for location in locations {
-                guard let url = URL(string: location), url.scheme == "https",
-                    ["www.douyin.com", "douyin.com"].contains(url.host ?? ""),
-                    url.user == nil, url.password == nil, url.port == nil || url.port == 443
-                else { throw wrongPage }
-                if url.path == "/login" { throw BridgeError(errorDescription: "login_required") }
-                guard
-                    ["", "/", "/recommend"].contains(url.path)
-                        || url.path.range(of: #"^/video/[0-9]+/?$"#, options: .regularExpression) != nil
-                else { throw wrongPage }
+            let current = try feedID(document: document, webURL: webURL)
+            if let expected = request.postID, current != expected {
+                throw BridgeError(errorDescription: "document_mismatch")
             }
         }
         if login { throw BridgeError(errorDescription: "login_required") }
@@ -209,6 +221,7 @@ private struct WindowContent {
     var webArea: AXUIElement?
     var ambiguousPage = false
     var sensitive = false
+    var postID: String?
 
     // Read static labels only. Never export editable values, another browser tab,
     // the system-wide tree, or any chat content from a general-purpose app.
@@ -324,6 +337,9 @@ private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> 
         bundleID: request.bundleID, pid: pid, document: document,
         role: role, secure: secure, login: loginRequired(content.labels), webURL: webURL)
     try focus.validate(request, expectedPID: pid)
+    if request.activity == "douyin" {
+        content.postID = try feedID(document: document, webURL: webURL)
+    }
     try checkActiveApp(request, pid: pid, appURL: appURL)
     return content
 }
@@ -385,11 +401,18 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
                 try await Task.sleep(for: .milliseconds(200))
             }
         }
-    } else if operation != .open && operation != .scan {
+    } else if operation != .open && operation != .scan && operation != .startPlayer {
         content = try inspect(request, pid: pid, appURL: url)
     }
     let proof: String
     switch operation {
+    case .startPlayer:
+        guard let path = request.path, request.expectedPID == pid else { throw mismatch }
+        try pressPlay(pid: pid, path: path) {
+            try checkActiveApp(request, pid: pid, appURL: url)
+            _ = try request.launchURL()
+        }
+        proof = "button_pressed"
     case .open: proof = "foreground_verified"
     case .observe: proof = "foreground_observed"
     case .scan:
@@ -416,10 +439,14 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
         up.postToPid(pid)
         proof = "input_posted_effect_unverified"
     }
-    if operation != .open && operation != .observe && operation != .scan {
+    if operation != .open && operation != .observe && operation != .scan && operation != .startPlayer {
         try await Task.sleep(for: .milliseconds(250))
         do {
-            let after = try inspect(request, pid: pid, appURL: url)
+            // A guarded "next" requires the old post before input. The new ID
+            // is sampled separately by the caller, never inferred from a key.
+            var afterRequest = request
+            afterRequest.postID = nil
+            let after = try inspect(afterRequest, pid: pid, appURL: url)
             guard let beforeWindow = content.window, let afterWindow = after.window,
                 CFEqual(beforeWindow, afterWindow)
             else { throw mismatch }
@@ -431,9 +458,11 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
             throw BridgeError(errorDescription: "outcome_unknown")
         }
     }
-    return [
+    var response: [String: Any] = [
         "activity": request.activity, "action": request.action, "bundle_id": request.bundleID,
         "verification": proof, "focus_verified": true,
         "observation": try observationSummary(content.labels),
     ]
+    if let postID = content.postID { response["post_id"] = postID }
+    return response
 }

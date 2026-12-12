@@ -92,3 +92,25 @@ def test_home_script_follows_service_runtime_upgrade(tmp_path, staging):
     (source / "scripts/fairy_home.py").write_text("# portable")
     installer.stage_runtime(source, staging)
     assert (staging / "scripts/fairy_home.py").read_text() == "# portable"
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_upgrade_preserves_only_the_selected_installed_desktop_app(tmp_path, staging, monkeypatch, known):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    relative = Path("apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge")
+    directory = "Applications/Fairy V7" if known else "Downloads/untrusted"
+    binary = tmp_path / directory / "Fairy Desktop.app/Contents/MacOS/FairyMacBridge"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"signed-app")
+    binary.chmod(0o700)
+    current = installer.RUNTIME / relative
+    current.parent.mkdir(parents=True)
+    current.symlink_to(binary)
+    src = tmp_path / "source"
+    for name in ["server", "apps/web", "scripts", relative.parent]:
+        (src / name).mkdir(parents=True)
+    (src / "scripts/fairy_local.py").touch()
+    (src / relative).write_bytes(b"packaged")
+    installer.stage_runtime(src, staging)
+    assert (staging / relative).is_symlink() is known
+    assert (staging / relative).read_bytes() == (b"signed-app" if known else b"packaged")

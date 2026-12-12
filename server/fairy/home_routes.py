@@ -146,11 +146,20 @@ def home_routes(home: HomeService, owner, key):
         },
     )
     async def upload(
-        kind: Literal["read", "music", "video"], filename: str, request: Request, space: Space = "life"
+        kind: Literal["read", "music", "video"],
+        filename: str,
+        request: Request,
+        space: Space = "life",
     ):
+        def revisions(s):
+            household = check_enabled(s)
+            space_policy = home_spaces.policy(s, space)
+            if "import" not in space_policy["tools"]:
+                fail(403, "space_tool_disabled")
+            return household.revision, space_policy["revision"]
+
         with db.sessions() as s:
-            check_enabled(s)
-            require_tool(s, space, "import")
+            initial = revisions(s)
         maximum = (8 if kind == "read" else 128) * 1024 * 1024
         buf = bytearray()
         async for chunk in request.stream():
@@ -159,11 +168,22 @@ def home_routes(home: HomeService, owner, key):
             buf.extend(chunk)
 
         def save():
+            def recheck(s):
+                household, policy = revisions(s)
+                if household != initial[0]:
+                    fail(409, "home_stopped")
+                if policy != initial[1]:
+                    fail(409, "home_space_changed")
+
+            # Reject expired streams before touching disk, then fence the final link
+            # against stop or policy updates that occurred during the slow write.
             with db.sessions() as s:
-                check_enabled(s)
-                require_tool(s, space, "import")
+                recheck(s)
             try:
-                item = home.storage.save_source(kind, filename, bytes(buf), space=space)
+                with home.storage.stage_source(kind, filename, bytes(buf), space=space) as publish:
+                    with db.tx() as s:
+                        recheck(s)
+                        item = publish()
             except ValueError as exc:
                 fail(
                     {"home_source_exists": 409, "home_source_too_large": 413}.get(str(exc), 422),

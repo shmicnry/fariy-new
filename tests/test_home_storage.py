@@ -49,6 +49,23 @@ def test_home_uses_bound_root_and_preserves_user_files(home, tmp_path, monkeypat
     assert FairyHome().root == tmp_path / "state/fairy"
 
 
+def test_life_views_include_only_public_post_ids_and_nonprivate_progress(home):
+    db = Store(postgres_url())
+    with db.tx() as s:
+        db.add(s, "owner", "home_activity", {"activity": "douyin", "post_ids": ["333", "444"],
+            "observation": "private text", "url": "https://example.org/?account=user"}, "completed")
+        db.add(s, "owner", "home_media_preference", {"source": "f" * 64, "score": 1, "path": "/Users/name"})
+        db.add(s, "owner", "home_activity", {"activity": "read", "media": {
+            "state": "reading", "start": 0, "end": 908, "total": 1111, "quote": "private text"}}, "completed")
+        db.add(s, "owner", "home_activity", {"activity": "douyin", "post_ids": ["private text"]}, "completed")
+    home.sync(db)
+    history = (home.root / "经历/当前记录.json").read_text()
+    prefs = (home.root / "兴趣/当前记录.json").read_text()
+    assert "333" in history and "444" in history and "908" in history
+    assert "private text" not in history and "account=user" not in history
+    assert "文件偏好" in prefs and "f" * 64 in prefs and "/Users/name" not in prefs
+
+
 def test_discovery_and_read_are_scoped_to_media_not_other_mac_paths(home, tmp_path):
     home.ensure()
     folder = home.root / "书房/科幻"

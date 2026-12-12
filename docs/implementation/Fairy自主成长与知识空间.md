@@ -2,18 +2,35 @@
 
 ## 在后端 Mac 上授权桌面操作
 
-先确认网页「本机授权 → 权限检测」指向运行服务的 Mac。0.2.4 的系统显示名为 `Fairy Mac`，旧版可能显示为 `FairyMacBridge`、`Fairy Desktop` 或 `Fairy Home`。用该 Mac 的图形登录账号打开「系统设置 → 隐私与安全」，在「辅助功能」中启用实际部署的应用。需要识别游戏或抖音窗口时，在「录屏与系统录音」中也启用它。授权后回网页点「重新检测本机权限」，确认常驻服务看到的两项结果。
+「本机授权」显示的是启动 API 和 worker 的 Mac。请按「权限检测」显示的版本核对应用。0.3.0 对应 `Fairy V7`，0.2.4 对应 `Fairy Mac`。在后端 Mac 的图形会话中打开「隐私与安全性」，为当前版本启用「辅助功能」和「录屏与系统录音」里的屏幕权限。不要停用已验证的回退版本。系统可能要求登录账号验证身份。
 
-若已安装本次 0.2.4 签名应用，可在后端 Mac 依次执行下列命令，让应用自己发起授权请求。请先确认第一项再执行第二项。系统决定是否显示弹窗，已有选择时可直接在系统设置中核对。普通状态检查和后台活动都不会发起授权请求。
+### 安装独立桌面组件
+
+在仓库根目录执行。目标目录须不存在。使用本地临时签名时，重新构建可能需要再次授权。有长期签名身份时可在打包命令后加 `--identity` 和身份名称。请保留已经通过测试的签名包，避免重新签名。
 
 ```sh
-open -n "$HOME/Applications/Fairy Mac/Fairy Desktop.app" --args request-accessibility
-open -n "$HOME/Applications/Fairy Mac/Fairy Desktop.app" --args request-screen-recording
+swift build -c release --package-path apps/mac-bridge/FairyMacBridge
+python3 scripts/package_mac_bridge.py apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge "$HOME/Applications/Fairy V7"
+open -n "$HOME/Applications/Fairy V7/Fairy Desktop.app" --args request-accessibility
+open -n "$HOME/Applications/Fairy V7/Fairy Desktop.app" --args request-screen-recording
 ```
 
-部署时让 API 和 worker 使用同一份签名应用。本次安装的桥接程序路径为 `~/Applications/Fairy Mac/Fairy Desktop.app/Contents/MacOS/FairyMacBridge`，兼容旧版 `FairyMacBridge.app`。可使用运行目录中的符号链接或为两个服务设置 `FAIRY_MAC_BRIDGE_EXECUTABLE`。后端解析此路径后通过 macOS 启动服务调用应用。直接运行裸文件时，系统对调用方的权限判断可能不同。重装服务会重新复制桥接文件，需复查指向、签名和授权。迁移到另一台 Mac 后要重新授权并确认居家设置。
+普通状态检测不会弹窗。系统允许后，让 API 和 worker 的 `FAIRY_MAC_BRIDGE_EXECUTABLE` 或运行目录中的桥接符号链接指向同一份 `~/Applications/Fairy V7/Fairy Desktop.app/Contents/MacOS/FairyMacBridge`。不要只复制包内可执行文件。服务安装器会保留已选用的 Fairy Mac 或 Fairy V7 标准路径链接。换机后需重新核对居家授权、应用路径和系统权限。
 
-「Fairy 的家 → 立即停止」可暂停居家活动。要撤销系统授权，请在后端 Mac 的同一设置页关闭应用开关。
+### V7 日常活动
+
+在「本机授权 → Fairy 的家」查看今日额度、安静时段、最近活动和求助。先勾选希望开放的活动。自动安排会避开安静时段和使用中的桌面。主人主动发起的操作可能把后端应用切到前台。「立即停止」会关闭居家活动、取消未完成的在家棋局，并拦截后续步骤。已经交给系统的输入、已打开的应用和正在播放的文件需在相应应用内处理。
+
+| 入口 | 使用方式 | 回执与限制 |
+| --- | --- | --- |
+| 潮汐四连 | 与 Fairy 对弈或观看自动对局，可单步、暂停、回放 | 对局存于服务端。自动落子由可见的网页驱动，收起棋盘或离页即暂停。原先的消星棋仍可自主运行 |
+| 浏览抖音 | 输入数字编号或 https://www.douyin.com/video/数字，留空打开首页 | 手动最多 5 条，自主最多 2 条。核对前台网页里的作品编号。编号缺失、重复、焦点变化或需要登录时停止。编号只证明到过页面。提交研读需在生活空间批准任务 |
+| 阅读与影音复盘 | 先在生活空间「书房与影音」上传，再指定文件或交给 Fairy 挑选。文件偏好可设为优先、普通或仅手动 | 书籍按当前版本续读，每次约 1200 字。音视频优先使用已授权的 QuickTime，只有文件匹配且播放时钟前进才确认播放。记录的是采样片段，播放器不保证下次能跳到原位置 |
+| 微信单聊 | 在「授权范围」主动添加微信、允许启动并保存。勾选居家桌面操作和「操作应用」，在单聊区临时授权 | 仅手动。须保持目标单聊在前台，接受后端 Mac 的原生确认。无法核实联系人身份、窗口或控件时由主人复制草稿自行处理 |
+
+微信临时授权最长 15 分钟，读取当前单聊最多返回 6 条可见消息。读取凭证最长 120 秒，单条草稿预览后 45 秒内有效，改联系人或正文须重新确认。每次读取和发送还需在后端 Mac 核对 20 秒内有效的原生提示。群聊、后台自动发送、回车兜底和失败重发均不支持。按下按钮也不能证明消息送达，结果不明时请检查微信和残留草稿。微信正文不提交给模型，不写入 Fairy 的活动记录、分类目录或消息队列。
+
+日常活动、对局和偏好由后端数据库保存。同步目录会更新「经历」和「兴趣」中的可读摘要。文件偏好以相对路径摘要关联，改动目录或文件名可能需要重新选择。换机需按下文迁移数据库和原文件，仅复制分类摘要无法恢复对局。
 
 ## 从一次学习开始
 

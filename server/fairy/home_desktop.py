@@ -208,15 +208,47 @@ class HomeDesktop:
                     break
         fail(403, "application_outside_allowlist")
 
-    def perform(self, activity, action="open", *, application="", path="", control=""):
+    def perform(
+        self,
+        activity,
+        action="open",
+        *,
+        application="",
+        path="",
+        control="",
+        post_id="",
+        expected_pid=None,
+    ):
         config = self.bridge._config()
         if not config.get("mac_execute"):
             fail(409, "mac_execute_not_enabled")
+        # Internal only. The public Action model does not accept a path or PID.
+        player = action == "play_file"
+        if player and not (
+            application == "QuickTime Player"
+            and path
+            and activity in ("music", "video")
+            and type(expected_pid) is int
+            and 0 < expected_pid < 2**31
+        ):
+            fail(422, "mac_home_action_denied")
         if (
             activity not in CONTROLS
-            or action not in {"open", "observe"} | CONTROLS[activity]
+            or not player
+            and action not in {"open", "observe"} | CONTROLS[activity]
+            or not player
+            and expected_pid is not None
             or (control and action != "click")
-            or (path and action != "open")
+            or (path and action != "open" and not player)
+            or not isinstance(post_id, str)
+            or (
+                post_id
+                and (
+                    activity != "douyin"
+                    or action not in ("open", "next")
+                    or not re.fullmatch(r"[0-9]{1,32}", post_id)
+                )
+            )
         ):
             fail(422, "mac_home_action_denied")
         media = {}
@@ -230,6 +262,10 @@ class HomeDesktop:
             fail(403, "mac_home_action_denied")
         target = {"activity": activity, "action": action, "bundle_id": bundle}
         request = {**target, **media}
+        if player:
+            request["expected_pid"] = expected_pid
+        if post_id:
+            request["post_id"] = post_id
         if app_path:
             request["app_path"] = app_path
         if control:
@@ -261,6 +297,7 @@ class HomeDesktop:
             "observe": "foreground_observed",
             "scan": "window_ocr_observed",
             "click": "button_pressed",
+            "play_file": "button_pressed",
         }.get(action, "input_posted_effect_unverified")
         if (
             not isinstance(result, dict)
@@ -270,10 +307,23 @@ class HomeDesktop:
             or not isinstance(result.get("observation"), str)
         ):
             fail(503, "mac_home_invalid_output")
+        feed = {}
+        observation = result["observation"][:500]
+        if activity == "douyin":
+            if observation != "正在播放":
+                observation = public_observation(observation)
+            observed = result.get("post_id", "")
+            if not isinstance(observed, str) or not re.fullmatch(r"[0-9]{0,32}", observed):
+                fail(503, "mac_home_invalid_output")
+            if action == "open" and post_id and observed != post_id:
+                fail(409, "document_mismatch")
+            if observed and action in ("open", "observe"):
+                feed["post_id"] = observed
         return {
             **target,
+            **feed,
             "application": name,
             "focus_verified": True,
             "verification": proof,
-            "observation": result["observation"][:500],
+            "observation": observation,
         }

@@ -65,6 +65,7 @@ class Action(BaseModel):
     activity: Activity
     action: Literal[
         "start",
+        "browse",
         "open",
         "observe",
         "scan",
@@ -80,10 +81,15 @@ class Action(BaseModel):
     application: str = Field("", max_length=90)
     source: str = Field("", max_length=64)
     control: str = Field("", max_length=4)
+    post_id: str = Field("", pattern=r"^[0-9]{0,32}$")
+    count: int = Field(1, ge=1, le=5, strict=True)
 
     @model_validator(mode="after")
     def compatible(self):
-        if self.action not in {"start", "open", "observe"} | CONTROLS[self.activity]:
+        browsing = (self.activity, self.action) == ("douyin", "browse")
+        if not browsing and (self.post_id or self.count != 1):
+            raise ValueError("unexpected_feed_parameters")
+        if not browsing and self.action not in {"start", "open", "observe"} | CONTROLS[self.activity]:
             raise ValueError("invalid_activity_control")
         if self.source and (
             self.activity not in ("read", "music", "video") or self.action not in ("start", "open")

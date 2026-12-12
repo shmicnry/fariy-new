@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+from contextlib import contextmanager
 from itertools import islice, zip_longest
 from pathlib import Path
 from uuid import uuid4
@@ -78,6 +79,7 @@ VIEWS = {
         "activity action reason summary verification finished_at autonomous decided_by wish lesson",
     ),
     "home_interest": ("兴趣", "日常兴趣", "activity score reason"),
+    "home_media_preference": ("兴趣", "文件偏好", "source score"),
     "home_help": ("求助", "需要帮助", "activity code message"),
 }
 CATEGORIES = tuple(dict.fromkeys(category for category, _, _ in VIEWS.values()))
@@ -101,6 +103,8 @@ EPUB 和 RTF 可交给 Mac 阅读应用打开，内置阅读器暂不支持提�
 
 「设置」「个人档案」「技能」「知识」「学习成果」「经历」「兴趣」「求助」会自动更新。
 各目录的「当前记录.json」按类型列出最近 100 条可展示记录，长文仅显示摘要。
+经历中的作品编号仅代表打开过公开页面。阅读进度按字符计，播放进度按秒计。
+文件偏好使用相对路径的摘要作为编号，1 表示优先，-1 表示仅手动选择。
 请通过 Fairy 修改或撤回记录。手动改动自动生成的文件会在同步时被覆盖。
 
 这些资料仅供本人使用，请勿共享目录。完整历史和原始设置保存在 PostgreSQL。
@@ -130,7 +134,9 @@ def _write(directory, name, content):
     _publish(directory, name, data, replace=True)
 
 
-def _publish(directory, name, data, *, replace=False):
+@contextmanager
+def _staged(directory, data):
+    """Flush an undiscoverable file and keep its inode pinned until publication ends."""
     temporary = f".fairy-{uuid4().hex}.tmp"
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     try:
@@ -138,15 +144,20 @@ def _publish(directory, name, data, *, replace=False):
             stream.write(data)
             stream.flush()
             os.fsync(fd)
-        if replace:
-            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-        else:
-            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            yield temporary, os.fstat(fd)
     finally:
         try:
             os.unlink(temporary, dir_fd=directory)
         except FileNotFoundError:
             pass
+
+
+def _publish(directory, name, data, *, replace=False):
+    with _staged(directory, data) as (temporary, _):
+        if replace:
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        else:
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
 
 
 def _display(value):
@@ -269,6 +280,22 @@ def _views(db):
                 key: _display(values[key]) for key in fields.split() if values.get(key) is not None
             }
             interests = values.get("interests")
+            if row.kind == "home_activity":
+                ids = values.get("post_ids")
+                if isinstance(ids, list) and values.get("activity") == "douyin":
+                    entry["作品编号"] = [
+                        x for x in ids[:5] if isinstance(x, str) and re.fullmatch(r"[0-9]{1,32}", x)
+                    ]
+                media = values.get("media")
+                if isinstance(media, dict) and media.get("state") in ("reading", "progress"):
+                    entry["阅读进度" if media["state"] == "reading" else "播放进度"] = {
+                        k: media[k] for k in ("start", "end", "total")
+                        if type(media.get(k)) in (int, float) and 0 <= media[k] < 1e10
+                    }
+            if row.kind == "home_media_preference" and not re.fullmatch(
+                "[0-9a-f]{64}", str(entry.get("source", ""))
+            ):
+                continue
             if row.kind == "home_preferences" and isinstance(interests, dict):
                 entry["interests"] = {
                     key: score
@@ -401,6 +428,12 @@ class FairyHome:
 
     def save_source(self, kind, filename, data, *, space="life"):
         """Publish a new upload by linking a fully written, same-directory temporary."""
+        with self.stage_source(kind, filename, data, space=space) as publish:
+            return publish()
+
+    @contextmanager
+    def stage_source(self, kind, filename, data, *, space="life"):
+        """Prepare outside the writer lock. Call publish under the final policy check."""
         folder = next((name for name, activity in MEDIA.items() if activity == kind), None)
         if (
             not folder
@@ -426,18 +459,55 @@ class FairyHome:
                     except FileExistsError:
                         pass
                 parts += (FOLDERS[space],)
-            with self._folder(parts) as directory:
-                _publish(directory, filename, data)
+            with self._folder(parts) as directory, _staged(directory, data) as (temporary, original):
+                linked = False
+
+                def publish():
+                    nonlocal linked
+                    with self._folder(parts) as target:
+                        staged = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                        if (
+                            not os.path.samestat(os.fstat(directory), os.fstat(target))
+                            or not os.path.samestat(original, staged)
+                            or staged.st_nlink != 1
+                            or staged.st_size != len(data)
+                            or staged.st_mtime_ns != original.st_mtime_ns
+                        ):
+                            raise ValueError("home_source_unavailable")
+                        os.link(
+                            temporary,
+                            filename,
+                            src_dir_fd=directory,
+                            dst_dir_fd=target,
+                            follow_symlinks=False,
+                        )
+                        linked = True
+                        # Readers intentionally reject multiply linked files. Complete
+                        # publication before returning control to the owner transaction.
+                        os.unlink(temporary, dir_fd=directory)
+                    return {
+                        "kind": kind,
+                        "title": Path(filename).stem,
+                        "path": str(self.root.joinpath(*parts, filename)),
+                        "size": len(data),
+                    }
+
+                try:
+                    yield publish
+                except BaseException:
+                    # On a failed commit, remove only the link that this upload created.
+                    if linked:
+                        try:
+                            current = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+                            if os.path.samestat(original, current):
+                                os.unlink(filename, dir_fd=directory)
+                        except FileNotFoundError:
+                            pass
+                    raise
         except FileExistsError:
             raise ValueError("home_source_exists") from None
         except OSError:
             raise ValueError("home_source_unavailable") from None
-        return {
-            "kind": kind,
-            "title": Path(filename).stem,
-            "path": str(self.root.joinpath(*parts, filename)),
-            "size": len(data),
-        }
 
     def read_source(self, path, *, max_bytes=8 * 1024 * 1024):
         """Reopen beneath a pinned folder even if discovery happened much earlier."""

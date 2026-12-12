@@ -10,7 +10,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .bridge_process import run_bridge
+from .bridge_process import WECHAT_PROTOCOL, run_bridge
 from .document_extract import mac_bridge_helper
 from .service import fail
 
@@ -74,6 +74,7 @@ class MacBridge:
         version, build = self._sw_vers()
         helper = self._helper_status()
         tcc = helper.get("tcc", {}) if helper else {}
+        native_chat = bool(helper and helper.get("wechat_protocol") == WECHAT_PROTOCOL)
         return {
             "platform": sys_platform(),
             "machine": platform.machine(),
@@ -102,6 +103,10 @@ class MacBridge:
             # the foreground target are checked again for every action.
             "home_actions": bool(helper and helper.get("home_actions") is True),
             "home_window_ocr": bool(helper and helper.get("home_window_ocr") is True),
+            "wechat_read": native_chat and helper.get("wechat_read") is True,
+            "wechat_send": native_chat and helper.get("wechat_send") is True,
+            "feed_evidence": bool(helper and helper.get("feed_evidence") is True),
+            "quicktime_control": bool(helper and helper.get("quicktime_control") is True),
             "arbitrary_shell": False,
             "input_injection": False,
             "screen_capture": False,
@@ -343,6 +348,17 @@ class MacBridge:
         helper = self._helper_status()
         if helper is None:
             fail(503, "mac_bridge_helper_unavailable")
+        if not bundle_id:
+            # Pin auto-selection before launching the next process. A focus change
+            # must never cause a general-purpose skill to inspect a private chat.
+            bundle_id = next(
+                (a.get("bundle_id") for a in helper.get("applications", []) if a.get("active")),
+                None,
+            )
+            if not bundle_id:
+                fail(409, "application_not_running")
+        if bundle_id.casefold() == "com.tencent.xinwechat":
+            fail(403, "wechat_scope_required")
         args = ["ax-tree"]
         if bundle_id:
             args.append(bundle_id)

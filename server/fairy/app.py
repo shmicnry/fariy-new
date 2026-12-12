@@ -1388,7 +1388,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def notes():
         return service.list("note")
 
-    @api.get("/config")
+    @api.get("/config", dependencies=[Depends(file_owner)])
     def config():
         return service.list("config")
 
@@ -1449,35 +1449,35 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def voice_transcribe(body: TranscriptionInput):
         return voice.transcribe(body)
 
-    @api.get("/mac/status")
+    @api.get("/mac/status", dependencies=[Depends(file_owner)])
     def mac_status():
         return mac_bridge.status()
 
-    @api.get("/mac/apps")
+    @api.get("/mac/apps", dependencies=[Depends(file_owner)])
     def mac_apps():
         return mac_bridge.applications()
 
-    @api.get("/mac/files")
+    @api.get("/mac/files", dependencies=[Depends(file_owner)])
     def mac_files(path: str = Query(min_length=1, max_length=2000)):
         return mac_bridge.files(path)
 
-    @api.get("/skills/registry")
+    @api.get("/skills/registry", dependencies=[Depends(file_owner)])
     def skill_registry():
         return skill_service.list("skill_package")
 
-    @api.post("/skills/registry/{id}/install")
+    @api.post("/skills/registry/{id}/install", dependencies=[Depends(file_owner)])
     def install_skill(id: str):
         return skill_service.install(id)
 
-    @api.post("/skills/registry/{id}/grant")
+    @api.post("/skills/registry/{id}/grant", dependencies=[Depends(file_owner)])
     def grant_skill(id: str, body: SkillGrantInput):
         return skill_service.grant(id, body)
 
-    @api.post("/skills/registry/{id}/disable")
+    @api.post("/skills/registry/{id}/disable", dependencies=[Depends(file_owner)])
     def disable_skill(id: str):
         return skill_service.disable(id)
 
-    @api.post("/skills/registry/{id}/invoke")
+    @api.post("/skills/registry/{id}/invoke", dependencies=[Depends(file_owner)])
     async def invoke_skill(id: str, body: SkillInvokeInput):
         return await skill_service.invoke(id, body)
 
@@ -1604,6 +1604,13 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     from .home_tasks import home_task_routes
     from .home_learning import growth_routes
     from .home_wiki import wiki_routes
+    from .home_match import match_routes
+    from .home_media import media_routes
+    from .home_wechat import wechat_routes
+
+    api.include_router(wechat_routes(home, file_owner, web_login))
+    api.include_router(match_routes(home, file_owner, key))
+    api.include_router(media_routes(home, file_owner))
     api.include_router(home_routes(home, file_owner, key))
     api.include_router(topic_routes(home, file_owner))
     api.include_router(home_task_routes(home, file_owner, key))

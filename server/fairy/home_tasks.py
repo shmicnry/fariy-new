@@ -72,7 +72,7 @@ class HomeTaskInput(BaseModel):
             raise ValueError("public_douyin_url_required")
         if self.kind == "activity":
             action = _action(self.model_dump())
-            if action.action != self.action or action.application != self.application:
+            if action.action == "browse" or action.action != self.action or action.application != self.application:
                 raise ValueError("noncanonical_action")
         elif self.action != "start" or self.application or self.control or self.source:
             raise ValueError("unexpected_task_action")

@@ -111,7 +111,8 @@ func children(_ element: AXUIElement) -> [AXUIElement] {
 public func accessibilityTree(
     root: AXUIElement,
     maxDepth: Int,
-    maxNodes: Int
+    maxNodes: Int,
+    quickTime: Bool = false
 ) -> [[String: Any]] {
     var output: [[String: Any]] = []
     var queue: [(AXUIElement, Int)] = [(root, 0)]
@@ -134,6 +135,7 @@ public func accessibilityTree(
             row["value"] = String(value.prefix(500))
         }
         row["enabled"] = attribute(element, kAXEnabledAttribute as CFString) as? Bool
+        if quickTime { addPlayerAttributes(element, to: &row) }
         output.append(row)
         if depth < maxDepth {
             for child in children(element).prefix(100) {

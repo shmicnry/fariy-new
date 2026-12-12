@@ -16,9 +16,15 @@ func main() async throws {
     }
     switch command {
     case "status":
+        let chat = supportsPrivateChat()
         try writeJSON([
             "bridge": "fairy-mac-bridge",
-            "version": "0.2.4",
+            "version": "0.3.0",
+            "wechat_read": chat,
+            "wechat_send": chat,
+            "wechat_protocol": chat ? "native-v1" : "",
+            "feed_evidence": true,
+            "quicktime_control": true,
             "home_actions": true,
             "home_window_ocr": true,
             "read_only": false,
@@ -27,6 +33,11 @@ func main() async throws {
             "tcc": tccStatus(),
             "applications": runningApplications(),
         ])
+    case "wechat-read", "wechat-send":
+        guard arguments.count == 3, supportsPrivateChat() else {
+            throw BridgeError(errorDescription: "private_channel_required")
+        }
+        try await exchangePrivateChat(endpoint: arguments[2], send: command == "wechat-send")
     case "home-idle":
         try writeJSON(["idle": desktopIdle()])
     case "home":
@@ -43,14 +54,19 @@ func main() async throws {
         guard let application = application(for: bundleID) else {
             throw BridgeError(errorDescription: "application_not_running")
         }
+        guard let actualID = application.bundleIdentifier, mayInspectTree(actualID) else {
+            throw BridgeError(errorDescription: "wechat_scope_required")
+        }
+        let player = actualID == "com.apple.QuickTimePlayerX"
+        let depth = player ? 10 : 5
         let root = AXUIElementCreateApplication(application.processIdentifier)
         try writeJSON([
             "application": application.localizedName ?? "",
             "bundle_id": application.bundleIdentifier ?? "",
             "pid": Int(application.processIdentifier),
-            "max_depth": 5,
+            "max_depth": depth,
             "max_nodes": 250,
-            "nodes": accessibilityTree(root: root, maxDepth: 5, maxNodes: 250),
+            "nodes": accessibilityTree(root: root, maxDepth: depth, maxNodes: 250, quickTime: player),
         ])
     case "ocr":
         guard arguments.count > 2 else {

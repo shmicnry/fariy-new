@@ -64,6 +64,22 @@ def test_requires_mac_permission_and_allowlisted_application(mac):
     runner.assert_not_called()
 
 
+@pytest.mark.parametrize("kind,player,pid,path", [
+    ("video", "QuickTime Player", 0, "/tmp/file.mov"),
+    ("video", "QuickTime Player", True, "/tmp/file.mov"),
+    ("video", "QuickTime Player", 7, ""),
+    ("read", "QuickTime Player", 7, "/tmp/book.txt"),
+    ("video", "VLC", 7, "/tmp/file.mov"),
+])
+def test_internal_player_press_refuses_ambiguous_targets(mac, kind, player, pid, path):
+    desktop, config, runner = mac
+    config["mac_allowed_apps"] = ["QuickTime Player", "VLC"]
+    with pytest.raises(HTTPException) as error:
+        desktop.perform(kind, "play_file", application=player, expected_pid=pid, path=path)
+    assert error.value.detail == "mac_home_action_denied"
+    runner.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "activity,action,application,bundle",
     [

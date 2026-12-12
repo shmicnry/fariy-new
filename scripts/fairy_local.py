@@ -339,7 +339,19 @@ def stage_runtime(source, stage):
         shutil.copy2(source / "requirements.lock", stage / "requirements.lock")
     relative = Path("apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge")
     bridge = stage / relative
-    if (source / relative).is_file():
+    # TCC grants belong to the selected app, not a copied command-line binary.
+    # A service upgrade must not silently replace an explicitly installed bridge.
+    current = RUNTIME / relative
+    applications = Path.home().resolve() / "Applications"
+    installed = {
+        applications / name / "Fairy Desktop.app/Contents/MacOS/FairyMacBridge"
+        for name in ("Fairy Mac", "Fairy V7")
+    }
+    if (current.is_symlink() and current.is_file() and os.access(current, os.X_OK)
+            and current.resolve() in installed):
+        bridge.parent.mkdir(parents=True, exist_ok=True)
+        bridge.symlink_to(current.resolve())
+    elif (source / relative).is_file():
         bridge.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / relative, bridge)
 

@@ -17,6 +17,16 @@ def paired(owner_app):
     return app, client, {"Authorization": "Bearer " + device["token"]}
 
 
+def test_device_cannot_bypass_home_mac_authorization_through_skills(paired):
+    _, client, device = paired
+    for route in ("config", "mac/status", "mac/apps", "mac/files?path=/tmp", "skills/registry",
+                  "home/wechat/status", "home/media", "home/matches"):
+        assert client.get("/v2/" + route, headers=device).status_code == 403, route
+    for command in ("install", "grant", "disable", "invoke"):
+        response = client.post("/v2/skills/registry/test/" + command, headers=device, json={})
+        assert response.status_code == 403, command
+
+
 def test_device_snapshot_omits_pending_input_and_its_attention_links(paired):
     app, client, device = paired
     service = app.state.service

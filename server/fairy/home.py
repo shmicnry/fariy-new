@@ -87,6 +87,26 @@ def _history(s, limit=96):
     return [view(row) for row in s.scalars(_rows("home_activity").limit(limit))]
 
 
+def _automatic_history(s):
+    # A full day fits in 48 slots. Manual actions do not consume this budget.
+    query = _rows("home_activity").where(initiative.DATA["autonomous"].astext == "true")
+    return [view(row) for row in s.scalars(query.limit(48))]
+
+
+def _day(s, settings):
+    current = datetime.now(initiative.ZONE)
+    used = sum(
+        datetime.fromisoformat(r["created_at"]).astimezone(initiative.ZONE).date() == current.date()
+        for r in _automatic_history(s)
+    )
+    contact = {**initiative._prefs(s), "enabled": True}
+    return {
+        "used": used,
+        "remaining": max(0, settings.daily_limit - used),
+        "quiet": not initiative._locale_allowed(contact, current),
+    }
+
+
 def _feedback(s):
     return {
         item["activity"]: item["score"]
@@ -182,6 +202,7 @@ class HomeService(Service):
             data = {
                 "preferences": settings.model_dump(),
                 "same_machine": same,
+                "day": _day(s, settings),
                 "recent": _history(s, 15),
                 "help": [view(r) for r in s.scalars(_rows("home_help", "active"))],
                 "feedback": _feedback(s),
@@ -198,10 +219,13 @@ class HomeService(Service):
         return data
 
     def configure_home(self, requested):
+        from .home_match import stop_matches
+
         with self.db.tx() as s:
             prior, host = preferences(s)
             if requested.revision != prior.revision:
                 fail(409, "revision_conflict")
+            stop_matches(self.db, s)
             if not requested.enabled:
                 from .home_tasks import stop_tasks
 
@@ -225,7 +249,10 @@ class HomeService(Service):
             return dict(requested.model_dump(), revision=row.revision)
 
     def stop(self):
+        from .home_match import stop_matches
+
         with self.db.tx() as s:
+            stop_matches(self.db, s)
             row = s.scalar(_rows("home_preferences", "active").limit(1))
             if row:
                 _change(row, "active", enabled=False, autonomous=False, desktop_enabled=False)
@@ -276,53 +303,30 @@ class HomeService(Service):
         env = resources(self.storage.root)
         if env["free_mib"] < 256 or env["memory_mib"] < 256:
             fail(409, "resource_low")
-        if not request.requires_desktop():
-            if kind == "game":
-                best = max((r.get("game", {}).get("score", 0) for r in history), default=0)
-                previous = next((r["game"].get("strategy") for r in history if "game" in r), None)
-                game = home_game.play(rid, best, preferred=previous)
-                thought = (
-                    "哼，下回我要冲得更高。"
-                    if prefs.temperament == "playful"
-                    else "下一局可以试试先消掉边角。"
-                )
-                return {
-                    "game": game,
-                    "verification": "game_finished",
-                    "lesson": game["lesson"]["summary"],
-                    "summary": f"我玩了一局消星棋，走了 {game['moves']} 步，得分 {game['score']}。"
-                    + thought,
-                }
-            sources = self._sources()
-            books = [k for k, v in sources.items() if v["kind"] == "read"]
-            seen = {item.get("source") for item in history if item["activity"] == "read"}
-            selected = request.source or next(
-                (k for k in books if k not in seen), next(iter(books), "")
+        if kind in ("music", "video", "read") and request.action in ("start", "open"):
+            from .home_media import perform_media
+
+            return perform_media(self, request, rid, prefs, history, autonomous)
+        if kind == "game" and request.action == "start":
+            best = max((r.get("game", {}).get("score", 0) for r in history), default=0)
+            previous = next((r["game"].get("strategy") for r in history if "game" in r), None)
+            game = home_game.play(rid, best, preferred=previous)
+            thought = (
+                "哼，下回我要冲得更高。"
+                if prefs.temperament == "playful"
+                else "下一局可以试试先消掉边角。"
             )
-            if not selected or selected not in books:
-                fail(404, "home_source_unavailable")
-            book = sources[selected]
-            result = home_library.extract_source(self.storage, book)
             return {
-                "verification": "text_extracted",
-                "source": selected,
-                "summary": f"我读到了《{book['title']}》的 {len(result['text'])} 个字符，可以查原文。",
-                "_book": (book, result),
+                "game": game,
+                "verification": "game_finished",
+                "lesson": game["lesson"]["summary"],
+                "summary": f"我玩了一局消星棋，走了 {game['moves']} 步，得分 {game['score']}。"
+                + thought,
             }
 
         if not env["gui"]:
             fail(409, "gui_unavailable")
-        path = ""
         step = "open" if request.action == "start" else request.action
-        if step == "open" and kind in ("music", "video", "read"):
-            options = [(key, v) for key, v in self._sources().items() if v["kind"] == kind]
-            if not options:
-                fail(404, "home_source_unavailable")
-            selected = request.source or next(
-                (key for key, _ in options if not any(r.get("source") == key for r in history[:3])),
-                options[0][0],
-            )
-            path = self.source(selected, kind)["path"]
         desktop = HomeDesktop(self)
         if autonomous:
             status = MacBridge(self).status()
@@ -334,19 +338,22 @@ class HomeService(Service):
                 fail(409, "accessibility_permission_required")
             if not desktop_idle():
                 fail(409, "home_stopped")
+        if kind == "douyin" and (autonomous or step == "browse"):
+            from .home_feed import browse
+
+            def check():
+                self._live(rid, prefs.revision)
+                if autonomous and not desktop_idle():
+                    fail(409, "home_stopped")
+
+            if request.post_id and not MacBridge(self).status().get("feed_evidence"):
+                fail(409, "mac_bridge_helper_unavailable")
+            return browse(desktop, request, check, autonomous=autonomous)
         self._live(rid, prefs.revision)
         result = desktop.perform(
-            kind, step, application=request.application, path=str(path), control=request.control
+            kind, step, application=request.application, control=request.control
         )
         # No content from an arbitrary window goes to a model, notification or log.
-        if autonomous and kind in ("douyin", "music", "video"):
-            self._live(rid, prefs.revision)
-            result = desktop.perform(kind, "observe", application=result["application"])
-        if autonomous and kind == "douyin":
-            if not desktop_idle():
-                fail(409, "home_stopped")
-            self._live(rid, prefs.revision)
-            result = desktop.perform(kind, "next", application=result["application"])
         proof = result["verification"]
         message = {
             "foreground_verified": "已切到前台，未核实播放或阅读进度。",
@@ -360,7 +367,6 @@ class HomeService(Service):
             application=result["application"],
             observation=public_observation(result.get("observation", "")),
             summary=f"{result['application']} {message}",
-            **({"source": selected} if path else {}),
         )
 
     def _finish(self, rid, revision, details, code):
@@ -429,10 +435,7 @@ class HomeService(Service):
             blocked.add("read")
         if busy:
             blocked.update(("douyin", "music", "video"))
-        # The daily maximum is 48. Manual actions never displace automatic entries.
-        automatic = _rows("home_activity").where(initiative.DATA["autonomous"].astext == "true")
-        history = [view(row) for row in s.scalars(automatic.limit(48))]
-        return choices(prefs, history, blocked, _feedback(s), current)
+        return choices(prefs, _automatic_history(s), blocked, _feedback(s), current)
 
     def run(self, request=None, *, key=None, current=None, guard=None):
         live_clock = current is None
@@ -470,7 +473,11 @@ class HomeService(Service):
             if guard is not None:
                 guard(s)
             if key:
-                body = {"op": "home.action", "request": request.model_dump()}
+                # Preserve replay keys issued by V6 for unchanged action bodies.
+                payload = request.model_dump(exclude={"post_id", "count"})
+                if request.action == "browse":
+                    payload.update(post_id=request.post_id, count=request.count)
+                body = {"op": "home.action", "request": payload}
                 replay = self.replay(s, key, body)
                 if replay:
                     return view(self.get(s, replay["id"], "home_activity"))
