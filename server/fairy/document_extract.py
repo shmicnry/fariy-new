@@ -160,7 +160,7 @@ def ocr_pdf_pages(raw):
     }
 
 
-def extract_image(raw, suffix):
+def extract_image(raw, suffix, *, timeout=20):
     if sys.platform != "darwin":
         raise ValueError("macos_vision_ocr_required")
     helper = mac_bridge_helper()
@@ -172,7 +172,7 @@ def extract_image(raw, suffix):
                 [str(helper), "ocr", str(path)],
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=timeout,
                 check=False,
                 env={"PATH": os.defpath},
             )

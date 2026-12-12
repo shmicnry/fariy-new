@@ -2,20 +2,27 @@ import ApplicationServices
 import FairyMacBridgeCore
 import Foundation
 
-func main() throws {
+@MainActor
+func main() async throws {
     let arguments = CommandLine.arguments
     let command = arguments.count > 1 ? arguments[1] : "status"
     switch command {
     case "status":
         try writeJSON([
             "bridge": "fairy-mac-bridge",
-            "version": "0.1.1",
-            "read_only": true,
-            "input_injection": false,
-            "screen_capture_content": false,
+            "version": "0.2.0",
+            "home_actions": true,
+            "home_window_ocr": true,
+            "read_only": false,
+            "input_injection": true,
+            "screen_capture_content": true,
             "tcc": tccStatus(),
             "applications": runningApplications(),
         ])
+    case "home-idle":
+        try writeJSON(["idle": desktopIdle()])
+    case "home":
+        try writeJSON(try await homeAction(FileHandle.standardInput.readDataToEndOfFile()))
     case "applications":
         try writeJSON(["applications": runningApplications()])
     case "ax-tree":
@@ -49,13 +56,13 @@ func main() throws {
         try writeJSON(try recognizePDF(path: arguments[2]))
     default:
         throw BridgeError(
-            errorDescription: "usage: FairyMacBridge status|applications|ax-tree [bundle-id]|ocr <image>|ocr-pdf <pdf>"
+            errorDescription: "usage: FairyMacBridge status|applications|home-idle|home|ax-tree [bundle-id]|ocr <image>|ocr-pdf <pdf>"
         )
     }
 }
 
 do {
-    try main()
+    try await main()
 } catch {
     FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
     exit(1)

@@ -1,0 +1,147 @@
+"""Only exact owner messages may start an action. Never execute a model or document reply."""
+
+import re
+
+from fastapi import HTTPException
+
+from .home import _history, check_enabled
+from .home_commands import command
+from .home_policy import LABELS, STYLES, Action
+from .store import Record
+
+COMMANDS = {
+    "在家玩一局游戏": "game",
+    "在家玩一局消星棋": "game",
+    "在家看书": "read",
+    "在家听歌": "music",
+    "在家看视频": "video",
+    "在家刷抖音": "douyin",
+}
+
+
+def expression(db):
+    with db.sessions() as s:
+        try:
+            prefs = check_enabled(s)
+        except HTTPException:
+            return {}
+        last = _history(s, 1)
+        state = {"style": STYLES[prefs.temperament], "location": "后端 Mac 是自己的家"}
+        if last:
+            state["latest"] = {
+                "activity": LABELS[last[0]["activity"]],
+                "status": last[0]["status"],
+                "verification": last[0].get("verification"),
+            }
+        return state
+
+
+def answer(home, text, turn_id):
+    words = text.strip().rstrip("。！？?!")
+    if words in ("停止居家活动", "暂停居家活动", "Fairy，停止居家活动"):
+        home.stop()
+        return "已停止居家活动。已发出的操作不会自动撤销，重新启用需要在管理台确认。", {}
+    query = re.fullmatch(
+        r"(?:请|帮我)?(?:查询|查一下|查|搜索)(?:我的|个人|生活)?知识库[ ：:，,]*(.{1,500})", words
+    )
+    skill = re.fullmatch(r"使用学到的技能[ ：:]+(\S{1,160})\s+(.{1,4000})", words, re.DOTALL)
+    reuse = re.fullmatch(r"用已学方法处理[ ：:]+(.{1,4000})", words, re.DOTALL)
+    recent = words in ("你刚才在家做了什么", "你在家做了什么", "居家活动记录")
+    motive = words in (
+        "你为什么想在家玩游戏",
+        "你在家是怎么选的",
+        "你在家的时候在想什么",
+        "为什么选这个活动",
+    )
+    try:
+        if (
+            not reuse
+            and not skill
+            and not query
+            and not recent
+            and not motive
+            and words not in COMMANDS
+        ):
+            local = command(home, words, turn_id)
+            if local is not None:
+                return local
+            if re.match(
+                r"^(?:请|帮我)?(?:查询|搜索|查一下|查).{0,12}知识库|^(?:使用学到的技能|用已学方法处理|学习生活资料)",
+                words,
+            ):
+                return (
+                    "聊天仅使用生活空间。可以说“查我的知识库 关键词”，工作和研究资料请在管理台选择对应空间。",
+                    {},
+                )
+            return None
+        if skill or reuse:
+            from .home_learning import apply_in_chat
+
+            return apply_in_chat(home, skill[1] if skill else None, skill[2] if skill else reuse[1])
+        if query:
+            from .home_research import research
+
+            with home.db.sessions() as s:
+                check_enabled(s)
+                result = research(s, query[1])
+            if result["mode"] != "rag":
+                hits = result["hits"]
+                label = "动态专题" if result["mode"] == "wiki" else "多轮核对"
+                lines = [f"{label} · {result['rounds']} 轮", result["answer"]]
+                lines.extend(
+                    f"[{i}] 《{r['title']}》第 {r['version']} 版，{r['location']}"
+                    for i, r in enumerate(hits, 1)
+                )
+                lines.extend("缺少证据 · " + gap for gap in result["gaps"])
+                return "\n".join(lines), {r["id"]: r["revision"] for r in hits}
+            hits = home.lookup(query[1], 5)["results"]
+            if not hits:
+                return "当前知识库里没找到足够的原文。可以补充文件名或关键词。", {}
+            lines = [
+                f"《{r['title']}》第 {r['version']} 版，{r['location']}\n{r['quote']}" for r in hits
+            ]
+            return "我找到了以下原文。\n\n" + "\n\n".join(lines), {r["id"]: r["revision"] for r in hits}
+        if motive:
+            with home.db.sessions() as s:
+                check_enabled(s)
+                game_only = words == "你为什么想在家玩游戏"
+                match = next(
+                    (
+                        r
+                        for r in _history(s)
+                        if r["autonomous"]
+                        and r["status"] == "completed"
+                        and (not game_only or r["activity"] == "game")
+                    ),
+                    None,
+                )
+                if not match:
+                    return "我还没有可以解释的自主活动记录。", {}
+                parts = [match.get("wish"), match["reason"], match.get("lesson")]
+                return "\n".join(filter(None, parts)), {}
+        if recent:
+            with home.db.sessions() as s:
+                check_enabled(s)
+                last = _history(s, 1)
+                if not last:
+                    return "家里还没有活动记录。", {}
+                item = last[0]
+                for rid in item.get("source_ids", []):
+                    row = s.get(Record, rid)
+                    if not row or row.status != "active":
+                        return "上次阅读的资料已经撤回。", {}
+                return item.get("summary", "我还在处理这次活动。"), {
+                    rid: s.get(Record, rid).revision for rid in item.get("source_ids", [])
+                }
+        receipt = home.run(Action(activity=COMMANDS[words]), key="home-turn:" + turn_id)
+        return receipt.get("summary", "正在处理。"), {rid: 1 for rid in receipt.get("source_ids", [])}
+    except HTTPException as exc:
+        if exc.detail == "space_tool_disabled":
+            return "生活空间已停用这项工具，可以在空间设置中调整。", {}
+        if exc.detail == "skill_input_mismatch":
+            return "这份输入不符合已验证的样例，暂时无法套用这个方法。", {}
+        if exc.detail == "home_activity_denied":
+            return "这个活动还没获准，请在管理台的「Fairy 的家」里检查活动范围。", {}
+        if exc.detail == "home_busy":
+            return "我还有一项活动没结束，暂时没有开始新的操作。", {}
+        return "请先在管理台的「Fairy 的家」确认这台 Mac 并开启居家活动。", {}

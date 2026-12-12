@@ -175,7 +175,7 @@ class Service:
         if record.kind == "turn" and record.status in ("failed", "interrupted"):
             # A model failure does not retract the owner's successfully uploaded file.
             data = json.loads(record.payload)
-            return bool(record.scope == "owner" and data.get("media_type") in ("file", "image")
+            return bool(record.scope == "owner" and data.get("media_type") in ("file", "image", "video")
                         and data.get("media_ref") and "user" not in data.get("hidden_roles", [])
                         and not data.get("retried_by"))
         return self.source_eligible(record) and (session is None or self.turn_source_visible(session, record))
@@ -265,10 +265,10 @@ class Service:
             for turn in recent:
                 d = json.loads(turn.payload)
                 route = d.get("model_route") or {}
-                if route.get("provider") == "iphone_location":
-                    continue  # A past phone fix is neither live context nor model input.
+                if route.get("provider") in ("iphone_location", "home"):
+                    continue  # Private receipts and quotations never enter future model prompts.
                 origin = route.get("attachment_source_turn_id")
-                if not origin and d.get("media_type") in ("image", "file"):
+                if not origin and d.get("media_type") in ("image", "file", "video"):
                     origin = turn.id
                 if origin and origin != attachment_source:
                     continue
@@ -410,6 +410,8 @@ class Service:
             cached = self.replay(s, key, body, compatible_body=compatible)
             if cached is not None:
                 if cached.get("kind") == "turn":
+                    if owner_chat is False and cached.get("owner_chat") is not False:
+                        fail(403, "master_token_required")
                     self.active_topic(s, cached.get("session_id") or "legacy")
                 return dict(cached, _replayed=True)
             if not session_id:

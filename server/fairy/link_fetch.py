@@ -71,6 +71,14 @@ class ArticleParser(HTMLParser):
             self.parts.append(data)
 
 
+class RedirectDenied(ValueError):
+    """Report a redirect to a caller without following it or logging the URL."""
+
+    def __init__(self, status, location):
+        super().__init__("link_http_status_" + str(status))
+        self.location = location
+
+
 def fetch_text(url):
     u = validate_url(url)
     address = public_addresses(u.hostname)[0]
@@ -90,6 +98,8 @@ def fetch_text(url):
             },
         )
         response = conn.getresponse()
+        if response.status in (301, 302, 303, 307, 308):
+            raise RedirectDenied(response.status, response.getheader("Location", ""))
         if response.status != 200:
             raise ValueError("link_http_status_" + str(response.status))
         kind = response.getheader("Content-Type", "").split(";")[0].strip().lower()

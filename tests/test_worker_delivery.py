@@ -76,3 +76,18 @@ def test_worker_failure_preserves_due_reminder(db, tmp_path, monkeypatch):
     assert status["background_error"] == "RuntimeError"
     assert "private detail" not in str(status)
     assert worker.dispatch_due_reminders(db) == []
+
+def test_push_can_skip_twenty_backing_off_targets(db, monkeypatch):
+    push.register(db, "mac", "sandbox", "f"*64)
+    with db.tx() as s:
+        device, = push._installations(s)
+        device.created_at = "2020-01-01T00:00:00+00:00"
+        for _ in range(20):
+            row = db.add(s,"owner","initiative_delivery",
+                         {"turn_id":"early","session_id":"test",
+                          "attempts":{device.id:{"after":"2099-01-01T00:00:00+00:00"}}},"queued")
+            row.created_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    target = enqueue(db)
+    monkeypatch.setattr(initiative, "deliverable", lambda *a, **kw: True)
+    claim = push._claim(db, datetime.now(timezone.utc))
+    assert claim and claim[0] == target

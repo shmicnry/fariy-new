@@ -1,0 +1,373 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+enum HomeOperation: Equatable {
+    case open, observe, scan
+    case key(CGKeyCode)
+    case button(String)
+}
+
+private let denied = BridgeError(errorDescription: "mac_home_action_denied")
+private let mismatch = BridgeError(errorDescription: "focus_mismatch")
+private let unavailable = BridgeError(errorDescription: "home_source_unavailable")
+private let accessibility = BridgeError(errorDescription: "accessibility_permission_required")
+
+struct HomeRequest: Decodable {
+    let activity: String
+    let action: String
+    let bundleID: String
+    var path: String?
+    var control: String?
+    var appPath: String?
+    var device: UInt64?
+    var inode: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case activity, action, path, control, device, inode
+        case bundleID = "bundle_id"
+        case appPath = "app_path"
+    }
+
+    func operation(isGame: Bool = false) throws -> HomeOperation {
+        guard !bundleID.isEmpty, control == nil || action == "click" else { throw denied }
+        let extensions: [String]
+        switch activity {
+        case "douyin" where ["com.apple.Safari", "com.google.Chrome"].contains(bundleID):
+            extensions = []
+        case "read" where ["com.apple.Preview", "com.apple.iBooksX", "com.apple.TextEdit"].contains(bundleID):
+            extensions = ["pdf", "epub", "txt", "md", "rtf", "docx"]
+        case "music"
+        where ["com.apple.Music", "com.apple.QuickTimePlayerX", "org.videolan.vlc"].contains(bundleID):
+            extensions = ["mp3", "wav", "flac", "m4a", "aac", "aiff", "ogg"]
+        case "video"
+        where ["com.apple.QuickTimePlayerX", "com.apple.TV", "org.videolan.vlc"].contains(bundleID):
+            extensions = ["mp4", "mov", "mkv", "m4v", "webm"]
+        case "game" where isGame || bundleID == "com.apple.Chess":
+            extensions = []
+        case "desktop":
+            extensions = []
+        default:
+            throw denied
+        }
+        if let path {
+            guard action == "open", path.hasPrefix("/"),
+                extensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
+            else {
+                throw denied
+            }
+        }
+        switch (activity, action) {
+        case (_, "open"): return .open
+        case (_, "observe"): return .observe
+        case ("game", "scan"), ("douyin", "scan"): return .scan
+        case ("douyin", "next"), ("game", "down"): return .key(125)
+        case ("douyin", "previous"), ("game", "up"): return .key(126)
+        case ("game", "left"): return .key(123)
+        case ("game", "right"): return .key(124)
+        case ("read", "next"): return .key(bundleID == "com.apple.iBooksX" ? 124 : 121)
+        case ("read", "previous"): return .key(bundleID == "com.apple.iBooksX" ? 123 : 116)
+        case ("douyin", "play_pause"), ("music", "play_pause"), ("video", "play_pause"):
+            return .key(49)
+        case ("desktop", "click"):
+            guard bundleID == "com.apple.calculator", let control,
+                ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "+", "-", "×", "÷", "=", "AC"].contains(
+                    control)
+            else { throw denied }
+            return .button(control)
+        default: throw denied
+        }
+    }
+
+    // Re-check the identity the server approved immediately before asking Launch Services.
+    func launchURL() throws -> URL? {
+        if activity == "douyin" { return URL(string: "https://www.douyin.com/") }
+        guard let path else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard url.resolvingSymlinksInPath().path == path,
+            let info = try? FileManager.default.attributesOfItem(atPath: path),
+            info[.type] as? FileAttributeType == .typeRegular,
+            (info[.referenceCount] as? NSNumber)?.intValue == 1,
+            let device, let inode,
+            (info[.systemNumber] as? NSNumber)?.uint64Value == device,
+            (info[.systemFileNumber] as? NSNumber)?.uint64Value == inode
+        else { throw unavailable }
+        return url
+    }
+}
+
+func loginRequired(_ labels: [String]) -> Bool {
+    let prompts = [
+        "扫码登录", "扫描二维码登录", "验证码登录", "密码登录", "请先登录", "登录后继续",
+        "登录后观看", "sign in to continue", "log in to continue",
+    ]
+    return labels.contains { label in prompts.contains { label.localizedCaseInsensitiveContains($0) } }
+}
+
+struct HomeFocus {
+    let bundleID: String
+    let pid: pid_t
+    var document: String?
+    var role: String?
+    var secure = false
+    var login = false
+    var webURL: String?
+
+    func validate(_ request: HomeRequest, expectedPID: pid_t) throws {
+        guard bundleID == request.bundleID, pid == expectedPID else { throw mismatch }
+        if request.activity == "douyin" {
+            let wrongPage = BridgeError(errorDescription: "document_mismatch")
+            let locations = [document, webURL].compactMap { $0 }.filter { !$0.isEmpty }
+            guard !locations.isEmpty else { throw wrongPage }
+            for location in locations {
+                guard let url = URL(string: location), url.scheme == "https",
+                    ["www.douyin.com", "douyin.com"].contains(url.host ?? ""),
+                    url.user == nil, url.password == nil, url.port == nil || url.port == 443
+                else { throw wrongPage }
+                if url.path == "/login" { throw BridgeError(errorDescription: "login_required") }
+                guard
+                    ["", "/", "/recommend"].contains(url.path)
+                        || url.path.range(of: #"^/video/[0-9]+/?$"#, options: .regularExpression) != nil
+                else { throw wrongPage }
+            }
+        }
+        if login { throw BridgeError(errorDescription: "login_required") }
+        if secure { throw BridgeError(errorDescription: "unsafe_focus") }
+        if !["open", "observe", "click"].contains(request.action) {
+            let safe = [
+                "AXWindow", "AXWebArea", "AXGroup", "AXScrollArea", "AXImage",
+                "AXList", "AXTable", "AXOutline", "AXStaticText", "AXApplication",
+            ]
+            if !safe.contains(role ?? "") && !(request.activity == "read" && role == "AXTextArea") {
+                throw BridgeError(errorDescription: "unsafe_focus")
+            }
+        }
+    }
+}
+
+private func focusedElement(_ root: AXUIElement, _ key: String) throws -> AXUIElement {
+    guard let value = attribute(root, key as CFString),
+        CFGetTypeID(value) == AXUIElementGetTypeID()
+    else { throw mismatch }
+    return value as! AXUIElement
+}
+
+func matchesCalculatorControl(_ control: String, labels: [String]) -> Bool {
+    let localized = [
+        "+": ["加", "加号", "Add", "Plus"],
+        "-": ["−", "减", "减号", "Subtract", "Minus"],
+        "×": ["乘", "乘以", "Multiply"],
+        "÷": ["除", "除以", "Divide"],
+        ".": ["小数点", "Decimal point"],
+        "=": ["等于", "Equals"],
+        "AC": ["全部清除", "全清", "All Clear"],
+    ]
+    let allowed = [control] + (localized[control] ?? [])
+    return labels.contains { label in allowed.contains { label.caseInsensitiveCompare($0) == .orderedSame } }
+}
+
+private struct WindowContent {
+    var window: AXUIElement?
+    var labels: [String] = []
+    var button: AXUIElement?
+    var webArea: AXUIElement?
+    var ambiguousPage = false
+
+    // Read static labels only. Never export editable values, another browser tab,
+    // the system-wide tree, or any chat content from a general-purpose app.
+    mutating func inspect(_ window: AXUIElement, request: HomeRequest) {
+        guard request.activity != "desktop" || request.bundleID == "com.apple.calculator" else { return }
+        var queue = [(window, false)]
+        var index = 0
+        while index < queue.count && index < 240 {
+            let (element, inWebArea) = queue[index]
+            index += 1
+            let role = textValue(attribute(element, kAXRoleAttribute as CFString))
+            if ["AXTextField", "AXTextArea", "AXComboBox", "AXToolbar", "AXMenuBar"].contains(role) {
+                continue
+            }
+            let web = inWebArea || role == "AXWebArea"
+            if role == "AXWebArea" && !inWebArea {
+                guard webArea == nil else {
+                    ambiguousPage = true
+                    continue
+                }
+                webArea = element
+            }
+            if request.activity != "douyin" || web {
+                if role == "AXStaticText",
+                    let text = textValue(attribute(element, kAXValueAttribute as CFString))
+                {
+                    labels.append(String(text.prefix(160)))
+                } else if role == "AXButton" {
+                    let names = [kAXTitleAttribute, kAXDescriptionAttribute].compactMap {
+                        textValue(attribute(element, $0 as CFString))
+                    }
+                    labels += names.map { String($0.prefix(80)) }
+                    if let control = request.control, matchesCalculatorControl(control, labels: names),
+                        attribute(element, kAXEnabledAttribute as CFString) as? Bool == true
+                    {
+                        button = element
+                    }
+                }
+            }
+            queue += children(element).prefix(min(60, 240 - queue.count)).map { ($0, web) }
+        }
+    }
+}
+
+private func checkActiveApp(_ request: HomeRequest, pid: pid_t, appURL: URL) throws {
+    guard let app = NSWorkspace.shared.frontmostApplication, app.isActive,
+        app.processIdentifier == pid, app.bundleIdentifier == request.bundleID,
+        app.bundleURL?.resolvingSymlinksInPath() == appURL.resolvingSymlinksInPath()
+    else { throw mismatch }
+    if request.action != "open" || request.activity == "douyin" {
+        let front = try focusedElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute)
+        var activePID: pid_t = 0
+        guard AXUIElementGetPid(front, &activePID) == .success, activePID == pid else { throw mismatch }
+    }
+}
+
+private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> WindowContent {
+    try checkActiveApp(request, pid: pid, appURL: appURL)
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.4)
+    let window = try focusedElement(root, kAXFocusedWindowAttribute)
+    var content = WindowContent()
+    content.window = window
+    content.inspect(window, request: request)
+    // Re-read the focused window, element and document after traversing the tree.
+    guard CFEqual(window, try focusedElement(root, kAXFocusedWindowAttribute)) else { throw mismatch }
+    let focused = try focusedElement(root, kAXFocusedUIElementAttribute)
+    let role = textValue(attribute(focused, kAXRoleAttribute as CFString))
+    let secure =
+        textValue(attribute(focused, kAXSubroleAttribute as CFString)) == "AXSecureTextField"
+        || attribute(window, kAXModalAttribute as CFString) as? Bool == true
+    let document = textValue(attribute(window, kAXDocumentAttribute as CFString))
+    if request.activity == "douyin", content.ambiguousPage {
+        throw BridgeError(errorDescription: "document_mismatch")
+    }
+    var webURL: String?
+    if request.activity == "douyin", let page = content.webArea {
+        let url = attribute(page, kAXURLAttribute as CFString)
+        webURL = (url as? URL)?.absoluteString ?? textValue(url)
+        if role == "AXWebArea" && !CFEqual(page, focused) {
+            throw BridgeError(errorDescription: "document_mismatch")
+        }
+    }
+    let focus = HomeFocus(
+        bundleID: request.bundleID, pid: pid, document: document,
+        role: role, secure: secure, login: loginRequired(content.labels), webURL: webURL)
+    try focus.validate(request, expectedPID: pid)
+    try checkActiveApp(request, pid: pid, appURL: appURL)
+    return content
+}
+
+@MainActor
+private func launch(_ request: HomeRequest, appURL: URL) async throws -> pid_t {
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    let url = try request.launchURL()
+    let launched: NSRunningApplication
+    do {
+        if let url {
+            launched = try await NSWorkspace.shared.open(
+                [url], withApplicationAt: appURL, configuration: config)
+        } else {
+            launched = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+        }
+    } catch {
+        throw BridgeError(errorDescription: "application_launch_failed")
+    }
+    let deadline = Date().addingTimeInterval(4)
+    while !launched.isActive && Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+    return launched.processIdentifier
+}
+
+@MainActor
+public func homeAction(_ input: Data) async throws -> [String: Any] {
+    guard input.count <= 32768, let request = try? JSONDecoder().decode(HomeRequest.self, from: input)
+    else { throw denied }
+    let explicit = request.appPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+    guard let url = explicit ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: request.bundleID),
+        let bundle = Bundle(url: url), bundle.bundleIdentifier == request.bundleID
+    else { throw BridgeError(errorDescription: "application_not_found") }
+    let category = bundle.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String ?? ""
+    let operation = try request.operation(
+        isGame: category.hasPrefix("public.app-category.")
+            && (category.hasSuffix("-games") || category == "public.app-category.games"))
+    if operation != .open || request.activity == "douyin" {
+        guard AXIsProcessTrusted() else { throw accessibility }
+    }
+    let pid: pid_t
+    if operation == .open {
+        pid = try await launch(request, appURL: url)
+    } else {
+        guard let active = NSWorkspace.shared.frontmostApplication else { throw mismatch }
+        pid = active.processIdentifier
+    }
+    try checkActiveApp(request, pid: pid, appURL: url)
+    var content = WindowContent()
+    if operation == .open && request.activity == "douyin" {
+        // The browser may still be displaying the preceding tab during navigation.
+        let deadline = Date().addingTimeInterval(4)
+        while true {
+            do {
+                content = try inspect(request, pid: pid, appURL: url)
+                break
+            } catch  where error.localizedDescription == "document_mismatch" && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    } else if operation != .open && operation != .scan {
+        content = try inspect(request, pid: pid, appURL: url)
+    }
+    let proof: String
+    switch operation {
+    case .open: proof = "foreground_verified"
+    case .observe: proof = "foreground_observed"
+    case .scan:
+        content.labels = try await scanWindow(request, pid: pid) {
+            guard let window = try inspect(request, pid: pid, appURL: url).window else { throw mismatch }
+            return window
+        }
+        proof = "window_ocr_observed"
+    case .button:
+        try checkActiveApp(request, pid: pid, appURL: url)
+        guard let button = content.button,
+            AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+        else { throw BridgeError(errorDescription: "mac_home_control_unavailable") }
+        proof = "button_pressed"
+    case .key(let key):
+        guard CGPreflightPostEventAccess() else { throw accessibility }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+            let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)
+        else { throw BridgeError(errorDescription: "mac_home_input_failed") }
+        down.flags = []
+        up.flags = []
+        try checkActiveApp(request, pid: pid, appURL: url)
+        down.postToPid(pid)
+        up.postToPid(pid)
+        proof = "input_posted_effect_unverified"
+    }
+    if operation != .open && operation != .observe && operation != .scan {
+        try await Task.sleep(for: .milliseconds(250))
+        do {
+            let after = try inspect(request, pid: pid, appURL: url)
+            guard let beforeWindow = content.window, let afterWindow = after.window,
+                CFEqual(beforeWindow, afterWindow)
+            else { throw mismatch }
+            content = after
+        } catch  where error.localizedDescription == "login_required" {
+            throw error
+        } catch {
+            // An event already left this process. Do not signal a safe retry.
+            throw BridgeError(errorDescription: "outcome_unknown")
+        }
+    }
+    return [
+        "activity": request.activity, "action": request.action, "bundle_id": request.bundleID,
+        "verification": proof, "focus_verified": true,
+        "observation": try observationSummary(content.labels),
+    ]
+}

@@ -1,6 +1,8 @@
 """Durable extractive study worker with heartbeat, locking, and crash backoff."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import fcntl
 import json
 import os
@@ -422,6 +424,17 @@ def run_cycle(db, autonomy, state_dir, started_at, cycle, *, check_initiative=Tr
     return error is None
 
 
+def home_cycle(db, state_dir):
+    from .home import HomeService
+    try:
+        HomeService(db, state_dir).tick()
+    except Exception as exc:
+        # Avoid exposing file names or content in the worker log.
+        logging.getLogger(__name__).warning("Home cycle failed: %s", type(exc).__name__)
+        return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -455,7 +468,8 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    with WorkerLock(state_dir):
+    with WorkerLock(state_dir), ThreadPoolExecutor(max_workers=1, thread_name_prefix="fairy-home") as pool:
+        pending = None
         cycle = 0
         failures = 0
         next_initiative = 0.0
@@ -465,8 +479,11 @@ def main():
             if due:
                 next_initiative = time.monotonic() + 60
             healthy = run_cycle(db, autonomy, state_dir, started_at, cycle, check_initiative=due)
+            # A slow reader or native app must not delay reminders and the worker heartbeat.
+            if due and not stopping and (pending is None or pending.done()):
+                pending = pool.submit(home_cycle, db, state_dir)
             if args.once:
-                break
+                return 1 if pending is not None and not pending.result() else 0
             failures = 0 if healthy else min(failures + 1, 5)
             delay = min(args.interval * (2**failures), 60)
             deadline = time.monotonic() + delay

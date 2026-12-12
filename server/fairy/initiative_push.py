@@ -92,7 +92,8 @@ def _claim(db, now, *, configured=True):
         devices = _installations(s)
         queued = s.scalars(select(Record).where(*pending, Record.created_at >= recent,
                             Record.created_at <= now.isoformat())
-                            .order_by(Record.created_at, Record.id).limit(20)).all()
+                            .order_by(Record.created_at, Record.id)
+                            .execution_options(yield_per=20))
         for row in queued:
             data = json.loads(row.payload)
             receipts = data.setdefault("attempts", {})

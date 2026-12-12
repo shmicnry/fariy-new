@@ -1,0 +1,303 @@
+import {growthPanel} from './home_growth.js';
+import {spacePanel} from './home_spaces.js';
+
+const activities = {
+    game: '玩游戏', read: '看书', music: '听歌', video: '看视频', douyin: '浏览抖音', desktop: '操作应用'
+};
+const controls = {
+    douyin: ['next', 'previous', 'play_pause', 'scan'], read: ['next', 'previous'],
+    music: ['play_pause'], video: ['play_pause'], game: ['up', 'down', 'left', 'right', 'scan'],
+    desktop: ['click']
+};
+const actions = {
+    open: '打开', observe: '核对前台', next: '下一项', previous: '上一项', scan: '识别窗口状态',
+    play_pause: '播放或暂停', up: '上', down: '下', left: '左', right: '右', click: '计算器按键'
+};
+const states = {
+    running: '进行中', completed: '已执行', cancelled: '已停止', unknown: '待核实',
+    blocked: '待协助', revoked: '已撤回'
+};
+
+export async function homePanel(ui, config) {
+    const {el, api, panel, button, confirmButton, controlLabel, validateFields} = ui;
+    const home = panel('Fairy 的家');
+    home.classList.add('home-panel');
+    const note = text => el('p', text, 'muted');
+    const bar = (...items) => {
+        const div = el('div', undefined, 'button-row');
+        div.append(...items);
+        return div;
+    };
+    const input = (group, label, tag = 'input', options = {}) => {
+        const item = el(tag);
+        controlLabel(label, item, group, options);
+        return item;
+    };
+    const check = (group, label, value) => {
+        const box = el('input');
+        box.type = 'checkbox';
+        box.checked = value;
+        const row = el('label', undefined, 'check');
+        row.append(box, el('span', label));
+        group.append(row);
+        return box;
+    };
+    const number = (group, label, value, min, max) => {
+        const item = input(group, label);
+        Object.assign(item, {type: 'number', min, max, value, required: true});
+        return item;
+    };
+    const select = (group, label, values) => {
+        const item = input(group, label, 'select');
+        for (const [value, name] of Object.entries(values)) item.append(new Option(name, value));
+        return item;
+    };
+    const section = (label, open = false) => {
+        const area = el('details', undefined, 'record-disclosure');
+        area.open = open;
+        area.append(el('summary', label));
+        home.append(area);
+        return area;
+    };
+
+    // Stop stays usable while an action or a media import is in flight.
+    const stop = button('立即停止', async () => {
+        await api('home/stop', 'POST');
+        await ui.refresh();
+    }, 'danger');
+    const reload = button('刷新家中状态', ui.refresh, 'secondary');
+    home.append(bar(stop, reload));
+    let state, contact;
+    try {
+        [state, contact] = await Promise.all([api('home/status'), api('initiative/preferences')]);
+    } catch {
+        home.append(note('暂时读不到家庭设置。请检查后端版本和主人登录状态。'));
+        return home;
+    }
+
+    const prefs = state.preferences;
+    const active = prefs.enabled && state.same_machine;
+    const env = state.environment;
+    const status = !state.same_machine ? '已换机，重新授权前不会执行' :
+        !active ? '未启用' : prefs.autonomous ? '可自主活动' : '只听你的指令';
+    home.append(el('h3', status), note(state.directory),
+        note([env.system, env.architecture, env.cores + ' 核', '可用内存 ' + env.memory_mib + ' MiB',
+            '可用空间 ' + env.free_mib + ' MiB', env.gui ? '有桌面会话' : '无桌面会话'].join(' · ')));
+
+    const update = async (path, method = 'POST', data) => {
+        const result = await api('home/' + path, method, data);
+        if (home.isConnected) await ui.refresh();
+        return result;
+    };
+    for (const issue of state.help) {
+        const row = el('article', undefined, 'memory-row');
+        row.append(el('h3', '需要你帮忙'), el('p', issue.message));
+        if (active) row.append(button('已处理', () => update('help/' + issue.id + '/resolve'), 'secondary'));
+        home.append(row);
+    }
+
+    const settings = section('我的日常与性格', !active);
+    const enabled = check(settings, '启用居家活动', active);
+    const autonomous = check(settings, '允许自主活动', active && prefs.autonomous);
+    const autoLearn = check(settings, '自动学习', active && prefs.auto_learn);
+    settings.append(note('同时允许自主活动后，Fairy 可以从生活空间里获准的书籍和影音中收录并学习资料。'));
+    const localChoice = check(settings, '让本机模型在相近的兴趣中选择', prefs.local_choice);
+    const desktop = check(settings, '允许操作这台 Mac 的桌面', active && prefs.desktop_enabled);
+    settings.append(note('允许桌面操作后，Fairy 可在设备授权范围内打开应用、核对窗口及执行限定按键。自行安排时会避开静默时段和正在使用的桌面。'));
+    settings.append(note('已登记的应用 · ' + (config.mac_execute && config.mac_allowed_apps?.join('、') || '请先到“授权范围”配置并保存')));
+    const style = select(settings, '表达习惯', {curious: '好奇爱钻研', quiet: '安静简洁', playful: '俏皮，有点小脾气'});
+    style.value = prefs.temperament;
+    const limits = el('div', undefined, 'home-grid');
+    const interval = number(limits, '最短间隔（分钟）', prefs.interval_minutes, 10, 1440);
+    const daily = number(limits, '每天最多自主活动（次）', prefs.daily_limit, 0, 48);
+    const choices = el('div', undefined, 'home-grid');
+    settings.append(limits, note('勾选允许的活动。兴趣从 0 到 5，0 代表只在你明确要求时执行。通用应用操作只接受手动请求。'), choices);
+    const boxes = {}, weights = {};
+    for (const [kind, label] of Object.entries(activities)) {
+        const cell = el('div');
+        boxes[kind] = check(cell, label, prefs.activities.includes(kind));
+        if (kind !== 'desktop') weights[kind] = number(cell, label + '兴趣', prefs.interests[kind] ?? 3, 0, 5);
+        choices.append(cell);
+    }
+    settings.append(button('保存居家设置', async () => {
+        const selected = Object.keys(boxes).filter(k => boxes[k].checked);
+        if (!selected.length) {
+            ui.showToast('请至少选择一种活动。');
+            return false;
+        }
+        for (const control of [interval, daily, ...Object.values(weights)]) {
+            if (!control.reportValidity()) return false;
+        }
+        await update('preferences', 'PUT', {
+            revision: prefs.revision, enabled: enabled.checked, autonomous: enabled.checked && autonomous.checked,
+            auto_learn: enabled.checked && autoLearn.checked, local_choice: localChoice.checked,
+            desktop_enabled: enabled.checked && desktop.checked, activities: selected, temperament: style.value,
+            daily_limit: daily.valueAsNumber, interval_minutes: interval.valueAsNumber,
+            interests: Object.fromEntries(Object.entries(weights).map(([k, w]) => [k, w.valueAsNumber]))
+        });
+    }));
+
+    const contactArea = section('求助与安静时段');
+    const allow = check(contactArea, '允许 Fairy 主动发消息', contact.enabled);
+    contactArea.append(note('全局主动联系设置。关闭时仍可在此查看求助。推送还需要手机已注册通知。时间按上海时区计算。'));
+    const hours = ['quiet_start', 'quiet_end'].map((key, i) => {
+        const item = input(contactArea, i ? '结束静默' : '开始静默');
+        Object.assign(item, {type: 'time', required: true, value: contact[key]});
+        return item;
+    });
+    contactArea.append(button('保存联系设置', async () => {
+        if (!hours.every(item => item.reportValidity())) return false;
+        await api('initiative/preferences', 'PATCH', {
+            enabled: allow.checked, quiet_start: hours[0].value, quiet_end: hours[1].value
+        });
+        await ui.refresh();
+    }));
+    if (!active) return home;
+
+    const run = args => update('actions', 'POST', args);
+    const quick = bar();
+    if (prefs.activities.includes('game')) quick.append(button('玩一局', () => run({activity: 'game'})));
+    if (prefs.activities.includes('read')) quick.append(button('读一本书', () => run({activity: 'read'})));
+    if (prefs.desktop_enabled && prefs.activities.includes('douyin')) {
+        quick.append(button('打开抖音', () => run({activity: 'douyin'})));
+    }
+    home.append(quick);
+    if (prefs.desktop_enabled) {
+        const desk = section('桌面操作');
+        desk.append(note('请保持目标应用在前台。输入只允许固定的播放器控制、翻页、游戏方向键和计算器按键。'));
+        const activity = select(desk, '使用场景', Object.fromEntries(prefs.activities.map(k => [k, activities[k]])));
+        const application = select(desk, '目标应用', {'': '自动匹配', ...Object.fromEntries((config.mac_allowed_apps || []).map(k => [k, k]))});
+        const command = select(desk, '执行动作', {});
+        const key = select(desk, '计算器按键', Object.fromEntries([...Array.from('0123456789+-×÷=.'), 'AC'].map(k => [k, k])));
+        const toggle = () => { key.closest('label').hidden = command.value !== 'click'; };
+        const draw = () => {
+            command.replaceChildren(...['open', 'observe', ...controls[activity.value]].map(k => new Option(actions[k], k)));
+            toggle();
+        };
+        activity.addEventListener('change', draw);
+        command.addEventListener('change', toggle);
+        draw();
+        desk.append(button('执行一次', async () => {
+            if (activity.value === 'desktop' && !application.value) {
+                ui.showToast('请指定一个已授权应用。');
+                return false;
+            }
+            await run({activity: activity.value, action: command.value, application: application.value,
+                control: command.value === 'click' ? key.value : ''});
+        }));
+    }
+
+    const recent = state.recent;
+    if (recent.length) {
+        const last = recent[0];
+        home.append(el('h3', '最近一次 · ' + states[last.status]), el('p', last.summary || '正在执行…'), note(last.reason));
+        if (last.wish) home.append(note('当时的想法 · ' + last.wish));
+        if (last.lesson) home.append(note(last.lesson));
+        if (last.observation) home.append(note(last.observation));
+        const log = section('查看活动与调整偏好');
+        for (const item of recent) {
+            const row = el('article', undefined, 'memory-row');
+            row.append(el('h3', activities[item.activity] + ' · ' + states[item.status]),
+                note(new Date(item.created_at).toLocaleString() + ' · ' + item.reason), el('p', item.summary || '处理中…'));
+            if (item.wish) row.append(note(item.wish));
+            if (item.lesson) row.append(note(item.lesson));
+            if (item.status === 'completed') {
+                row.append(note('当前反馈 ' + (state.feedback[item.activity] ?? 0)),
+                    bar(...[['多做', 2], ['少做', -2], ['重置偏好', 0]].map(([name, score]) =>
+                        button(name, () => update('actions/' + item.id + '/feedback', 'POST', {score}), 'secondary'))));
+            }
+            log.append(row);
+        }
+    }
+
+    const compartment = await spacePanel({ui, home, bar, note, section, select, input, check, update});
+    if (!compartment) return home;
+    const {space, path, payload, original, sharing, canSearch, canImport} = compartment;
+    state = {...state, ...compartment.state};
+    if (canImport) {
+        const title = input(home, '笔记标题', 'input', {required: true, maxChars: 160});
+        const text = input(home, '笔记正文', 'textarea', {required: true, maxChars: 256000, rows: 3});
+        home.append(note('同名笔记会更新版本，只检索当前版本。'), button('收录笔记', async () => {
+            if (!validateFields(title, text)) return false;
+            await update('knowledge', 'POST', payload({title: title.value, text: text.value}));
+        }));
+        const article = section('收录公开网页');
+        const webTitle = input(article, '网页标题', 'input', {required: true, maxChars: 160});
+        const url = input(article, '公开网页地址', 'input', {required: true, maxChars: 2000});
+        url.type = 'url';
+        article.append(note('只读取授权域名的公开 HTTPS 正文。请使用不含查询参数的文章原址。视频、登录页和跳转短链请改用有权处理的原文件。'),
+            button('收录网页', async () => {
+                if (!validateFields(webTitle, url) || !url.reportValidity()) return false;
+                await update('knowledge/link', 'POST', payload({title: webTitle.value, url: url.value}));
+            }));
+    }
+
+    if (space === 'life' && canSearch) {
+        const topics = section('专题草稿与批注');
+        topics.append(note('草稿从当前有效的原文中提取。手写批注单独保存，原文撤回后请自行检查批注和已下载的副本。'));
+        const showTopic = async id => {
+            const endpoint = 'home/topics/' + id;
+            const topic = await api(endpoint);
+            const body = el('div', undefined, 'home-original');
+            const notes = input(body, '手写批注', 'textarea', {maxChars: 16000, rows: 5});
+            notes.value = topic.notes;
+            notes.dispatchEvent(new Event('input'));
+            const download = el('a', '导出 Markdown', 'button button-secondary');
+            download.href = '/v2/' + endpoint + '/export';
+            download.download = 'fairy-' + id + '.md';
+            body.append(bar(button('保存批注', async () => {
+                if (!validateFields(notes)) return false;
+                const saved = await api(endpoint + '/notes', 'PUT', {revision: topic.revision, notes: notes.value});
+                topic.revision = saved.revision;
+            }), download), el('h3', '自动草稿'));
+            if (!topic.draft.length) body.append(note('还没有相关的原文。'));
+            for (const change of topic.changes.filter(item => item.previous_version)) {
+                body.append(note(change.title + ' 已从第 ' + change.previous_version + ' 版更新到第 ' + change.version + ' 版。'));
+            }
+            for (const item of topic.draft) {
+                body.append(el('h4', item.title + ' · 第 ' + item.version + ' 版'), note(item.location), el('p', item.quote));
+            }
+            ui.openDialog(topic.title, body, {variant: 'drawer', dismissOnBackdrop: false});
+        };
+        topics.append(bar(button('主动联系', () => showTopic('initiative'), 'secondary'),
+            button('记忆与遗忘', () => showTopic('memory'), 'secondary')));
+    }
+
+    const library = section('最近收录 · ' + state.knowledge.length + ' 条');
+    if (state.knowledge.length) library.append(note('共享只允许其他空间在智能研读时引用当前版本。更新或撤回资料后，共享随之失效。'));
+    for (const item of state.knowledge) {
+        const row = el('article', undefined, 'memory-row');
+        row.append(bar(el('span', item.title + ' · 第 ' + item.version + ' 版'), original(item.id),
+            confirmButton('撤回', '撤回这份知识', '将移除检索结果和关联引用。保留原文件、版本号和既有备份。',
+                () => update(path('knowledge/' + item.id), 'DELETE'))), sharing(item.id));
+        library.append(row);
+    }
+    const shelf = section('书房与影音 · ' + state.sources.length + ' 份');
+    if (canImport) {
+        shelf.append(note('书籍上限 8 MiB，影音上限 128 MiB。音视频分析限 64 MiB、5 分钟以内。请先上传，再点击收录。'));
+        const type = select(shelf, '存放位置', {read: '书房', music: '音乐', video: '视频'});
+        const file = input(shelf, '本地文件');
+        file.type = 'file';
+        file.required = true;
+        shelf.append(button('上传到家中', async () => {
+            if (!file.reportValidity()) return false;
+            const endpoint = 'shelf/' + type.value + '?filename=' + encodeURIComponent(file.files[0].name);
+            await update(path(endpoint), 'POST', file.files[0]);
+        }));
+    }
+
+    for (const item of state.sources) {
+        const row = bar(el('span', item.title));
+        if (canImport) row.append(button('收录到知识库', () => update(path('knowledge/import/' + item.id))));
+        if (space === 'life' && prefs.activities.includes(item.kind) && (item.kind === 'read' || prefs.desktop_enabled)) {
+            row.append(button(activities[item.kind], () => run({activity: item.kind, source: item.id}), 'secondary'));
+            if (item.kind === 'read' && prefs.desktop_enabled) {
+                row.append(button('用阅读器打开', () => run({activity: 'read', action: 'open', source: item.id}), 'secondary'));
+            }
+        }
+        shelf.append(row);
+    }
+    await growthPanel({ui, home, space, state, bar, note, section, select, input, check, update});
+    home.append(button('同步分类目录', () => update('sync'), 'secondary'));
+    return home;
+}

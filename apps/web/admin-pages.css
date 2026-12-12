@@ -315,3 +315,20 @@ main[data-route="cards"] .card-workspace { grid-template-columns:minmax(0,1fr); 
     main[data-route="models"] .model-save-actions button,
     .workspace-view .template-list > .flow-choice { min-height: 44px; }
 }
+
+.home-panel, .home-original { overflow-wrap: anywhere; }
+.home-original p { white-space: pre-wrap; }
+.home-original .button-row { flex-wrap: wrap; }
+.home-panel .home-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+    gap: 12px 18px;
+    margin-block: 12px;
+}
+.home-panel .button-row { flex-wrap: wrap; align-items: center; margin-block: 12px; }
+.home-panel .button-row > span { flex: 1 1 12rem; }
+.home-panel :is(.field, input, select, textarea, details) { min-width: 0; max-width: 100%; }
+.home-panel .record-disclosure > summary { justify-content: flex-start; gap: 8px; }
+.home-panel .check { margin-block: 10px; }
+.home-panel .field[hidden] { display: none; }
+.home-panel :is(h3, h4) { margin-top: 18px; }

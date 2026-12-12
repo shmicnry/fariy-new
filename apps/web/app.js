@@ -151,15 +151,16 @@ const beginRouteLoading = route => {
 };
 async function apiResponse(path, method = 'GET', body, signal) {
     const headers = {};
+    const binary = body instanceof Blob;
     if (body) {
-        headers['Content-Type'] = 'application/json';
+        headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
         headers['Idempotency-Key'] = crypto.randomUUID()
     }
     const r = await fetch('/v2/' + path, {
         signal,
         method,
         headers,
-        body: body ? JSON.stringify(body) : undefined
+        body: binary ? body : body ? JSON.stringify(body) : undefined
     });
     if (!r.ok) {
         let detail;
@@ -309,7 +310,10 @@ const closeDialog = () => {
 const showToast = (message, tone = 'success') => {
     const toast = el('div', message, `toast toast-${tone}`);
     toast.setAttribute('role', tone === 'error' ? 'alert' : 'status');
-    $('toastRegion').append(toast);
+    const region = $('toastRegion');
+    // Keep outstanding errors visible when several actions finish together.
+    if (tone === 'success') region.querySelector('.toast-success')?.remove();
+    region.append(toast);
     requestAnimationFrame(() => toast.classList.add('visible'));
     setTimeout(() => {
         toast.classList.remove('visible');

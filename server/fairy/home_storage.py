@@ -1,0 +1,459 @@
+"""Private, disposable views of eligible owner records alongside owner-managed media."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import stat
+from itertools import islice, zip_longest
+from pathlib import Path
+from uuid import uuid4
+
+from sqlalchemy import select, text, union_all
+
+from .home_spaces import FOLDERS
+from .mac_file_shares import walk
+from .persona import read_persona
+from .service import Service
+from .store import Record
+
+MEDIA = {"书房": "read", "文档": "read", "音乐": "music", "视频": "video"}
+EXTENSIONS = {
+    "read": {".txt", ".md", ".pdf", ".epub", ".rtf", ".docx"},
+    "music": {".mp3", ".wav", ".flac", ".m4a", ".aac", ".aiff", ".ogg"},
+    "video": {".mp4", ".mov", ".mkv", ".m4v", ".webm"},
+}
+# Select fields explicitly. In particular never serialize credentials, device tokens,
+# HTTP endpoints, paths, raw desktop observations, conversations or pending proposals.
+VIEWS = {
+    "config": (
+        "设置",
+        "通用",
+        (
+            "daily_minutes pet_enabled pet_skin mac_execute mac_file_write "
+            "mac_allowed_apps autonomy_enabled autonomy_daily_minutes autonomy_daily_items "
+            "autonomy_topic_enabled autonomy_topics source_refresh_enabled source_refresh_interval_hours"
+        ),
+    ),
+    "model_config": (
+        "设置",
+        "模型",
+        (
+            "ollama_model cloud_enabled cloud_model memory_mode smart_task_routing "
+            "local_context_window local_max_output_tokens cloud_context cloud_daily_request_limit"
+        ),
+    ),
+    "initiative_preferences": (
+        "设置",
+        "主动联系",
+        "enabled reflection_enabled quiet_start quiet_end daily_limit weekly_limit",
+    ),
+    "home_preferences": (
+        "设置",
+        "日常生活",
+        (
+            "enabled activities temperament interval_minutes daily_limit "
+            "desktop_enabled autonomous auto_learn local_choice interests"
+        ),
+    ),
+    "skill_package": ("技能", "工具", "name version purpose permissions installed enabled quarantined"),
+    "acquired_skill": ("技能", "习得技能", "title summary executable"),
+    "material": ("知识", "资料", "title source_type"),
+    "world_claim": ("知识", "有出处的主张", "subject predicate value quote verification"),
+    "home_space": ("设置", "知识空间", "space goal tools"),
+    "home_knowledge": ("知识", "本地学习", "space title source_type version text"),
+    "home_learning": ("学习成果", "自主研读", "space title summary verified checks"),
+    "home_recipe": ("技能", "已验证方法", "space title method checks uses"),
+    "home_task": ("经历", "任务回执", "space kind activity checkpoint attempts"),
+    "course": ("学习成果", "课程", "title stage mastered read_chunks total_chunks notes notes_method"),
+    "practice": ("学习成果", "练习", "evaluation score feedback"),
+    "goal": ("学习成果", "学习目标", "title summary verification"),
+    "evolution_lesson": ("学习成果", "实验心得", "lesson"),
+    "memory": ("个人档案", "已确认记忆", "subject category text"),
+    "home_activity": (
+        "经历",
+        "日常活动",
+        "activity action reason summary verification finished_at autonomous decided_by wish lesson",
+    ),
+    "home_interest": ("兴趣", "日常兴趣", "activity score reason"),
+    "home_help": ("求助", "需要帮助", "activity code message"),
+}
+CATEGORIES = tuple(dict.fromkeys(category for category, _, _ in VIEWS.values()))
+MAX_RECORDS = 100
+SENSITIVE = re.compile(
+    r"密码|密钥|口令|验证码|私钥|凭证|令牌|身份证|银行卡|别记|不要记|保密|秘密|"
+    r"password|passwd|secret|credential|authorization|bearer\s|token\b|api.?key|"
+    r"\bsk-[a-z0-9_-]{6,}|-----BEGIN|://\S+[@?#]|/(?:Users|Volumes|private)/",
+    re.IGNORECASE,
+)
+GUIDE = """Fairy 的家 · 使用说明
+
+「书房」「文档」可放 TXT、Markdown（.md）、PDF、DOCX，上传上限为 8 MiB。
+EPUB 和 RTF 可交给 Mac 阅读应用打开，内置阅读器暂不支持提取这两种格式。
+「音乐」支持 MP3、WAV、M4A、AAC、AIFF、FLAC 和 Ogg。
+「视频」支持 MP4、MOV、M4V、MKV 和 WebM。
+音视频单个文件可上传至 128 MiB。本机分析限 64 MiB 和 5 分钟，长文件请分段。
+各分类下的「工作空间」「研究空间」子目录独立管理，其余归生活空间。
+可手动导入。启用自主学习后，Fairy 可以分析生活空间内已允许的资料。
+可按主题创建最多三级子文件夹。自动发现会跳过隐藏文件和链接。
+
+「设置」「个人档案」「技能」「知识」「学习成果」「经历」「兴趣」「求助」会自动更新。
+各目录的「当前记录.json」按类型列出最近 100 条可展示记录，长文仅显示摘要。
+请通过 Fairy 修改或撤回记录。手动改动自动生成的文件会在同步时被覆盖。
+
+这些资料仅供本人使用，请勿共享目录。完整历史和原始设置保存在 PostgreSQL。
+同机迁移请使用 Fairy 安装器重新选择数据目录。跨机可用 scripts/fairy_home.py export
+导出包含数据库和文件的独立备份。备份未加密，请自行保管，并单独保存校验摘要。
+请不要直接复制运行中的数据库。换机后需重新设置登录密码和本机密钥。
+"""
+
+
+def _write(directory, name, content):
+    """Publish a complete private file without crossing links or rewriting unchanged data."""
+    data = content.encode("utf-8")
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return _publish(directory, name, data)
+    with os.fdopen(fd, "rb") as current:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("home_file_not_private")
+        old = current.read(len(data) + 1)
+        if stat.S_IMODE(info.st_mode) == 0o600 and old == data:
+            return
+        # The first two lines identify the generated guide or JSON document.
+        if old.split(b"\n", 2)[:2] != data.split(b"\n", 2)[:2]:
+            raise OSError("home_file_conflict")
+    _publish(directory, name, data, replace=True)
+
+
+def _publish(directory, name, data, *, replace=False):
+    temporary = f".fairy-{uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+        if replace:
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        else:
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+def _display(value):
+    if isinstance(value, str):
+        # Scan the displayed excerpt plus a margin for a credential crossing its boundary.
+        return (
+            None
+            if SENSITIVE.search(value[:2100])
+            else value[:2000] + ("…" if len(value) > 2000 else "")
+        )
+    if isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, list):
+        return [
+            item
+            for item in value[:32]
+            if isinstance(item, str) and len(item) <= 200 and not SENSITIVE.search(item)
+        ]
+    return None
+
+
+def _view_rows(session):
+    """One indexed page per type and a bounded batch for each dependency level."""
+    pages = []
+    for kind in VIEWS:
+        statuses = (
+            ("active", "completed") if kind in ("home_activity", "goal", "home_task") else ("active",)
+        )
+        pages.append(
+            select(Record)
+            .where(
+                Record.scope == "owner",
+                Record.kind == kind,
+                Record.status.in_(statuses),
+            )
+            .order_by(Record.created_at.desc(), Record.id.desc())
+            .limit(MAX_RECORDS)
+        )
+    rows = session.scalars(select(Record).from_statement(union_all(*pages))).all()
+    rows.sort(key=lambda r: (r.created_at, r.id), reverse=True)
+    known = {row.id: row for row in rows}
+    pending = rows
+    for _ in range(5):
+        missing = set()
+        for row in pending:
+            if row.kind in ("turn", "history_claim") or '"source_ids"' not in row.payload:
+                continue
+            refs = json.loads(row.payload).get("source_ids")
+            if isinstance(refs, list) and len(refs) <= 32:
+                missing.update(ref for ref in refs if isinstance(ref, str) and ref not in known)
+        if not missing or len(known) + len(missing) > 4096:
+            break  # Unresolved references make the derived record ineligible.
+        pending = session.scalars(
+            select(Record).where(
+                Record.scope == "owner",
+                Record.id.in_(missing),
+                Record.status.in_(("active", "completed")),
+            )
+        ).all()
+        known.update((row.id, row) for row in pending)
+    return rows, known
+
+
+def _views(db):
+    output = {category: [] for category in CATEGORIES}
+    profile = read_persona()
+    if profile:
+        output["个人档案"].append(
+            {"类别": "已确认人设", **{k: _display(v) for k, v in profile.items()}}
+        )
+    service = Service(db)
+    with db.sessions() as session:
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        policies = session.scalars(
+            select(Record).where(
+                Record.scope == "owner",
+                Record.kind == "memory_policy",
+                Record.status == "active",
+            )
+        )
+        blocked = {
+            rid for policy in policies for rid in json.loads(policy.payload)["suppressed_source_ids"]
+        }
+        rows, known = _view_rows(session)
+        checked = {}
+
+        def visible(rid, depth=0):
+            if not isinstance(rid, str) or depth > 5 or rid in blocked:
+                return False
+            if rid in checked:
+                return checked[rid]
+            checked[rid] = False  # cycles fail closed
+            row = known.get(rid)
+            if (
+                not row
+                or not service.source_eligible(row)
+                or not service.turn_source_visible(session, row)
+            ):
+                return False
+            if row.kind not in ("turn", "history_claim"):
+                data = json.loads(row.payload)
+                refs = data.get("source_ids", [])
+                if row.kind == "memory" and (data.get("reviewed") is not True or not refs):
+                    return False
+                if (
+                    not isinstance(refs, list)
+                    or len(refs) > 32
+                    or not all(visible(ref, depth + 1) for ref in refs)
+                ):
+                    return False
+            checked[rid] = True
+            return True
+
+        for row in rows:
+            if not visible(row.id):
+                continue
+            category, label, fields = VIEWS[row.kind]
+            values = json.loads(row.payload)
+            entry = {
+                key: _display(values[key]) for key in fields.split() if values.get(key) is not None
+            }
+            interests = values.get("interests")
+            if row.kind == "home_preferences" and isinstance(interests, dict):
+                entry["interests"] = {
+                    key: score
+                    for key, score in interests.items()
+                    if key in ("read", "music", "video", "study", "douyin", "game", "desktop")
+                    and isinstance(score, int)
+                }
+            if not entry or None in entry.values():
+                continue
+            if row.kind == "memory" and values.get("category") in ("preference", "practice_feedback"):
+                category = "兴趣" if values["category"] == "preference" else "经历"
+            output[category].append(
+                {
+                    "类别": label,
+                    "时间": row.created_at,
+                    "状态": row.status,
+                    "编号": row.id,
+                    "版本": row.revision,
+                    **entry,
+                }
+            )
+    return output
+
+
+def _media_kind(parts):
+    if not 2 <= len(parts) <= 5 or any(
+        part.startswith(".") or not part.isprintable() for part in parts
+    ):
+        return None
+    kind = MEDIA.get(parts[0])
+    if (
+        kind
+        and Path(parts[-1]).suffix.casefold() in EXTENSIONS[kind]
+        and not SENSITIVE.search(parts[-1])
+    ):
+        return kind
+    return None
+
+
+def _sources(home, folder, space):
+    """Limit both visited entries and depth, including trees of unsupported files."""
+    pending = [(folder,)] if space == "life" else [(folder, FOLDERS[space])]
+    budget = 1024
+    while pending and budget:
+        prefix = pending.pop()
+        try:
+            with home._folder(prefix) as directory, os.scandir(directory) as entries:
+                for item in sorted(islice(entries, budget), key=lambda entry: entry.name.casefold()):
+                    budget -= 1
+                    if item.name.startswith(".") or not item.name.isprintable():
+                        continue
+                    if len(prefix) == 1 and item.name in FOLDERS.values():
+                        continue
+                    parts = (*prefix, item.name)
+                    info = item.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode) and len(parts) < 5:
+                        pending.append(parts)
+                    elif (
+                        stat.S_ISREG(info.st_mode)
+                        and info.st_nlink == 1
+                        and info.st_size
+                        and _media_kind(parts)
+                    ):
+                        yield {
+                            "kind": MEDIA[folder],
+                            "title": Path(item.name).stem,
+                            "path": str(home.root.joinpath(*parts)),
+                            "size": info.st_size,
+                        }
+        except OSError:
+            continue
+
+
+class FairyHome:
+    def __init__(self, state_dir=None):
+        configured = os.getenv("FAIRY_DATA_ROOT")
+        self.data_root = Path(configured or state_dir or os.getenv("FAIRY_STATE_DIR", "var")).absolute()
+        self.root = self.data_root if self.data_root.name == "fairy" else self.data_root / "fairy"
+        self.bound = bool(configured)
+
+    def _folder(self, parts=()):
+        return walk(self.data_root, self.root.relative_to(self.data_root).parts + tuple(parts))
+
+    def ensure(self):
+        if not self.bound:
+            self.data_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with walk(self.data_root, ()) as data:
+            if self.root != self.data_root:
+                try:
+                    os.mkdir("fairy", 0o700, dir_fd=data)
+                except FileExistsError:
+                    pass
+            with walk(data, self.root.relative_to(self.data_root).parts) as root:
+                fcntl.flock(root, fcntl.LOCK_EX)
+                for folder in (*MEDIA, *CATEGORIES):
+                    try:
+                        os.mkdir(folder, 0o700, dir_fd=root)
+                    except FileExistsError:
+                        with walk(root, (folder,)):
+                            pass
+                _write(root, "使用说明.txt", GUIDE)
+        return self.root
+
+    def sync(self, db):
+        self.ensure()
+        with self._folder() as root:
+            fcntl.flock(root, fcntl.LOCK_EX)
+            views = _views(db)
+            error = None
+            for folder, entries in views.items():
+                try:
+                    with walk(root, (folder,)) as directory:
+                        document = {"生成者": "Fairy 自动更新", "记录": entries}
+                        _write(
+                            directory,
+                            "当前记录.json",
+                            json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+                        )
+                except OSError as exc:
+                    # Propagate the failure after applying withdrawals in unaffected categories.
+                    error = error or exc
+            if error:
+                raise error
+        return {folder: len(entries) for folder, entries in views.items()}
+
+    def discover_sources(self, limit=32, *, space="life"):
+        """Interleave the shelves so one large library cannot hide all other media."""
+        groups = zip_longest(*(_sources(self, folder, space) for folder in MEDIA))
+        return list(islice((row for group in groups for row in group if row), max(0, min(256, limit))))
+
+    def save_source(self, kind, filename, data, *, space="life"):
+        """Publish a new upload by linking a fully written, same-directory temporary."""
+        folder = next((name for name, activity in MEDIA.items() if activity == kind), None)
+        if (
+            not folder
+            or not isinstance(filename, str)
+            or not filename.isprintable()
+            or any(char in filename for char in "/\\:")
+            or filename != filename.strip()
+            or len(filename.encode()) > 240
+            or _media_kind((folder, filename)) != kind
+            or not isinstance(data, bytes)
+            or not data
+        ):
+            raise ValueError("invalid_home_source")
+        if len(data) > (8 if kind == "read" else 128) * 1024 * 1024:
+            raise ValueError("home_source_too_large")
+        try:
+            self.ensure()
+            parts = (folder,)
+            if space != "life":
+                with self._folder(parts) as parent:
+                    try:
+                        os.mkdir(FOLDERS[space], 0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                parts += (FOLDERS[space],)
+            with self._folder(parts) as directory:
+                _publish(directory, filename, data)
+        except FileExistsError:
+            raise ValueError("home_source_exists") from None
+        except OSError:
+            raise ValueError("home_source_unavailable") from None
+        return {
+            "kind": kind,
+            "title": Path(filename).stem,
+            "path": str(self.root.joinpath(*parts, filename)),
+            "size": len(data),
+        }
+
+    def read_source(self, path, *, max_bytes=8 * 1024 * 1024):
+        """Reopen beneath a pinned folder even if discovery happened much earlier."""
+        try:
+            parts = Path(path).relative_to(self.root).parts
+            if not _media_kind(parts):
+                raise ValueError
+            with self._folder(parts[:-1]) as directory:
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError
+                    data = handle.read(max(0, max_bytes) + 1)
+        except (OSError, ValueError):
+            raise ValueError("home_source_unavailable") from None
+        if len(data) > max_bytes:
+            raise ValueError("home_source_too_large")
+        return data

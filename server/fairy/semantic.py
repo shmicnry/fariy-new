@@ -67,18 +67,19 @@ class SemanticService:
                 found[ids[record_id]] = vector
         return found
 
-    async def embeddings(self, texts):
+    async def embeddings(self, texts, *, persist=True):
         config = self.configuration()
         if not config["enabled"] or not texts:
             return None
         unique = list(dict.fromkeys(texts))
         keys = {text: self._cache_key(config["model"], text) for text in unique}
         vectors = {}
-        with self.db.sessions() as session:
-            cached = self._cached(session, set(keys.values()))
-            for text in unique:
-                if keys[text] in cached:
-                    vectors[text] = cached[keys[text]]
+        if persist:
+            with self.db.sessions() as session:
+                cached = self._cached(session, set(keys.values()))
+                for text in unique:
+                    if keys[text] in cached:
+                        vectors[text] = cached[keys[text]]
         missing = [text for text in unique if text not in vectors]
         if missing:
             try:
@@ -110,6 +111,10 @@ class SemanticService:
                 )
             ):
                 return None
+            if not persist:
+                # Private articles are immediately retractable. Do not cache the query or the excerpts.
+                vectors.update(zip(missing, embeddings))
+                return [vectors[text] for text in texts]
             with self.db.tx() as session:
                 # db.tx holds the owner lock; another request may have filled these keys.
                 existing = self._cached(session, [keys[text] for text in missing])

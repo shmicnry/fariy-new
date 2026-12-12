@@ -2,7 +2,7 @@
 
 from sqlalchemy import text
 
-CURRENT_VERSION = 6
+CURRENT_VERSION = 7
 
 
 def migrate(engine, metadata):
@@ -41,6 +41,11 @@ def migrate(engine, metadata):
             conn.execute(text("""
                 CREATE INDEX IF NOT EXISTS ix_chat_messages_timeline
                 ON chat_messages(created_at, turn_id, (role='assistant'))
+            """))
+        if version < 7:
+            conn.execute(text("""
+                CREATE INDEX IF NOT EXISTS ix_home_terms ON records USING gin ((payload::jsonb->'terms'))
+                WHERE scope='owner' AND kind='home_passage' AND status='active'
             """))
         conn.execute(
             text(

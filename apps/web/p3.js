@@ -1,5 +1,7 @@
 import {distribution, facts, sectionNav, panelPair} from './workspace.js';
 
+import {homePanel} from './home.js';
+
 export async function renderSkills(ui) {
     const {el, api, panel, button, controlLabel, validateFields, confirmButton} = ui;
     const acquired = panel('习得知识');
@@ -226,7 +228,7 @@ export async function renderMac(ui) {
             ['创建文件', state.file_create_action_available ? '允许目录已配置' : '未启用'],
         ]));
         boundaries.replaceChildren(
-            el('p', state.arbitrary_shell || state.input_injection || state.screen_capture ? '高风险执行面已开启' : '任意 shell、输入注入和屏幕采集均未启用', 'route-note'),
+            el('p', state.arbitrary_shell || state.input_injection || state.screen_capture ? '高风险执行面已开启' : '常规技能未启用任意命令、输入注入和屏幕采集。居家操作另行授权。', 'route-note'),
             el('p', state.file_create_action_available ? '允许目录内已启用新文件创建，已有文件不会被覆盖。' : '允许目录内尚未启用文件创建。', 'muted'),
             el('p', state.helper_version ? '本机桥版本 ' + state.helper_version : '尚未探测到本机桥。', 'muted')
         );
@@ -318,10 +320,16 @@ export async function renderMac(ui) {
     executeLabel.append(execute, el('span', '允许技能启动允许列表中的应用'));
     const fileWriteLabel = el('label', undefined, 'check');
     fileWriteLabel.append(fileWrite, el('span', '允许技能在允许目录中创建新文件'));
-    applications.append(executeLabel);
+    applications.append(executeLabel, button('填入常用居家应用', async () => {
+        appInput.value = [...new Set([...lines(appInput), 'Safari', 'Music', 'QuickTime Player',
+            'Preview', 'Books', 'TextEdit', 'Chess', 'Calculator'])].join('\n');
+        appInput.dispatchEvent(new Event('input'));
+        execute.checked = true;
+        return false;
+    }, 'secondary'));
     directories.append(fileWriteLabel);
     scope.append(
-        el('p', '文件操作只能创建新文件，不覆盖已有文件；写入后回读字节与 SHA-256。任意 shell、输入注入和屏幕捕获仍保持关闭。', 'muted'),
+        el('p', '文件操作只能创建新文件，不覆盖已有文件；写入后回读字节与 SHA-256。居家活动只可操作下方允许的应用，窗口识别与按键另需系统许可。', 'muted'),
         button('保存设备范围', async () => {
         await api('config', 'PUT', {
             revision: config.revision,
@@ -348,6 +356,6 @@ export async function renderMac(ui) {
         })
     );
     sectionNav(ui, 'mac', [
-        ['权限检测', statusPanel], ['授权范围', scope], ['资源浏览', resources]
+        ['权限检测', statusPanel], ['授权范围', scope], ['资源浏览', resources], ['Fairy 的家', await homePanel(ui, config)]
     ]);
 }

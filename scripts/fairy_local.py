@@ -91,8 +91,8 @@ def ensure_postgres():
     raise RuntimeError("需要 PostgreSQL 16。安装 Homebrew 的 postgresql@16 后重新运行此命令。")
 
 
-def database_url(dialect="postgresql"):
-    connection = urlencode({"host": str(SOCKET), "port": PORT}, quote_via=quote)
+def database_url(dialect="postgresql", *, socket=None):
+    connection = urlencode({"host": str(socket or SOCKET), "port": PORT}, quote_via=quote)
     return f"{dialect}://{quote(OWNER, safe='')}@/fairy?{connection}"
 
 
@@ -138,17 +138,18 @@ def choose_folder():
     return Path(value)
 
 
-def ignore_storage(selection):
+def ignore_storage(selection, name="fairy-data-v1"):
     git_dir = selection / ".git"
     if git_dir.is_dir():
-        if run("git", "-C", selection, "ls-files", "--", "fairy-data-v1",
+        if run("git", "-C", selection, "ls-files", "--", name,
                capture_output=True, text=True).stdout.strip():
             raise RuntimeError("目标数据目录已经被 Git 跟踪，请另选目录。")
         ignore = git_dir / "info/exclude"
         existing = ignore.read_bytes() if ignore.exists() else b""
-        if b"/fairy-data-v1/" not in existing.splitlines():
-            atomic(ignore, existing + (b"\n" if existing else b"") + b"/fairy-data-v1/\n")
-        run("git", "-C", selection, "check-ignore", "-q", "fairy-data-v1/")
+        rule = f"/{name}/".encode()
+        if rule not in existing.splitlines():
+            atomic(ignore, existing + (b"\n" if existing else b"") + rule + b"\n")
+        run("git", "-C", selection, "check-ignore", "-q", name + "/")
 
 
 def volume_id(path):
@@ -237,30 +238,60 @@ def copy_entry(source, origin, destination):
         raise RuntimeError(f"无法迁移特殊文件：{origin}")
 
 
-def copy_data(source, target, pg, dump, expected):
+def promote_home(target):
+    """Flatten the *staged copy* only. Never merge or overwrite unrelated files."""
+    nested = target / "fairy"
+    if nested.is_symlink() or (nested.exists() and not nested.is_dir()):
+        raise RuntimeError("旧版 fairy 目录冲突，请核对后再迁移。")
+    if not nested.exists():
+        return
+    entries = list(nested.iterdir())
+    if any(path.is_symlink() for path in nested.rglob("*")):
+        raise RuntimeError("旧版 fairy 目录内有链接，调整层级前请核对。")
+    for item in entries:
+        path = target / item.name
+        if (item.name.casefold() in (*DATA_DIRS, "database", ".fairy-storage", "fairy")
+                or path.is_symlink() or path.exists()):
+            raise RuntimeError(f"迁移目录冲突，未覆盖任何原件：{item.name}")
+    for item in entries:
+        item.rename(target / item.name)
+    nested.rmdir()
+
+
+def copy_data(source, target, pg, dump, expected, *, home_root=False):
     target.mkdir(mode=0o700)
     for origin in data_entries(source):
         copy_entry(source, origin, target / origin.name)
     if source == SUPPORT:
-        for name in ("files", "transfers"):
+        for name in ("files", "transfers", "fairy"):
             legacy = target / "state" / name
             if legacy.is_dir():
                 if (target / name).exists():
                     raise RuntimeError(f"旧版与当前数据目录均有 {name}，请先核对内容。")
                 legacy.rename(target / name)
+    if home_root and source.name != "fairy":
+        promote_home(target)
+    return initialize_database(target, pg, dump, expected)
+
+
+def initialize_database(target, pg, dump, expected, *, socket=None, logs=None):
+    """Build a fresh cluster only inside a private staging tree."""
+    socket = socket or SOCKET
+    logs = logs or LOGS
+    url = database_url(socket=socket)
     for name in DATA_DIRS:
         (target / name).mkdir(mode=0o700, exist_ok=True)
     pg_root = target / "database"
     run(pg / "initdb", "-D", pg_root, "--auth-local=peer", "--auth-host=scram-sha-256",
         "--username", OWNER, "--no-locale", "--encoding=UTF8", stdout=subprocess.DEVNULL)
-    options = shlex.join(["-h", "", "-k", str(SOCKET), "-p", PORT])
+    options = shlex.join(["-h", "", "-k", str(socket), "-p", PORT])
     try:
-        run(pg / "pg_ctl", "-D", pg_root, "-l", LOGS / "postgres-install.log", "-o", options, "-w", "start")
-        run(pg / "createdb", "-h", SOCKET, "-p", PORT, "-U", OWNER, "fairy")
+        run(pg / "pg_ctl", "-D", pg_root, "-l", logs / "postgres-install.log", "-o", options, "-w", "start")
+        run(pg / "createdb", "-h", socket, "-p", PORT, "-U", OWNER, "fairy")
         if dump:
             run(pg / "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
-                "--dbname", database_url(), dump)
-            if count_records(pg, database_url()) != expected:
+                "--dbname", url, dump)
+            if count_records(pg, url) != expected:
                 raise RuntimeError("恢复后数据库表记录数不同。")
             dump.rename(target / "backups" / f"migration-{uuid4().hex}.dump")
     finally:
@@ -301,6 +332,9 @@ def stage_runtime(source, stage):
     script = stage / "scripts/fairy_local.py"
     script.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / "scripts/fairy_local.py", script)
+    portable = source / "scripts/fairy_home.py"
+    if portable.is_file():
+        shutil.copy2(portable, script.parent / portable.name)
     if (source / "requirements.lock").is_file():
         shutil.copy2(source / "requirements.lock", stage / "requirements.lock")
     relative = Path("apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge")
@@ -328,18 +362,32 @@ def install_agents(python):
         atomic(plist(role), plistlib.dumps(doc))
 
 
-def install(selection):
+def installation_target(selection, old_root, home_root):
+    """Follow an existing binding across upgrades unless explicitly switching layouts."""
+    if selection.name == "fairy" and (selection / ".fairy-storage").is_file():
+        return selection
+    current = selection / "fairy"
+    legacy = selection / "fairy-data-v1"
+    if home_root or old_root.name == "fairy":
+        return current
+    if old_root == SUPPORT and not legacy.exists() and (current / ".fairy-storage").is_file():
+        return current
+    return legacy
+
+
+def install(selection, *, home_root=False):
     source = Path(__file__).resolve().parents[1]
     selection = selection.expanduser().absolute()
     volume = volume_id(selection)
     selection = selection.resolve(strict=True)
     if not selection.is_dir() or volume_id(selection) != volume:
         raise RuntimeError("请选择已挂载的可写数据目录。")
-    destination = selection / "fairy-data-v1"
-    marker_file = destination / ".fairy-storage"
     old_config = CONFIG.read_bytes() if CONFIG.exists() else None
     binding = json.loads(old_config) if old_config else {}
     old_root = bound_root(binding) if binding else SUPPORT
+    destination = installation_target(selection, old_root, home_root)
+    selection = destination.parent
+    marker_file = destination / ".fairy-storage"
     if destination.is_symlink() or marker_file.is_symlink() or (destination.exists() and not marker_file.is_file()):
         raise RuntimeError("目标位置已有非 Fairy 数据。请另选文件夹。")
     if binding and old_root != destination:
@@ -350,7 +398,7 @@ def install(selection):
     if not binding and any(selection.is_relative_to(SUPPORT / name) for name in DATA_DIRS):
         raise RuntimeError("目标不能位于旧版业务目录内。")
     pg = ensure_postgres()
-    ignore_storage(selection)
+    ignore_storage(selection, destination.name)
     if not TOKEN.exists():
         atomic(TOKEN, secrets.token_urlsafe(32).encode())
     old_database = previous_database()
@@ -380,7 +428,7 @@ def install(selection):
                 marker = marker_file.read_text().strip()
             else:
                 staged = Path(staging) / "data"
-                marker = copy_data(old_root, staged, pg, dump, expected)
+                marker = copy_data(old_root, staged, pg, dump, expected, home_root=destination.name == "fairy")
                 staged.rename(destination)
                 if expected:
                     print(f"已核对 {len(expected)} 个数据库表的记录数。", flush=True)
@@ -483,6 +531,7 @@ def main():
     commands.add_parser("data-root", help="print the verified, bound data root")
     setup = commands.add_parser("install", help="install or select another data folder")
     setup.add_argument("--data-folder", type=Path, help="existing directory, omit to show macOS folder picker")
+    setup.add_argument("--home-root", action="store_true", help="place all business data in <data-folder>/fairy")
     agent = commands.add_parser("run")
     agent.add_argument("role", choices=LABELS)
     args = argparser.parse_args()
@@ -497,7 +546,7 @@ def main():
     SOCKET.chmod(0o700)
     with (SUPPORT / ".storage-install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        install(args.data_folder or choose_folder())
+        install(args.data_folder or choose_folder(), home_root=args.home_root)
 
 
 if __name__ == "__main__":

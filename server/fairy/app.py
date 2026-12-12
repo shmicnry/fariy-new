@@ -388,6 +388,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     mac_bridge = MacBridge(service)
     autonomy = AutonomyService(db)
     evolution = EvolutionService(db)
+    from .home import HomeService
+    from . import home_chat
+    home = HomeService(db, semantic=semantic)
     voice = VoiceService()
     streams = MobileTurnStreams()
     forecasts = CityForecasts(transport)
@@ -420,6 +423,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     app.state.autonomy = autonomy
     app.state.evolution = evolution
     app.state.voice = voice
+    app.state.home = home
     app.state.semantic = semantic
 
     async def recall_memories(q, *, lookup=False, timeout=None):
@@ -518,6 +522,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 call_followup=call_followup,
             )
         route = finished.get("model_route") or {}
+        if route.get("provider") == "home":
+            return finished  # No extra audio copy of private quotes or activity receipts.
         voice_note = owner_chat and metadata.get("media_type") == "audio"
         if (not (question or voice_note) or "reply_media_ref" in route or "voice_error" in route
                 or finished["status"] != "completed" or not finished.get("reply")):
@@ -558,6 +564,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 reply = "你可以这样用我：\n\n" + "\n\n".join(actions.values())
                 return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities"})
             if conversational and owner_chat:
+                if media_type == "text" and not metadata.get("call_only") and not metadata.get("media_ref"):
+                    local = await asyncio.to_thread(home_chat.answer, home, text, r["id"])
+                    if local is not None:
+                        reply, refs = local
+                        return service.finish_turn(r["id"], text=reply, snapshot=refs,
+                                                   metadata={"provider": "home", "cloud_used": False})
                 if asks_current_position(text):
                     return service.finish_turn(r["id"], text="我这次还没收到你手机的定位。请在 iPhone 聊天里点「＋ → 位置」，我会用这次的位置回答。",
                                                metadata={"provider": "iphone_location", "cloud_used": False})
@@ -628,6 +640,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 context["assistant_expression"] = {
                     "kind": "assistant_expression", "mood": state["label"], **read_persona(),
                 }
+                expression = await asyncio.to_thread(home_chat.expression, db)
+                if expression:
+                    context["assistant_expression"]["home_life"] = expression
                 tone = conversation_tone(text, r["id"], datetime.fromisoformat(r["created_at"]), context["entries"])
                 if tone:
                     context["assistant_expression"]["conversation_tone"] = {
@@ -747,6 +762,13 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     async def key(idempotency_key: str = Header(min_length=1, max_length=128)):
         return idempotency_key
 
+    def owner_only(session):
+        if session["device_id"]:
+            fail(403, "master_token_required")
+
+    def file_owner(session=Depends(auth)):
+        owner_only(session)
+
     api = FastAPI(dependencies=[Depends(auth)])
     register_mobile_status(api, db, app.state.worker_state_dir)
     api.add_exception_handler(RequestValidationError, validation_error)
@@ -860,7 +882,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     from .sessions import conversation_routes, session_routes
 
-    api.include_router(session_routes(service))
+    api.include_router(session_routes(service), dependencies=[Depends(file_owner)])
 
     @api.post("/turns")
     async def turn(body: TurnInput, request: Request, k=Depends(key), principal=Depends(auth)):
@@ -888,7 +910,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def ping():
         return {"status": "ok"}
 
-    @api.get("/turns")
+    @api.get("/turns", dependencies=[Depends(file_owner)])
     def turns(limit: int | None = Query(None, ge=1, le=100)):
         with db.sessions() as s:
             recent = s.scalars(select(Record).where(
@@ -901,12 +923,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(limit)).all()
             return [view(row) for row in reversed(recent)]
 
-    @api.get("/turns/{id}/receipt", response_model=TurnReceipt)
+    @api.get("/turns/{id}/receipt", dependencies=[Depends(file_owner)], response_model=TurnReceipt)
     def turn_receipt(id: str, response: Response):
         response.headers["Cache-Control"] = "no-store"
         return service.turn_receipt(id)
 
-    @api.post("/turns/{id}/cancel")
+    @api.post("/turns/{id}/cancel", dependencies=[Depends(file_owner)])
     def cancel(id: str):
         return service.cancel(id)
 
@@ -940,7 +962,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def memory_history(id: str):
         return service.history(id)
 
-    @api.get("/sources/{id}")
+    @api.get("/sources/{id}", dependencies=[Depends(file_owner)])
     def original_source(id: str):
         with db.sessions() as s:
             r = service.get(s, id)
@@ -954,7 +976,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             service.get(s, id, "memory")
         return service.invalidate(id, revision)
 
-    @api.delete("/records/{id}")
+    @api.delete("/records/{id}", dependencies=[Depends(file_owner)])
     def delete(id: str, revision: int = Query(ge=1)):
         return service.invalidate(id, revision)
 
@@ -1371,7 +1393,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         return service.list("config")
 
     @api.put("/config")
-    def set_config(body: Config):
+    def set_config(body: Config, principal=Depends(auth)):
+        owner_only(principal)
         data = body.model_dump(exclude={"revision"})
         autonomy.validate_config(data)
         return service.configure(body.revision, data)
@@ -1540,16 +1563,21 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         return await duplex.cancel_work(id)
 
     @api.get("/cognition/snapshot", response_model=CognitionSnapshot)
-    def cognition(response: Response):
+    def cognition(response: Response, session=Depends(auth)):
         response.headers["Cache-Control"] = "no-store"
-        return cognition_snapshot(service)
-
-    def owner_only(session):
-        if session["device_id"]:
-            fail(403, "master_token_required")
-
-    def file_owner(session=Depends(auth)):
-        owner_only(session)
+        snapshot = cognition_snapshot(service)
+        if session["device_id"] and snapshot["pending_turns"]:
+            # The route is unknown until completion and pending inputs have
+            # no device attribution. Never project their raw text or links.
+            snapshot["pending_turns"] = []
+            visible = {ref for group in ("memories", "courses", "goals")
+                       for item in snapshot[group] for ref in item["evidence_ids"]}
+            snapshot["sources"] = [item for item in snapshot["sources"] if item["id"] in visible]
+            attention = snapshot["attention"]
+            items = [item for item in (attention["focus"], *attention["alternatives"])
+                     if item and item["kind"] != "pending_turn"]
+            snapshot["attention"] = {"focus": items[0] if items else None, "alternatives": items[1:]}
+        return snapshot
 
     file_root = Path(os.environ.get("FAIRY_FILES_ROOT") or
                      Path(os.environ.get("FAIRY_DATA_ROOT") or state_dir) / "files")
@@ -1571,6 +1599,16 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     api.include_router(history_claim_routes(db, file_owner))
     from .initiative_routes import contact_routes
     api.include_router(contact_routes(db, file_owner))
+    from .home_routes import home_routes
+    from .home_topics import topic_routes
+    from .home_tasks import home_task_routes
+    from .home_learning import growth_routes
+    from .home_wiki import wiki_routes
+    api.include_router(home_routes(home, file_owner, key))
+    api.include_router(topic_routes(home, file_owner))
+    api.include_router(home_task_routes(home, file_owner, key))
+    api.include_router(growth_routes(home, file_owner))
+    api.include_router(wiki_routes(home, file_owner))
     register_mobile_files(api, file_root, file_owner, audit_file_delete)
 
     @api.get("/devices")
@@ -1591,10 +1629,17 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         owner_only(session)
         return devices.revoke(device_id)
 
+    def visible_events(query, session):
+        query = query.where(Event.scope == "owner")
+        if session["device_id"]:
+            query = query.where(~Event.type.startswith("home."))
+        return query
+
     @api.get("/events")
     def events(
         after: int = Query(default=0, ge=0),
         limit: int = Query(default=100, ge=1, le=1000),
+        session=Depends(auth),
     ):
         with db.sessions() as s:
             return [
@@ -1605,19 +1650,18 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     "created_at": e.created_at,
                 }
                 for e in s.scalars(
-                    select(Event)
-                    .where(Event.scope == "owner", Event.seq > after)
+                    visible_events(select(Event), session)
+                    .where(Event.seq > after)
                     .order_by(Event.seq)
                     .limit(limit)
                 )
             ]
 
     @api.get("/events/head")
-    def events_head():
+    def events_head(session=Depends(auth)):
         with db.sessions() as s:
             value = s.scalar(
-                select(Event.seq)
-                .where(Event.scope == "owner")
+                visible_events(select(Event.seq), session)
                 .order_by(Event.seq.desc())
                 .limit(1)
             )
@@ -1644,7 +1688,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if session.get("web_session") and not web_login.authenticated(session["web_session"]):
                     yield 'event: session.expired\ndata: {"type":"session.expired"}\n\n'
                     return
-                batch = events(cursor, 100)
+                batch = events(cursor, 100, session)
                 for event in batch:
                     cursor = event["seq"]
                     yield f'id: {cursor}\nevent: {event["type"]}\ndata: {json.dumps(event)}\n\n'
@@ -1802,7 +1846,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         app.mount("/assets", StaticFiles(directory=root), name="assets")
 
         @app.get("/")
-        def home():
+        def web_index():
             return FileResponse(root / "index.html")
 
         @app.get("/service-worker.js")

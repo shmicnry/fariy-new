@@ -12,6 +12,7 @@ import base64
 import binascii
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,57 @@ from pydantic import BaseModel, ConfigDict, Field
 from .service import fail
 from .speech_text import bounded_phrases
 from .mlx_speech import BREEZE_PROFILE, read_exact, voice_paths
+
+
+MAX_AUDIO_SECONDS = 300
+MAX_WAVE_BYTES = 16000 * 2 * MAX_AUDIO_SECONDS + 65536
+
+
+def _mono_wave(path):
+    try:
+        with wave.open(str(path), "rb") as stream:
+            frames = stream.getnframes()
+            if frames > MAX_AUDIO_SECONDS * stream.getframerate():
+                fail(413, "audio_too_long")
+            if not frames or stream.getparams()[:3] != (1, 2, 16000):
+                return False
+            stream.setpos(frames - 1)
+            return len(stream.readframes(1)) == 2
+    except (EOFError, OSError, ValueError, wave.Error, struct.error):
+        return False
+
+
+def _normalize_audio(source, directory):
+    if source.suffix == ".wav" and _mono_wave(source):
+        return source
+    if sys.platform != "darwin" or source.suffix in (".webm", ".ogg"):
+        # Preserve CLI-native formats on other hosts and existing browser recordings.
+        return source
+    output = Path(directory) / "mono.wav"
+    # Set the file-size limit in a fresh child, never in the threaded API process.
+    # A short compressed upload may expand to hours of PCM.
+    run_limited = (
+        "import os, resource, signal, sys; "
+        "signal.signal(signal.SIGXFSZ, signal.SIG_DFL); "
+        "n = int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE, (n,n)); "
+        "os.execv(sys.argv[2], sys.argv[2:])"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", run_limited, str(MAX_WAVE_BYTES),
+             "/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1",
+             "--mix", str(source), str(output)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={"PATH": os.defpath}, timeout=20, check=False,
+        )
+        size = output.stat().st_size if output.is_file() else 0
+        if result.returncode == -signal.SIGXFSZ or size >= MAX_WAVE_BYTES:
+            fail(413, "audio_too_long")
+        if result.returncode != 0 or not _mono_wave(output):
+            fail(422, "local_audio_decode_failed")
+    except (OSError, subprocess.TimeoutExpired):
+        fail(503, "local_audio_decode_failed")
+    return output
 
 
 class SpeechInput(BaseModel):
@@ -205,7 +257,12 @@ class VoiceService:
             "audio/wav": ".wav",
             "audio/x-wav": ".wav",
             "audio/mp4": ".m4a",
-        }.get(body.media_type.split(";", 1)[0].casefold())
+            "audio/m4a": ".m4a",
+            "audio/x-m4a": ".m4a",
+            "audio/aac": ".aac",
+            "audio/mpeg": ".mp3",
+            "audio/mp3": ".mp3",
+        }.get(body.media_type.split(";", 1)[0].strip().casefold())
         if not suffix:
             fail(415, "unsupported_audio_type")
         try:
@@ -214,29 +271,33 @@ class VoiceService:
             fail(422, "invalid_audio_base64")
         if not audio or len(audio) > 10_000_000:
             fail(413, "audio_too_large")
+        with tempfile.TemporaryDirectory(prefix="fairy-asr-") as directory:
+            source = Path(directory) / ("input" + suffix)
+            source.write_bytes(audio)
+            text = self.transcribe_file(source, body.language, timestamps=False)
+        return {
+            "text": text,
+            "language": body.language,
+            "provider": "local_whisper",
+            "audio_persisted": False,
+            "cloud_used": False,
+        }
+
+    def transcribe_file(self, source, language="auto", *, timestamps=True):
+        """Transcribe a bounded private copy. Preserve Whisper time ranges for file questions."""
         whisper = self.whisper_cli()
         model = Path(os.getenv("FAIRY_WHISPER_MODEL", ""))
-        with tempfile.TemporaryDirectory(prefix="fairy-asr-") as directory:
-            audio_path = Path(directory) / ("input" + suffix)
-            audio_path.write_bytes(audio)
+        if not whisper.is_file() or not model.is_file():
+            fail(503, "local_asr_not_configured")
+        with tempfile.TemporaryDirectory(prefix="fairy-pcm-") as directory:
+            path = _normalize_audio(source, directory)
             try:
                 process = subprocess.run(
-                    [
-                        str(whisper),
-                        "-m",
-                        str(model),
-                        "-f",
-                        str(audio_path),
-                        "-l",
-                        body.language,
-                        "-nt",
-                        "-np",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=False,
-                    env={"PATH": os.defpath},
+                    [str(whisper), "-m", str(model), "-f", str(path), "-l", language,
+                     *([] if timestamps else ["-nt"]), "-np"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=120, check=False, env={"PATH": os.defpath},
                 )
             except (OSError, subprocess.TimeoutExpired):
                 fail(503, "local_asr_failed")
@@ -245,10 +306,4 @@ class VoiceService:
             text = process.stdout.strip()
             if not text:
                 fail(422, "local_asr_no_speech")
-            return {
-                "text": text[:16000],
-                "language": body.language,
-                "provider": "local_whisper",
-                "audio_persisted": False,
-                "cloud_used": False,
-            }
+            return text[:16000]

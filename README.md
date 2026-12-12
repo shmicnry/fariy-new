@@ -1,5 +1,7 @@
 # Fairy · fariy-new
 
+[自主成长与知识空间](docs/implementation/Fairy自主成长与知识空间.md) · [Fairy 的家与换机指南](docs/implementation/Fairy的家与换机指南.md) · [本地音视频读取](docs/implementation/本地音视频读取.md)。打开网页管理台的「本机授权 → Fairy 的家」，可授权后端 Mac 自主安排日常、管理个人资料、查看求助和停止活动。
+
 手机与星图：[iPhone 对话与识海星图](docs/implementation/Fairy-iPhone与识海星图-2026-12-02.md)。iPhone 采用深蓝角色对话首页。识海星图属于网页管理后台，在「心智识海」中可切换星图与四层工作台。
 
 识海更新：[四层识海、心光与心流](docs/implementation/Fairy-四层识海与种子工作台-2026-12-02.md)。从当前焦点可以追溯原文、共源记忆及种子线索，并返回对应的对话、目标或练习。
@@ -34,7 +36,7 @@
 
 最新进展：[P1可靠性收尾与P2文件学习启动](docs/implementation/P1收尾与P2启动.md)。学习中心现支持TXT/Markdown文件、带位置的阅读分块、断点续读和带出处的练习；数据库新增版本迁移与备份恢复命令。
 
-Fairy 0.3 实现 **Ollama 本地主模型 + 可配置云副模型 + 可审阅记忆 + 学习与世界知识 + 技能/Mac + iPhone/Mac 界面 + 自主预算与隔离进化实验**。当前版本还增加了 macOS 常驻 worker/API、全页面 SSE 更新、通知中心、本地 TTS/OCR、只读 Mac helper 和 SwiftUI 操作页面。
+Fairy 0.3 实现 **Ollama 本地主模型 + 可配置云副模型 + 可审阅记忆 + 学习与世界知识 + 技能/Mac + iPhone/Mac 界面 + 自主预算与隔离进化实验**。当前版本还增加了 macOS 常驻 worker/API、全页面 SSE 更新、通知中心、本地 TTS/OCR、Mac 权限探测与居家动作桥接组件和 SwiftUI 操作页面。
 
 ## V4.1 三端交付
 
@@ -59,7 +61,7 @@ Mac 的全局桌宠允许和本机可见分别控制。私有人物图层仅在�
 - iPhone 可安装为 PWA；SwiftUI 页面可操作记忆、课程、审批、技能和自主候选，并提供设备本地通知与朗读。
 - 自主候选受每日分钟和候选数量硬预算；接受后的目标可启动、暂停、完成或取消，达到预留时间后自动暂停；隔离进化实验不会自动修改运行版本。
 
-**当前仍没有键鼠输入注入、屏幕内容采集、真实视频通话、APNs、自动公网选题或自动代码发布。** Mac helper 的 Accessibility Tree 读取仍要求用户在系统设置中授权；神经语义嵌入和真实云模型也需要用户选择并配置模型。
+**居家活动默认关闭。** 确认设备后，可在已授权应用中执行指定按键和单窗口文字识别。辅助功能和屏幕录制仍需用户在后端 Mac 授权。主动消息可进入聊天，手机推送另需有效的 APNs 配置和设备注册。
 
 ## 在这台 Mac 上运行
 
@@ -97,7 +99,7 @@ Ollama 应已启动，且模型已经安装。本次在你的机器上使用已�
 
 ## Mac、iPhone 与 PWA
 
-「Mac 操作」页可配置应用与目录允许范围。`mac_execute` 只有在至少一个允许应用存在时才能开启；开启后仍需要安装并限时授权 `Mac 启动允许应用` 技能，返回结果明确标为“窗口未验证”。`mac_file_write` 与目录范围同时开启后，可逐次授权 `Mac 创建允许文件`，仅在允许目录内创建 `0600` 新文件，不覆盖已有文件，并回读字节与 SHA-256。系统仍不允许任意 shell、参数透传、键盘/指针注入、屏幕录制、文件追加/覆盖/删除。
+「Mac 操作」页可配置应用与目录允许范围。`mac_execute` 只有在至少一个允许应用存在时才能开启；开启后仍需要安装并限时授权 `Mac 启动允许应用` 技能，返回结果明确标为“窗口未验证”。`mac_file_write` 与目录范围同时开启后，可逐次授权 `Mac 创建允许文件`，仅在允许目录内创建 `0600` 新文件，不覆盖已有文件，并回读字节与 SHA-256。常规技能不接受任意命令行、输入和屏幕采集。独立的居家动作接口只接受限定动作，每步复核权限和目标。
 
 管理网页已是可安装 PWA。iPhone 本地用 Safari 连接可信 HTTPS 地址后，可通过“添加到主屏幕”使用页头菜单、44pt 控件、毛玻璃和安全区布局。Service Worker 只缓存静态外壳，不缓存 `/v2/` API 数据。
 
@@ -228,7 +230,7 @@ GitHub Actions 已全绿（仓库改为 public 后 runner 正常分配；CI 固�
 server/fairy/        领域服务、记忆/学习、模型、技能、Mac 桥、自主预算、进化实验、API、worker
 apps/web/            管理端、iPhone PWA、记忆/学习/技能/Mac/自主页面和 SSE
 apps/ios/FairyApp/   macOS/iOS SwiftUI Package、Keychain、真实 API 页面
-apps/mac-bridge/     只读 Mac helper、受限应用启动与受控文件创建边界
+apps/mac-bridge/     Mac 探测、居家动作、受限应用启动与受控文件创建边界
 contracts/           从代码生成的实际 OpenAPI
 scripts/             契约导出、隔离的真实模型/浏览器验收
 tests/              自动回归

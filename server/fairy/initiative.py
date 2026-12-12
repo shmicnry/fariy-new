@@ -185,7 +185,7 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
     if (data.get("owner_chat") is not True or data.get("hidden_roles") or _private(data)
             or data.get("media_type", "text") not in (("text", "audio") if allow_audio else ("text",))
             or data.get("reminder") or data.get("practice")
-            or (data.get("model_route") or {}).get("provider") == "initiative"
+            or (data.get("model_route") or {}).get("provider") in ("initiative","home")
             or not safe_topic_query(data.get("text"), limit)):
         return None
     sid = data.get("session_id") or "legacy"
@@ -610,6 +610,16 @@ def record_call_followup_answer(db, item_id, turn_id):
 def _suggestion(s, current, last_owner, suppressed):
     sid = json.loads(last_owner.payload).get("session_id") or "legacy"
     today = current.astimezone(ZONE).date()
+    # Home requests never include the observed screen, filenames or supplied credentials.
+    for issue in s.scalars(_latest(_records("home_help", Record.status == "active")).limit(6)):
+        key = "home_help:" + issue.id
+        from .home import host_active
+        if _unused(s, key) and issue.id not in suppressed and host_active(s):
+            from .home_policy import help_text
+            item = json.loads(issue.payload)
+            return last_owner, dict(key=key, trigger="home_help", source_id=issue.id,
+                                    reason="家里的活动需要你协助。",
+                                    reply=help_text(item["activity"], item["code"]), refs=[issue.id])
     cards = _latest(_records("card", Record.status == "active", DATA["subtype"].astext == "anniversary")).limit(64)
     for card in s.scalars(cards):
         data = json.loads(card.payload)
@@ -712,6 +722,10 @@ def _visible_contact(s, row):
         return None
     for ref in data["source_ids"]:
         source = s.get(Record, ref)
+        if source.kind == "home_help":
+            from .home import host_active
+            if not host_active(s):
+                return None
         if source.kind == "chat_reflection" and not _reflection_live(s, source, suppressed):
             return None
     return dict(turn_id=row.id, session_id=data["session_id"], created_at=row.created_at,

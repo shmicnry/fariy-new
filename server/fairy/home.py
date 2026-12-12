@@ -1,0 +1,573 @@
+"""Home lifecycle: reserve durably, act outside the owner lock, then verify or stop."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from fastapi import HTTPException
+from sqlalchemy import select
+
+from . import home_game, home_intent, home_library, home_spaces, initiative
+from .home_desktop import HomeDesktop, desktop_idle, public_observation
+from .home_policy import (
+    HomePreferences,
+    choices,
+    help_text,
+    machine_id,
+    resources,
+)
+from .home_storage import FairyHome
+from .mac_bridge import MacBridge
+from .semantic import cosine
+from .service import Service, fail
+from .store import Record, now, view
+
+
+def _rows(kind, status=None):
+    query = select(Record).where(Record.scope == "owner", Record.kind == kind)
+    if status:
+        query = query.where(Record.status == status)
+    return query.order_by(Record.created_at.desc(), Record.id.desc())
+
+
+def preferences(s):
+    row = s.scalar(_rows("home_preferences", "active").limit(1))
+    if not row:
+        return HomePreferences(), None
+    data = json.loads(row.payload)
+    host = data.pop("host")
+    return HomePreferences(**data, revision=row.revision), host
+
+
+def host_active(s):
+    prefs, host = preferences(s)
+    return prefs.enabled and host == machine_id()
+
+
+def check_enabled(s):
+    settings, host = preferences(s)
+    if not settings.enabled:
+        fail(409, "home_disabled")
+    if host != machine_id():
+        fail(409, "home_machine_changed")
+    return settings
+
+
+def _change(row, status, **values):
+    row.status = status
+    row.revision += 1
+    row.payload = json.dumps({**json.loads(row.payload), **values}, ensure_ascii=False)
+
+
+def _resolve(s, activity=None):
+    for row in s.scalars(_rows("home_help", "active")):
+        if not activity or view(row)["activity"] == activity:
+            _change(row, "resolved")
+
+
+def ask(db, s, activity, code):
+    for row in s.scalars(_rows("home_help", "active")):
+        data = view(row)
+        if data["activity"] == activity:
+            if code == data["code"]:
+                return data["message"]
+            _change(row, "resolved")
+    message = help_text(activity, code)
+    item = db.add(s, "owner", "home_help", {"activity": activity, "code": code, "message": message})
+    db.emit(s, "owner", "home.help_requested", {"id": item.id})
+    return message
+
+
+def _history(s, limit=96):
+    return [view(row) for row in s.scalars(_rows("home_activity").limit(limit))]
+
+
+def _feedback(s):
+    return {
+        item["activity"]: item["score"]
+        for item in (view(row) for row in s.scalars(_rows("home_interest", "active")))
+    }
+
+
+def _stale(s, db, current):
+    """An unacknowledged side effect is never put back on the queue."""
+    for row in s.scalars(_rows("home_activity", "running")):
+        if current - datetime.fromisoformat(row.created_at) < timedelta(minutes=10):
+            return True
+        activity = view(row)["activity"]
+        message = ask(db, s, activity, "outcome_unknown")
+        _change(
+            row,
+            "unknown",
+            summary=message,
+            verification="outcome_unknown",
+            finished_at=current.isoformat(),
+        )
+    return False
+
+
+class HomeService(Service):
+    def __init__(self, db, state_dir=None, *, semantic=None):
+        super().__init__(db)
+        self.semantic = semantic
+        self.storage = FairyHome(state_dir)
+
+    def lookup(self, query, limit=5, *, space="life"):
+        """Run in an API thread. Recheck authorization and source versions after local inference."""
+        with self.db.sessions() as s:
+            config = check_enabled(s)
+            hits = home_library.search(s, query, 12, space=space)
+        mode = "lexical"
+        if self.semantic and len(hits) > 1:
+
+            async def embed():
+                texts = [query] + [item["title"] + "\n" + item["quote"] for item in hits]
+                return await asyncio.wait_for(
+                    self.semantic.embeddings(texts, persist=False), timeout=2.5
+                )
+
+            try:
+                vectors = asyncio.run(embed())
+            except TimeoutError:
+                vectors = None
+            if vectors:
+                mode = "local_rerank"
+                ranking = sorted(
+                    enumerate(hits),
+                    key=lambda pair: cosine(vectors[0], vectors[pair[0] + 1]) + 0.2 / (1 + pair[0]),
+                    reverse=True,
+                )
+                hits = [item for _, item in ranking]
+        with self.db.sessions() as s:
+            if config.revision != check_enabled(s).revision:
+                fail(409, "home_stopped")
+            home_spaces.require_tool(s, space, "search")
+            eligible = dict(
+                s.execute(
+                    select(Record.id, Record.revision).where(
+                        Record.scope == "owner",
+                        Record.kind == "home_knowledge",
+                        Record.status == "active",
+                        Record.id.in_([item["id"] for item in hits]),
+                    )
+                ).all()
+            )
+            valid = [item for item in hits if eligible.get(item["id"]) == item["revision"]]
+        return {"results": valid[:limit], "mode": mode}
+
+    def _sources(self, space="life"):
+        found = {}
+        for item in self.storage.discover_sources(limit=200, space=space):
+            name = str(Path(item["path"]).relative_to(self.storage.root))
+            key = hashlib.sha256(name.encode()).hexdigest()
+            found[key] = item
+        return found
+
+    def source(self, key, kind=None, *, space="life"):
+        found = self._sources(space)
+        source = found.get(key) if key else next((r for r in found.values() if r["kind"] == kind), None)
+        if not source or kind and source["kind"] != kind:
+            fail(404, "home_source_unavailable")
+        return source
+
+    def status(self):
+        with self.db.sessions() as s:
+            settings, host = preferences(s)
+            same = not host or host == machine_id()
+            data = {
+                "preferences": settings.model_dump(),
+                "same_machine": same,
+                "recent": _history(s, 15),
+                "help": [view(r) for r in s.scalars(_rows("home_help", "active"))],
+                "feedback": _feedback(s),
+                "knowledge": home_library.catalog(s),
+            }
+        data["environment"] = resources(self.storage.root)
+        data["directory"] = str(self.storage.root)
+        data["sources"] = []
+        if settings.enabled and same:
+            data["sources"] = [
+                {"id": k, "kind": v["kind"], "title": v["title"], "size": v["size"]}
+                for k, v in self._sources().items()
+            ]
+        return data
+
+    def configure_home(self, requested):
+        with self.db.tx() as s:
+            prior, host = preferences(s)
+            if requested.revision != prior.revision:
+                fail(409, "revision_conflict")
+            if not requested.enabled:
+                from .home_tasks import stop_tasks
+
+                stop_tasks(self.db, s)
+            if requested.enabled:
+                try:
+                    self.storage.ensure()
+                except (ValueError, OSError):
+                    fail(409, "home_storage_unavailable")
+                host = machine_id()
+            row = s.scalar(_rows("home_preferences", "active").limit(1))
+            data = dict(requested.model_dump(exclude={"revision"}), host=host)
+            if row:
+                _change(row, "active", **data)
+            else:
+                row = self.db.add(s, "owner", "home_preferences", data)
+            for issue in s.scalars(_rows("home_help", "active")):
+                if not requested.enabled or view(issue)["activity"] not in requested.activities:
+                    _change(issue, "resolved")
+            self.db.emit(s, "owner", "home.preferences_changed", {"revision": row.revision})
+            return dict(requested.model_dump(), revision=row.revision)
+
+    def stop(self):
+        with self.db.tx() as s:
+            row = s.scalar(_rows("home_preferences", "active").limit(1))
+            if row:
+                _change(row, "active", enabled=False, autonomous=False, desktop_enabled=False)
+            from .home_tasks import stop_tasks
+
+            stop_tasks(self.db, s)
+            _resolve(s)
+            self.db.emit(s, "owner", "home.stopped", {})
+        return {"enabled": False}
+
+    def feedback(self, rid, score):
+        with self.db.tx() as s:
+            check_enabled(s)
+            row = self.get(s, rid, "home_activity")
+            if row.status != "completed":
+                fail(409, "home_activity_incomplete")
+            activity = view(row)["activity"]
+            for old in s.scalars(_rows("home_interest", "active")):
+                if view(old)["activity"] == activity:
+                    _change(old, "withdrawn")
+            if score:
+                self.db.add(
+                    s,
+                    "owner",
+                    "home_interest",
+                    {
+                        "activity": activity,
+                        "score": score,
+                        "source_ids": [rid],
+                        "reason": "主人确认的居家活动反馈",
+                    },
+                )
+            return {"activity": activity, "score": score}
+
+    def _live(self, rid, revision):
+        with self.db.sessions() as s:
+            cfg, host = preferences(s)
+            if (
+                not cfg.enabled
+                or cfg.revision != revision
+                or host != machine_id()
+                or self.get(s, rid, "home_activity").status != "running"
+            ):
+                fail(409, "home_stopped")
+
+    def _perform(self, request, rid, prefs, history, autonomous):
+        kind = request.activity
+        env = resources(self.storage.root)
+        if env["free_mib"] < 256 or env["memory_mib"] < 256:
+            fail(409, "resource_low")
+        if not request.requires_desktop():
+            if kind == "game":
+                best = max((r.get("game", {}).get("score", 0) for r in history), default=0)
+                previous = next((r["game"].get("strategy") for r in history if "game" in r), None)
+                game = home_game.play(rid, best, preferred=previous)
+                thought = (
+                    "哼，下回我要冲得更高。"
+                    if prefs.temperament == "playful"
+                    else "下一局可以试试先消掉边角。"
+                )
+                return {
+                    "game": game,
+                    "verification": "game_finished",
+                    "lesson": game["lesson"]["summary"],
+                    "summary": f"我玩了一局消星棋，走了 {game['moves']} 步，得分 {game['score']}。"
+                    + thought,
+                }
+            sources = self._sources()
+            books = [k for k, v in sources.items() if v["kind"] == "read"]
+            seen = {item.get("source") for item in history if item["activity"] == "read"}
+            selected = request.source or next(
+                (k for k in books if k not in seen), next(iter(books), "")
+            )
+            if not selected or selected not in books:
+                fail(404, "home_source_unavailable")
+            book = sources[selected]
+            result = home_library.extract_source(self.storage, book)
+            return {
+                "verification": "text_extracted",
+                "source": selected,
+                "summary": f"我读到了《{book['title']}》的 {len(result['text'])} 个字符，可以查原文。",
+                "_book": (book, result),
+            }
+
+        if not env["gui"]:
+            fail(409, "gui_unavailable")
+        path = ""
+        step = "open" if request.action == "start" else request.action
+        if step == "open" and kind in ("music", "video", "read"):
+            options = [(key, v) for key, v in self._sources().items() if v["kind"] == kind]
+            if not options:
+                fail(404, "home_source_unavailable")
+            selected = request.source or next(
+                (key for key, _ in options if not any(r.get("source") == key for r in history[:3])),
+                options[0][0],
+            )
+            path = self.source(selected, kind)["path"]
+        desktop = HomeDesktop(self)
+        if autonomous:
+            status = MacBridge(self).status()
+            if not status["home_actions"]:
+                fail(409, "mac_bridge_helper_unavailable")
+            if not status["execute_action_available"]:
+                fail(409, "mac_execute_not_enabled")
+            if status["accessibility_permission"] is not True:
+                fail(409, "accessibility_permission_required")
+            if not desktop_idle():
+                fail(409, "home_stopped")
+        self._live(rid, prefs.revision)
+        result = desktop.perform(
+            kind, step, application=request.application, path=str(path), control=request.control
+        )
+        # No content from an arbitrary window goes to a model, notification or log.
+        if autonomous and kind in ("douyin", "music", "video"):
+            self._live(rid, prefs.revision)
+            result = desktop.perform(kind, "observe", application=result["application"])
+        if autonomous and kind == "douyin":
+            if not desktop_idle():
+                fail(409, "home_stopped")
+            self._live(rid, prefs.revision)
+            result = desktop.perform(kind, "next", application=result["application"])
+        proof = result["verification"]
+        message = {
+            "foreground_verified": "已切到前台，未核实播放或阅读进度。",
+            "foreground_observed": "已核对前台窗口。",
+            "window_ocr_observed": "已识别目标窗口。",
+            "button_pressed": "已按下指定按钮。",
+            "input_posted_effect_unverified": "已发出操作，画面变化尚未核实。",
+        }[proof]
+        return dict(
+            verification=proof,
+            application=result["application"],
+            observation=public_observation(result.get("observation", "")),
+            summary=f"{result['application']} {message}",
+            **({"source": selected} if path else {}),
+        )
+
+    def _finish(self, rid, revision, details, code):
+        with self.db.tx() as s:
+            row = self.get(s, rid, "home_activity")
+            if row.status != "running":
+                return view(row)
+            prefs, host = preferences(s)
+            activity = view(row)["activity"]
+            if (
+                not prefs.enabled
+                or prefs.revision != revision
+                or host != machine_id()
+                or code == "home_stopped"
+            ):
+                _change(
+                    row,
+                    "cancelled",
+                    summary="活动已停止，不再继续。已发出的动作可能已生效。",
+                    verification="interrupted",
+                    finished_at=now(),
+                )
+            elif code:
+                uncertain = code in (
+                    "outcome_unknown",
+                    "mac_home_timeout",
+                    "mac_home_invalid_output",
+                    "mac_home_action_failed",
+                )
+                message = ask(self.db, s, activity, "outcome_unknown" if uncertain else code)
+                _change(
+                    row,
+                    "unknown" if uncertain else "blocked",
+                    summary=message,
+                    verification=code,
+                    finished_at=now(),
+                )
+            else:
+                if "_book" in details:
+                    book, result = details.pop("_book")
+                    info = home_library.put(
+                        self.db,
+                        s,
+                        book["title"],
+                        result["text"],
+                        source_key=details["source"],
+                        segments=result.get("segments"),
+                        kind="read",
+                    )
+                    details["source_ids"] = [info["id"]]
+                _resolve(s, activity)
+                _change(row, "completed", **details, finished_at=now())
+            self.db.emit(s, "owner", "home.activity_finished", {"id": rid, "status": row.status})
+            return view(row)
+
+    def _options(self, s, prefs, current, busy):
+        contact = {**initiative._prefs(s), "enabled": True}
+        if (
+            not prefs.autonomous
+            or not initiative._locale_allowed(contact, current)
+            or initiative._occupied(s, current)
+        ):
+            return []
+        blocked = {view(r)["activity"] for r in s.scalars(_rows("home_help", "active"))}
+        if "import" not in home_spaces.policy(s, "life")["tools"]:
+            blocked.add("read")
+        if busy:
+            blocked.update(("douyin", "music", "video"))
+        # The daily maximum is 48. Manual actions never displace automatic entries.
+        automatic = _rows("home_activity").where(initiative.DATA["autonomous"].astext == "true")
+        history = [view(row) for row in s.scalars(automatic.limit(48))]
+        return choices(prefs, history, blocked, _feedback(s), current)
+
+    def run(self, request=None, *, key=None, current=None, guard=None):
+        live_clock = current is None
+        current = current or datetime.now(UTC)
+        auto = request is None
+        decision = {}
+        if auto:
+            with self.db.sessions() as session:
+                cfg = check_enabled(session)
+            # Never wait for a desktop subprocess while holding the database writer lock.
+            check_idle = (
+                cfg.autonomous
+                and cfg.desktop_enabled
+                and bool(set(cfg.activities) & {"douyin", "music", "video"})
+            )
+            busy = (
+                check_idle
+                and resources(self.storage.root)["gui"]
+                and MacBridge(self).status()["home_actions"]
+                and not desktop_idle()
+            )
+            with self.db.sessions() as session:
+                options = self._options(session, cfg, current, busy)
+                recent = _history(session, 3)
+            preference = home_intent.prefer(self.db, cfg, options, recent)
+            if live_clock:
+                current = datetime.now(UTC)
+        with self.db.tx() as s:
+            if auto:
+                from .home_tasks import busy as task_busy
+
+                if not host_active(s) or task_busy(s, current):
+                    return None
+            prefs = check_enabled(s)
+            if guard is not None:
+                guard(s)
+            if key:
+                body = {"op": "home.action", "request": request.model_dump()}
+                replay = self.replay(s, key, body)
+                if replay:
+                    return view(self.get(s, replay["id"], "home_activity"))
+            if _stale(s, self.db, current):
+                if auto:
+                    return None
+                fail(409, "home_busy")
+            history = _history(s)
+            if auto:
+                # Selections are revalidated under the writer lock after the model returns.
+                eligible = self._options(s, prefs, current, busy)
+                if cfg.revision != prefs.revision or not eligible:
+                    return None
+                _, request, reason = eligible[0]
+                decision = {"decided_by": "interests"}
+                if preference:
+                    for _, candidate, explanation in eligible:
+                        if candidate.activity == preference["activity"]:
+                            request, reason = candidate, explanation
+                            decision = {"decided_by": "local_model", "wish": preference["wish"]}
+                            break
+            else:
+                reason = "主人本次指定"
+            if (
+                request.activity not in prefs.activities
+                or request.requires_desktop()
+                and not prefs.desktop_enabled
+            ):
+                fail(403, "home_activity_denied")
+            if request.activity == "read" and not request.requires_desktop():
+                home_spaces.require_tool(s, "life", "import")
+            row = self.db.add(
+                s,
+                "owner",
+                "home_activity",
+                dict(
+                    activity=request.activity,
+                    action=request.action,
+                    autonomous=auto,
+                    reason=reason,
+                    **decision,
+                ),
+                "running",
+            )
+            row.created_at = current.isoformat()
+            rid = row.id
+            if key:
+                self.remember_result(s, key, body, {"id": rid})
+        try:
+            self._live(rid, prefs.revision)
+            details = self._perform(request, rid, prefs, history, auto)
+            return self._finish(rid, prefs.revision, details, None)
+        except HTTPException as error:
+            code = error.detail
+        except ValueError as error:
+            code = (
+                str(error)
+                if str(error) in ("home_source_unavailable", "home_source_too_large")
+                else "home_source_unavailable"
+            )
+        except Exception as error:  # noqa: BLE001 - Never replay an unverified desktop side effect.
+            logging.getLogger(__name__).warning("Home action interrupted: %s", type(error).__name__)
+            code = "outcome_unknown"
+        return self._finish(rid, prefs.revision, {}, code)
+
+    def tick(self, current=None):
+        with self.db.sessions() as s:
+            prefs, host = preferences(s)
+            if not prefs.enabled or host != machine_id():
+                return None
+        from .home_tasks import busy
+        from .home_tasks import tick as process_task
+        from .home_wiki import refresh_due
+
+        try:
+            result = process_task(self, current=current)
+            if result is None:
+                with self.db.sessions() as s:
+                    if busy(s, current):
+                        return None
+                result = refresh_due(self, current)
+            if result is None and prefs.auto_learn and prefs.autonomous:
+                from .home_explore import explore_next
+                from .home_learning import review_due
+
+                result = review_due(self, current) or explore_next(self, current=current)
+            if result is None:
+                result = self.run(current=current)
+        except HTTPException as exc:
+            if exc.detail not in ("home_disabled", "home_machine_changed"):
+                raise
+            return None
+        with self.db.sessions() as s:
+            if not host_active(s):
+                return result
+        try:
+            self.storage.sync(self.db)
+        except OSError as error:
+            logging.getLogger(__name__).warning("Home view sync failed: %s", type(error).__name__)
+        return result

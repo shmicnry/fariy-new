@@ -115,6 +115,10 @@ class MacBridge:
                 else "unknown_not_probed"
             ),
             "helper_version": helper.get("version") if helper else None,
+            # Capabilities of the separate Home command. Live authorization and
+            # the foreground target are checked again for every action.
+            "home_actions": bool(helper and helper.get("home_actions") is True),
+            "home_window_ocr": bool(helper and helper.get("home_window_ocr") is True),
             "arbitrary_shell": False,
             "input_injection": False,
             "screen_capture": False,

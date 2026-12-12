@@ -610,6 +610,7 @@ def test_macos_worker_service_dry_run_generates_valid_plist(tmp_path):
     env = {
         **os.environ,
         "FAIRY_LAUNCHD_DRY_RUN": "1",
+        "FAIRY_APP_SUPPORT": str(tmp_path / "Application Support" / "Fairy"),
         "FAIRY_LAUNCHD_PLIST": str(plist),
         "FAIRY_PYTHON": sys.executable,
         "FAIRY_WORKER_RUNTIME": str(tmp_path / "runtime"),
