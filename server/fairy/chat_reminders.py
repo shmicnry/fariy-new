@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select, text as sql, tuple_
 
+from .persona import is_assistant_name
 from .store import Record
 
 
@@ -166,21 +167,34 @@ def _request_parts(phrase):
     return task, ""
 
 
+def reminder_input(text):
+    """Only strip an explicit address for local reminder handling, never for history."""
+    if not re.search("提醒|闹钟|叫醒|喊醒|起床|叫我|喊我|把我[叫喊]醒", text):
+        return text
+    address = re.match(r"^\s*([\w-]{1,32}?)(?:[ \t]*[,，、:：]\s*|[ \t]+|(?=今天|明天|后天|明早|今早))", text)
+    if address and is_assistant_name(address[1]):
+        return text[address.end():]
+    return text
+
+
 def wake_expression(phrase):
     polite = r"(?:请问|麻烦|请)?(?:你)?(?:能不能|可以|能|记得)?(?:帮我)?(?:在)?"
-    action = r"(?:叫醒我|叫我起床|喊我起床)"
+    action = r"(?:[叫喊]醒我|[叫喊]我起床|把我[叫喊]醒)"
     end = r"(?:一下|吧|吗|么)?[?？]?"
-    match = re.fullmatch(rf"{polite}(.*?)(?:的时候|时)?[,，\s]*{action}{end}", phrase)
+    phrase = re.sub(r"(?<!\d) | (?!\d)", "", re.sub(r"[ \t]+", " ", phrase))
+    match = re.fullmatch(rf"{polite}(.*?)(?:的时候|(?<=[点分半刻])时)?[,，]?(?:请|记得)?{action}{end}", phrase)
     if not match:
-        match = re.fullmatch(rf"{polite}{action}(?:在)?\s*(.*?){end}", phrase)
+        match = re.fullmatch(rf"{polite}{action}[,，]?(?:在)?(.*?){end}", phrase)
     if match:
-        expression = expand_day(match[1].strip())
-        if not expression or WHEN.fullmatch(expression) or RELATIVE.fullmatch(expression):
+        expression = expand_day(match[1].strip().removesuffix("钟"))
+        if (PART.fullmatch(expression) or WHEN.fullmatch(expression) or RELATIVE.fullmatch(expression)):
             return expression
     return None
 
 
 def resolve_wake_time(expression, now):
+    if PART.fullmatch(expression):
+        return None, f"{expression}想让我几点叫醒你？"
     clock = WHEN.fullmatch(expression)
     if not clock:
         return resolve_time(expression, now)
@@ -292,7 +306,7 @@ def finish_chat_reminder(service, turn, timezone_name=None):
     draft_id = edit = snapshot = None
     prior = previous_turn(service, turn) if parts is None or parts[0] in REFERENCE else None
     previous = (prior or {}).get("reminder") or {}
-    wake_up = wake is not None or (parts is None and previous.get("wake_up") is True)
+    wake_up = parts[0] == "起床" if parts is not None else previous.get("wake_up") is True
     if parts is not None:
         task, expression = parts
     elif previous.get("state") == "pending":
@@ -351,6 +365,7 @@ def finish_chat_reminder(service, turn, timezone_name=None):
     if not task or len(task) > 2000:
         return service.finish_turn(turn["id"], text="请把提醒内容和时间一起告诉我，例如“明天下午三点提醒我喝水”。")
     reminder = {"title": task, "timezone": zone.key}
+    zone_label = "北京时间" if zone.key == "Asia/Shanghai" else zone.key
     if wake_up:
         reminder["wake_up"] = True
     if edit:
@@ -359,11 +374,11 @@ def finish_chat_reminder(service, turn, timezone_name=None):
         if snapshot:
             reminder["suggested_source"] = snapshot
         reminder.update(state="pending", expression=expression, options=clarification_options(expression, instant))
-        reply = f"关于“{task}”，{question}（{zone.key}）"
+        reply = f"关于“{task}”，{question}（{zone_label}）"
     else:
         reminder.update(state="rescheduled" if edit else "created", remind_at=due.isoformat())
-        reply = (f"好，“{task}”改到 {due:%Y-%m-%d %H:%M}（{zone.key}）提醒你。" if edit else
-                 f"已创建“{task}”提醒，时间是 {due:%Y-%m-%d %H:%M}（{zone.key}）。")
+        reply = (f"好，“{task}”改到 {due:%Y-%m-%d %H:%M}（{zone_label}）提醒你。" if edit else
+                 f"已创建“{task}”提醒，时间是 {due:%Y-%m-%d %H:%M}（{zone_label}）。")
         if wake_up:
-            reply = f"好，叫醒时间是 {due:%m月%d日 %H:%M}（{zone.key}）。手机会显示闹钟是否设好。"
+            reply = f"好，起床提醒定在 {due:%m月%d日 %H:%M}（{zone_label}）。请看手机上的闹钟或通知状态。"
     return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id, snapshot=snapshot)

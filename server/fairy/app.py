@@ -44,7 +44,7 @@ from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
 from . import chat_reminder_list
-from .chat_reminders import finish_chat_reminder
+from .chat_reminders import finish_chat_reminder, reminder_input
 from . import chat_voice
 from .link_fetch import fetch_text, validate_url
 from .mac_bridge import MacBridge
@@ -559,7 +559,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if live_audio and chat_capabilities.checks_call_audio(text):
                 return service.finish_turn(r["id"], text="听得见，我在。", focus="确认通话声音",
                                            metadata={"provider": "reflex", "cloud_used": False})
-            feature = chat_capabilities.feature_inquiry(text) if conversational else None
+            reminder_text = reminder_input(text) if conversational and owner_chat else text
+            feature = chat_capabilities.feature_inquiry(reminder_text) if conversational else None
             if feature == "initiative" and owner_chat:
                 return service.finish_turn(r["id"], text=contact_answer(),
                                            metadata={"provider": "capabilities", "cloud_used": False,
@@ -587,12 +588,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if asks_current_position(text):
                     return service.finish_turn(r["id"], text="我这次还没收到你手机的定位。请在 iPhone 聊天里点「＋ → 位置」，我会用这次的位置回答。",
                                                metadata={"provider": "iphone_location", "cloud_used": False})
-                schedule = chat_reminder_list.answer_if_requested(service, text, timezone_name)
+                schedule = chat_reminder_list.answer_if_requested(service, reminder_text, timezone_name)
                 if schedule is not None:
                     reply, sources = schedule
                     return service.finish_turn(r["id"], text=reply, snapshot=sources,
                                                metadata={"provider": "reminders", "cloud_used": False})
-                reminder = finish_chat_reminder(service, {**r, "text": text}, timezone_name=timezone_name)
+                reminder = finish_chat_reminder(service, {**r, "text": reminder_text}, timezone_name=timezone_name)
                 if reminder is not None:
                     return reminder
                 study_topic = initiative.requested_study(text)

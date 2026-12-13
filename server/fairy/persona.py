@@ -4,6 +4,40 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
+import unicodedata
+
+
+def is_assistant_name(name: str) -> bool:
+    """Match an explicit address without adding private aliases to the model context."""
+    def normalized(value):
+        return unicodedata.normalize("NFKC", value).strip().casefold()
+
+    name = normalized(name)
+    if name == "fairy":
+        return True
+    root = os.getenv("FAIRY_DATA_ROOT")
+    if not root or not re.fullmatch(r"[\w-]{1,32}", name):
+        return False
+    if name == normalized(read_persona().get("name", "")):
+        return True
+    # An optional, bounded JSON array stored alongside the owner's identity.
+    try:
+        directory = os.open(Path(root) / "identity", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open("aliases.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+                return False
+            aliases = json.loads(stream.read(4097))
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(aliases, list) or len(aliases) > 32 or not all(isinstance(a, str) for a in aliases):
+        return False
+    return any(name == normalized(alias) for alias in aliases)
 
 
 def _description(value):

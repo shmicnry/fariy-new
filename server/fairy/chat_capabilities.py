@@ -128,6 +128,12 @@ def feature_inquiry(text):
     if asks_about_contact(text):
         return "initiative"
     phrase = unicodedata.normalize("NFKC", text).strip().lower().rstrip("。?!！").strip()
+    if re.fullmatch(
+        r"(?:请问)?(?:你)?(?:现在|还)?(?:有没有|会不会|能不能|可不可以|可以|会|能|支持|有|不会|不能|没有)"
+        r"(?:帮我|给我)?(?:设置?|创建)?(?:定时提醒我?|提醒我|提醒|闹钟|叫醒我|喊醒我|[叫喊]我起床)"
+        r"(?:的?(?:功能|能力))?(?:吗|嘛|么|呢|呀|啊)?", phrase,
+    ):
+        return "reminders"
     if re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你)?(?:现在)?(?:会不会|能不能|可以|会|能)(?:唱歌|唱首歌|唱一首歌)(?:给我听)?(?:吗|嘛|么|呢|呀|啊)?|(?:请|给我)?唱(?:一)?首歌(?:给我听)?(?:吧|好吗)?", phrase):
         return "singing"
     call = re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你|fairy)?(?:现在)?(?:能不能|可不可以|可以|能|会|支持|有没有|有)"
@@ -145,7 +151,8 @@ def available_actions(*, owner, voice, search, reviewed_memory, voice_call=False
     actions = {}
     if owner:
         actions["documents"] = "发来表格或文档，然后在这个话题里追问。比如发一张 Excel 表，再问「帮我分析这个文档」。"
-        actions["reminders"] = "告诉我提醒的时间和事项，比如「明天下午三点提醒我喝水」。时间有歧义时，我会先和你确认。"
+        actions["reminders"] = ("我可以设置定时提醒。比如「明天下午三点提醒我喝水」或「明天七点叫我起床」。"
+                                "时间不明确时我会先确认。系统闹钟是否设好，请看手机上的提示。")
         if voice:
             actions["voice"] = "想听我的声音，可以说「给我发条语音」，也可以给我发语音消息，我会用语音回你。"
         if voice_call:
