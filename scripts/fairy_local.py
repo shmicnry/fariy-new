@@ -393,7 +393,23 @@ def stage_runtime(source, stage):
         shutil.copy2(source / relative, bridge)
 
 
-def install_agents(python):
+def api_agent_environment(saved: bytes) -> dict[str, str]:
+    """Only retain explicit API settings from the previous launch agent."""
+    doc = plistlib.loads(saved)
+    if not isinstance(doc, dict) or doc.get("Label") != label("api"):
+        raise ValueError("原 API 启动项标识不匹配，未更改服务。")
+    env = doc.get("EnvironmentVariables", {})
+    if not isinstance(env, dict):
+        raise ValueError("原 API 启动环境格式无效，未更改服务。")
+    # Paths, credentials and process arguments belong to the new installation.
+    keys = ("FAIRY_ALLOW_LAN", "FAIRY_ALLOWED_HOSTS", "FAIRY_CALL_MODEL")
+    result = {key: env[key] for key in keys if key in env}
+    if any(not isinstance(value, str) for value in result.values()):
+        raise ValueError("原 API 启动配置必须为字符串，未更改服务。")
+    return result
+
+
+def install_agents(python, api_environment=None):
     for role in LABELS:
         service = label(role)
         doc = {
@@ -404,6 +420,8 @@ def install_agents(python):
             "StandardOutPath": str(LOGS / f"{role}.log"),
             "StandardErrorPath": str(LOGS / f"{role}-error.log"),
         }
+        if role == "api" and api_environment:
+            doc["EnvironmentVariables"] = api_environment
         if role == "backup":
             doc["StartCalendarInterval"] = {"Hour": 3, "Minute": 0}
         else:
@@ -492,6 +510,7 @@ def install(selection, *, home_root=False, v12=False):
     if loaded("api") and api("/v2/duplex/status")["active_sessions"]:
         raise RuntimeError("请先结束当前语音会话。")
     previous = {role: (plist(role).read_bytes(), loaded(role)) for role in LABELS if plist(role).is_file()}
+    api_environment = api_agent_environment(previous["api"][0]) if "api" in previous else {}
     with (tempfile.TemporaryDirectory(prefix=".fairy-migration-", dir=RUNTIME.parent) as scratch,
           tempfile.TemporaryDirectory(prefix=".fairy-staging-", dir=selection) as staging):
         saved = Path(scratch)
@@ -537,7 +556,7 @@ def install(selection, *, home_root=False, v12=False):
             if not password_file.is_file():
                 run(python, "-m", "fairy.web_login", password_file,
                     env=dict(os.environ, PYTHONPATH=str(RUNTIME / "server")))
-            install_agents(python)
+            install_agents(python, api_environment)
             start("postgres")
             wait_for(lambda: postgres_ready(pg), "PostgreSQL")
             start("api")

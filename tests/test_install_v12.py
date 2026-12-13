@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -206,6 +207,83 @@ def test_server_defaults_use_v12_when_only_root_supplied(tmp_path, monkeypatch):
     assert ModelSettings(app.state.db).vault.directory == root / "storage/state/credentials"
 
 
+def test_mobile_login_survives_migration_and_reinstall(source, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from fairy.app import create_app
+    from fairy.web_login import WebLogin
+    from tests.db import postgres_url
+
+    parent = tmp_path / "new"
+    parent.mkdir()
+    root = parent / "Fairy"
+    put(local.TOKEN)
+    WebLogin(source / "state/web-password.json").set_password("test-password", replace=True)
+    local.AGENTS.mkdir()
+    allowed = {
+        "FAIRY_ALLOW_LAN": "1",
+        "FAIRY_ALLOWED_HOSTS": "phone.example,100.64.0.9",
+        "FAIRY_CALL_MODEL": "voice-fixture",
+    }
+    old = {"Label": local.label("api"), "EnvironmentVariables": {
+        **allowed, "FAIRY_STATE_DIR": "/stale", "PYTHONPATH": "/stale", "FAIRY_TOKEN": "old",
+    }}
+    local.plist("api").write_bytes(plistlib.dumps(old))
+    for key in allowed:
+        monkeypatch.delenv(key, raising=False)
+
+    def initialize(directory, pg, dump, expected):
+        put(directory / ".fairy-storage", "synthetic")
+        return "synthetic"
+
+    for name, value in {
+        "loaded": lambda _: False,
+        "ensure_postgres": lambda: Path("/pg"),
+        "previous_database": lambda: None,
+        "initialize_database": initialize,
+        "stage_runtime": lambda src, stage: stage.mkdir(),
+        "prepare_runtime": lambda _: Path("/python"),
+        "start": Mock(),
+        "stop": Mock(),
+        "wait_for": Mock(),
+        "api": lambda _: {"directory": str(root), "same_machine": False},
+    }.items():
+        monkeypatch.setattr(local, name, value)
+    for _ in range(2):
+        local.install(parent, v12=True)
+        for role in local.LABELS:
+            env = plistlib.loads(local.plist(role).read_bytes()).get("EnvironmentVariables", {})
+            assert env == (allowed if role == "api" else {})
+
+    for key, value in plistlib.loads(local.plist("api").read_bytes())["EnvironmentVariables"].items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FAIRY_WEB_PASSWORD_FILE", str(root / "storage/state/web-password.json"))
+    origin = "https://phone.example:8443"
+    with TestClient(create_app(postgres_url(), token="owner"), base_url=origin) as client:
+        assert client.get("/v2/capabilities").status_code == 401
+        response = client.post("/auth/login", json={"password": "test-password"}, headers={"Origin": origin})
+        assert response.status_code == 200
+        assert client.get("/auth/session").json()["authenticated"]
+        assert client.get("/v2/capabilities").status_code == 200
+        assert client.get("/healthz", headers={"Host": "100.64.0.9:8010"}).status_code == 200
+        assert client.get("/healthz", headers={"Host": "other.example"}).status_code == 421
+        assert client.get("/healthz", headers={"Origin": "https://other.example"}).status_code == 403
+
+
+def test_fresh_agents_ignore_shell_and_invalid_saved_settings(source, monkeypatch):
+    local.AGENTS.mkdir()
+    monkeypatch.setenv("FAIRY_ALLOW_LAN", "1")
+    monkeypatch.setenv("FAIRY_ALLOWED_HOSTS", "other.example")
+    local.install_agents(Path("/python"))
+    assert local.api_agent_environment(local.plist("api").read_bytes()) == {}
+    for invalid in (
+        {"Label": local.label("worker")},
+        {"Label": local.label("api"), "EnvironmentVariables": []},
+        {"Label": local.label("api"), "EnvironmentVariables": {"FAIRY_ALLOWED_HOSTS": ["bad"]}},
+    ):
+        with pytest.raises(ValueError):
+            local.api_agent_environment(plistlib.dumps(invalid))
+
+
 @pytest.mark.parametrize("fail_start", [False, True])
 def test_install_failure_reverts_binding_runtime_and_agents(source, tmp_path, monkeypatch, fail_start):
     # Simulate launchctl and stop immediately after switching the binding.
@@ -214,14 +292,17 @@ def test_install_failure_reverts_binding_runtime_and_agents(source, tmp_path, mo
     put(local.TOKEN)
     old = local.CONFIG.read_bytes()
     agents = {}
+    local.AGENTS.mkdir()
+    originals = {}
     for role in local.LABELS:
-        put(local.plist(role), role)
+        originals[role] = plistlib.dumps({"Label": local.label(role)})
+        local.plist(role).write_bytes(originals[role])
         agents[role] = True
 
     def stage(src, target):
         put(target / "updated-runtime")
 
-    def install_agents(py):
+    def install_agents(py, api_environment):
         assert local.bound_root(json.loads(local.CONFIG.read_text())) == tmp_path / "new/Fairy"
         put(local.plist("worker"), "updated")
         raise RuntimeError("simulated failure")
@@ -256,7 +337,7 @@ def test_install_failure_reverts_binding_runtime_and_agents(source, tmp_path, mo
     assert local.CONFIG.read_bytes() == old
     assert (local.RUNTIME / "old-runtime").exists()
     assert agents == {r: r != "postgres" or not fail_start for r in local.LABELS}
-    assert all(local.plist(r).read_text() == r for r in local.LABELS)
+    assert all(local.plist(r).read_bytes() == originals[r] for r in local.LABELS)
     assert (source / "state/web-password.json").read_text() == "state/web-password.json"
     assert not (parent / "Fairy").exists()
     (failed,) = parent.glob(".fairy-failed-*")

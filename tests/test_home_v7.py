@@ -72,6 +72,8 @@ def test_messaging_streams_stay_in_memory_and_launch_once(tmp_path, monkeypatch)
         assert "FAIRY_TOKEN" not in kwargs["env"]
         assert args[-2] == "wechat-read"
         channel = Path(args[-1])
+        if bridge_process.sys.platform == "darwin":
+            assert str(channel).startswith("/private/tmp/fairy-ipc-")
         assert stat.S_ISSOCK(channel.stat().st_mode)
         assert channel.parent.stat().st_mode & 0o077 == 0
         threading.Thread(target=answer, args=(channel,), daemon=True).start()

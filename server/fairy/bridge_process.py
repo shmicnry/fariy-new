@@ -59,8 +59,11 @@ def run_private_bridge(
             raise TimeoutError("bridge_timeout")
         return duration
 
+    # The signed macOS helper validates this exact prefix. Keep Unix socket paths short.
     with (
-        tempfile.TemporaryDirectory(prefix="fairy-ipc-", dir="/private/tmp") as directory,
+        tempfile.TemporaryDirectory(
+            prefix="fairy-ipc-", dir="/private/tmp" if sys.platform == "darwin" else "/tmp"
+        ) as directory,
         socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server,
     ):
         endpoint = os.path.join(directory, "channel")
