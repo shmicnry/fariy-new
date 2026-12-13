@@ -1,7 +1,7 @@
 import {growthPanel} from './home_growth.js';
 import {spacePanel} from './home_spaces.js';
 import {matchPanel} from './home_match.js';
-import {mediaPanel} from './home_media.js';
+import {activitySummary, mediaPanel} from './home_media.js';
 import {feedPanel} from './home_feed.js';
 import {wechatPanel} from './home_wechat.js';
 
@@ -167,7 +167,7 @@ export async function homePanel(ui, config) {
     const run = async args => {
         const item = await update('actions', 'POST', args);
         const ok = item.status === 'completed' && !item.verification?.includes('unverified');
-        ui.showToast(item.summary || receipt(item), ok ? 'success' : 'error');
+        ui.showToast(activitySummary(item) || receipt(item), ok ? 'success' : 'error');
         return false;
     };
     if (state.day) {
@@ -220,7 +220,7 @@ export async function homePanel(ui, config) {
     const recent = state.recent;
     if (recent.length) {
         const last = recent[0];
-        home.append(el('h3', '最近一次 · ' + receipt(last)), el('p', last.summary || '正在执行…'), note(last.reason));
+        home.append(el('h3', '最近一次 · ' + receipt(last)), el('p', activitySummary(last) || '正在执行…'), note(last.reason));
         if (last.wish) home.append(note('当时的想法 · ' + last.wish));
         if (last.lesson) home.append(note(last.lesson));
         if (last.observation) home.append(note(last.observation));
@@ -228,7 +228,7 @@ export async function homePanel(ui, config) {
         for (const item of recent) {
             const row = el('article', undefined, 'memory-row');
             row.append(el('h3', activities[item.activity] + ' · ' + receipt(item)),
-                note(new Date(item.created_at).toLocaleString() + ' · ' + item.reason), el('p', item.summary || '处理中…'));
+                note(new Date(item.created_at).toLocaleString() + ' · ' + item.reason), el('p', activitySummary(item) || '处理中…'));
             if (item.wish) row.append(note(item.wish));
             if (item.lesson) row.append(note(item.lesson));
             if (item.status === 'completed') {

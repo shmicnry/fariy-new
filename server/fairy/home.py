@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -26,6 +27,19 @@ from .mac_bridge import MacBridge
 from .semantic import cosine
 from .service import Service, fail
 from .store import Record, now, view
+
+
+class PlaybackStage(Enum):
+    INITIAL_OBSERVE = "initial_observe"
+    PRE_PLAY_OBSERVE = "pre_play_observe"
+    PLAY_FILE = "play_file"
+    POST_PLAY_OBSERVE = "post_play_observe"
+
+
+class PlaybackFocusError(HTTPException):
+    def __init__(self, error: HTTPException, stage: PlaybackStage):
+        super().__init__(error.status_code, error.detail)
+        self.stage = stage
 
 
 def _rows(kind, status=None):
@@ -369,7 +383,7 @@ class HomeService(Service):
             summary=f"{result['application']} {message}",
         )
 
-    def _finish(self, rid, revision, details, code):
+    def _finish(self, rid, revision, details, code, *, playback_stage=None):
         with self.db.tx() as s:
             row = self.get(s, rid, "home_activity")
             if row.status != "running":
@@ -397,12 +411,20 @@ class HomeService(Service):
                     "mac_home_action_failed",
                 )
                 message = ask(self.db, s, activity, "outcome_unknown" if uncertain else code)
+                diagnostic = {}
+                if (
+                    code == "unsafe_focus"
+                    and activity in ("music", "video")
+                    and isinstance(playback_stage, PlaybackStage)
+                ):
+                    diagnostic["playback_stage"] = playback_stage.value
                 _change(
                     row,
                     "unknown" if uncertain else "blocked",
                     summary=message,
                     verification=code,
                     finished_at=now(),
+                    **diagnostic,
                 )
             else:
                 if "_book" in details:
@@ -526,12 +548,15 @@ class HomeService(Service):
             rid = row.id
             if key:
                 self.remember_result(s, key, body, {"id": rid})
+        playback_stage = None
         try:
             self._live(rid, prefs.revision)
             details = self._perform(request, rid, prefs, history, auto)
             return self._finish(rid, prefs.revision, details, None)
         except HTTPException as error:
             code = error.detail
+            if isinstance(error, PlaybackFocusError) and error.status_code == 409:
+                playback_stage = error.stage
         except ValueError as error:
             code = (
                 str(error)
@@ -541,7 +566,7 @@ class HomeService(Service):
         except Exception as error:  # noqa: BLE001 - Never replay an unverified desktop side effect.
             logging.getLogger(__name__).warning("Home action interrupted: %s", type(error).__name__)
             code = "outcome_unknown"
-        return self._finish(rid, prefs.revision, {}, code)
+        return self._finish(rid, prefs.revision, {}, code, playback_stage=playback_stage)
 
     def tick(self, current=None):
         with self.db.sessions() as s:

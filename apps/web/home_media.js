@@ -1,6 +1,23 @@
 const types = {read: '书籍', music: '音乐', video: '视频'};
 const labels = {reading: '阅读进度', progress: '播放进度已核实', unverified: '播放未核实', opened: '仅打开应用'};
 
+export function activitySummary(item) {
+    if ((item?.activity === 'music' || item?.activity === 'video') && item.action === 'start' &&
+        item.status === 'blocked' && item.verification === 'unsafe_focus') {
+        switch (item.playback_stage) {
+            case 'initial_observe':
+                return '首次观察时发现当前窗口不适合操作，Fairy 未按下播放键。';
+            case 'pre_play_observe':
+                return '播放前再次检查时发现当前窗口不适合操作，Fairy 未按下播放键。';
+            case 'play_file':
+                return '按键前的窗口安全检查未通过，Fairy 未按下播放键。';
+            case 'post_play_observe':
+                return '复查时窗口安全检查未通过。可能已播放，请先核对播放进度，避免重复按键。';
+        }
+    }
+    return item?.summary;
+}
+
 export async function mediaPanel({ui, state, space, bar, note, section, select, update}) {
     if (space !== 'life') return;
     const {api, el, button, showToast} = ui;
@@ -55,7 +72,7 @@ export async function mediaPanel({ui, state, space, bar, note, section, select, 
             if (player?.value) task.application = player.value;
             const result = await update('actions', 'POST', task);
             const uncertain = result.verification === 'playback_unverified' || result.status !== 'completed';
-            showToast(result.summary || '请核对最近一次活动。', uncertain ? 'error' : 'success');
+            showToast(activitySummary(result) || '请核对最近一次活动。', uncertain ? 'error' : 'success');
             return false;
         };
         controls.append(bar(button(reading ? '读这一份' : '播放这一份', () => start(true)),

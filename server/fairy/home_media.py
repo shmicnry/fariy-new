@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 
 from . import home_library, home_methods
-from .home import check_enabled
+from .home import PlaybackFocusError, PlaybackStage, check_enabled
 from .home_desktop import HomeDesktop, desktop_idle
 from .home_policy import resources
 from .home_spaces import policy, require_tool
@@ -311,9 +311,17 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
             summary=f"{app} 已切到前台，未核实播放或阅读进度。",
         )
 
-    def observe():
+    def perform(action, stage, **kwargs):
+        try:
+            desktop.perform(kind, action, application=app, **kwargs)
+        except HTTPException as exc:
+            if bundle == _QUICKTIME and exc.status_code == 409 and exc.detail == "unsafe_focus":
+                raise PlaybackFocusError(exc, stage) from exc
+            raise
+
+    def observe(stage):
         live()
-        desktop.perform(kind, "observe", application=app)
+        perform("observe", stage)
         live()
         tree = desktop.bridge.ax_tree(bundle)
         live()
@@ -331,7 +339,7 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
         if bundle == _QUICKTIME:
             # Launch Services can activate QuickTime before its document is focused.
             sleep(0.8)
-        before = observe()
+        before = observe(PlaybackStage.INITIAL_OBSERVE)
         if not before:
             return unverified()
         state = before[1]
@@ -339,27 +347,25 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
         if state == "toggle":
             began = monotonic()
             sleep(1.3)
-            after = observe()
+            after = observe(PlaybackStage.PRE_PLAY_OBSERVE)
             if after != before:
                 # A moving clock proves autoplay. Never pause it or correct a jump.
                 return _progress(receipt, before, after, monotonic() - began, unverified)
         if state == "paused":
             sleep(0.3)
-            if observe() != before:
+            if observe(PlaybackStage.PRE_PLAY_OBSERVE) != before:
                 return unverified()
         if state in ("paused", "toggle"):
             live(before_input=True)
             if bundle == _QUICKTIME and native_play:
-                desktop.perform(
-                    kind, "play_file", application=app, path=str(path), expected_pid=before[0]
-                )
+                perform("play_file", PlaybackStage.PLAY_FILE, path=str(path), expected_pid=before[0])
             elif state == "toggle":
                 return unverified()
             else:
                 desktop.perform(kind, "play_pause", application=app)
         began = monotonic()
         sleep(1.2)
-        after = observe()
+        after = observe(PlaybackStage.POST_PLAY_OBSERVE)
         elapsed = monotonic() - began
     except HTTPException as exc:
         if exc.detail in ("mac_ax_tree_failed", "mac_ax_tree_invalid_output"):
