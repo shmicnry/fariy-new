@@ -49,7 +49,7 @@ VIEWS = {
     "initiative_preferences": (
         "设置",
         "主动联系",
-        "enabled reflection_enabled quiet_start quiet_end daily_limit weekly_limit",
+        "enabled reflection_enabled share_experiences quiet_start quiet_end daily_limit weekly_limit",
     ),
     "home_preferences": (
         "设置",
@@ -250,6 +250,15 @@ def _views(db):
         }
         rows, known = _view_rows(session)
         checked = {}
+        question_kinds = set()
+        if any(row.kind == "home_learning" and '"self_question"' in row.payload for row in rows):
+            from . import home, home_learning, home_spaces
+
+            prefs, host = home.preferences(session)
+            tools = home_spaces.policy(session, "life")["tools"]
+            if (prefs.enabled and host == home.machine_id()
+                    and home_learning._questions_enabled(prefs, tools)):
+                question_kinds = set(prefs.activities)
 
         def visible(rid, depth=0):
             if not isinstance(rid, str) or depth > 5 or rid in blocked:
@@ -297,6 +306,8 @@ def _views(db):
                     if original.get("space", "life") != values.get("space", "life"):
                         continue
                 kind, partial = original.get("source_type"), original.get("partial")
+                if row.kind == "home_learning" and kind in question_kinds:
+                    entry.update(home_learning.question_fields(original, values))
                 if hint := coverage_hint(kind, partial):
                     entry["识别范围"] = hint
                     if limited_media(kind, partial):

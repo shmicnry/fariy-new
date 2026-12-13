@@ -4,7 +4,7 @@ import re
 
 from fastapi import HTTPException
 
-from . import home_life
+from . import home_life, initiative
 from .home import _history, check_enabled
 from .home_commands import command
 from .home_policy import STYLES, Action
@@ -73,6 +73,18 @@ def _mood_reply(mood, explain):
 
 def answer(home, text, turn_id):
     words = text.strip().rstrip("。！？?!")
+    if re.fullmatch(r"(?:你今天|今天你?)(?:有没有)?主动(?:来)?(?:找|联系)过?我(?:吗|呢)?", words):
+        return initiative.today_summary(home.db), {}
+    if re.fullmatch(r"你?(?:今天|最近|现在)?你?有(?:没有)?什么想(?:和我|跟我)?分享的(?:事|发现)?(?:吗|呢)?", words):
+        from .home_sharing import suggest
+
+        with home.db.sessions() as s:
+            if not initiative._prefs(s)["share_experiences"]:
+                return "生活分享已关闭。你仍可以在「Fairy 的家」查看活动记录。", {}
+            item = suggest(s, initiative._clock(), initiative._suppressed(s))
+            if not item:
+                return "过去一天里，我还没有能核实又没分享过的新发现。", {}
+            return item["reply"], {rid: s.get(Record, rid).revision for rid in item["refs"]}
     if words in ("停止居家活动", "暂停居家活动", "Fairy，停止居家活动"):
         home.stop()
         return "已停止居家活动。已发出的操作不会自动撤销，重新启用需要在管理台确认。", {}

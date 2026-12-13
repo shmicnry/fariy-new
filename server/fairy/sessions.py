@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
@@ -113,6 +113,7 @@ def install_history(connection):
 
 TURN_DETAILS = """
     r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
+    CASE WHEN page.role='user' THEN r.payload::jsonb->>'client_request_hash' END AS client_request_hash,
     CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{model_route,voice_error}' END AS voice_error,
     r.payload::jsonb->'reminder'->>'state' AS reminder_state,
     CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,wake_up}' = 'true'
@@ -411,6 +412,7 @@ def session_routes(service):
 class ConversationMessage(BaseModel):
     msg_id: str
     turn_id: str
+    client_request_hash: str | None = Field(None, description="SHA-256 of the original request key on owner messages.")
     session_id: str
     role: Literal["assistant", "user"]
     type: str
@@ -561,11 +563,19 @@ def conversation_routes(service, require_owner):
         fail(404, "record_not_found")
 
     @history.get("/conversation/messages", response_model=ConversationPage)
-    def conversation_messages(limit: int = Query(40, ge=1, le=100),
+    def conversation_messages(request: Request, response: Response, limit: int = Query(40, ge=1, le=100),
                               before: str | None = Query(None, min_length=1, max_length=2048)):
         """Return the latest visible owner messages in chronological order, or the page before a cursor."""
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers.add_vary_header("X-Fairy-Request-Echo")
+        # Older mobile clients draw the in-flight draft locally but cannot
+        # match a streamed echo until the final reply supplies the turn ID.
+        filters = ()
+        if request.headers.get("X-Fairy-Request-Echo") != "sha256":
+            filters = ("""NOT EXISTS (SELECT FROM records t WHERE t.id=m.turn_id
+                          AND t.status='pending' AND t.payload::jsonb->>'streamed'='true')""",)
         with db.sessions() as session:
-            return older_page(session, limit, before)
+            return older_page(session, limit, before, filters=filters)
 
     @history.get("/conversation/search", response_model=ConversationPage)
     def search_messages(q: str = Query("", max_length=500),

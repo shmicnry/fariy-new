@@ -103,10 +103,11 @@ class Element extends EventTarget {
         this.value = items[0]?.value;
     }
     closest() { return this; }
+    reportValidity() { return true; }
     setAttribute(name, value) { this[name] = String(value); }
 }
 
-async function render(t, item, latestLabel = '待协助', desktop = false) {
+async function render(t, item, latestLabel = '待协助', desktop = false, contact = null) {
     const {homePanel} = await import('../apps/web/home.js');
     const original = Object.getOwnPropertyDescriptor(globalThis, 'Option');
     globalThis.Option = Element;
@@ -120,7 +121,7 @@ async function render(t, item, latestLabel = '待协助', desktop = false) {
             same_machine: true, environment: {}, help: [], recent: [item], feedback: {},
             preferences: {enabled: true, desktop_enabled: true, interests: {}, activities: ['video']}
         },
-        'initiative/preferences': {},
+        'initiative/preferences': contact ?? {},
         'home/spaces/life': {space: 'life', tools: [], grants: [], knowledge: [], sources: [file]},
         'home/study/life': {plan: null, ready: false},
         'home/media': {items: [file], players: {video: ['模拟播放器']}, recent: item.media ?
@@ -131,6 +132,7 @@ async function render(t, item, latestLabel = '待协助', desktop = false) {
     const buttons = {}, posts = [], toasts = [];
     const home = await homePanel({
         panel: () => new Element(),
+        refresh: async () => {},
         el: (_, text) => new Element(text),
         controlLabel: (_, field, group) => group.append(field),
         button(label, handler) {
@@ -144,6 +146,7 @@ async function render(t, item, latestLabel = '待协助', desktop = false) {
             return item;
         }
     }, {});
+    if (contact) return {buttons, posts, home};
     const latest = home.children.findIndex(child => child.text === '最近一次 · ' + latestLabel);
     const history = home.children.find(child => child.children[0]?.text === '查看活动与调整偏好');
     assert.ok(latest >= 0);
@@ -168,6 +171,17 @@ async function render(t, item, latestLabel = '待协助', desktop = false) {
     ]);
     return {recentText, historyText, toasts};
 }
+
+test('sharing can be disabled independently without changing contact hours', async t => {
+    const prefs = {enabled: true, quiet_start: '22:05', quiet_end: '08:15', share_experiences: true};
+    const {buttons, posts, home} = await render(t, blocked, undefined, false, prefs);
+    const group = home.children.find(e => e.children[0]?.text === '求助与安静时段');
+    const box = group.children.find(e => e.children[1]?.text === '分享自主活动中的发现')?.children[0];
+    assert.equal(box?.checked, true);
+    box.checked = false;
+    await buttons['保存联系设置']();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {...prefs, share_experiences: false}}]);
+});
 
 test('blocked desktop controls report only the real result of the single requested action', async t => {
     const item = {...blocked, action: 'open', summary: '播放器未能打开'};

@@ -18,7 +18,7 @@ from .store import Record, view
 
 DELIVERY_WINDOW = timedelta(minutes=30)
 ZONE = ZoneInfo("Asia/Shanghai")
-DEFAULTS = dict(enabled=False, reflection_enabled=True, quiet_start="22:00", quiet_end="08:00",
+DEFAULTS = dict(enabled=False, reflection_enabled=True, share_experiences=True, quiet_start="22:00", quiet_end="08:00",
                 daily_limit=3, weekly_limit=7, snoozed_until=None)
 STUDY = re.compile(r"我(?:还|最近|接下来|正在|打算|准备)?(?:想|要|打算|准备|正在)?(?:学习|学会|研究|了解|练习|练好|弄懂|搞懂|学)|我(?:还)?(?:没弄懂|没搞懂|不太明白)")
 STUDY_VERB = r"(?:学习|研究|学)"
@@ -310,6 +310,13 @@ def _retire(row):
     row.status = "invalidated"
     row.payload = "{}"
     row.revision += 1
+
+
+def retire_contact(s, turn):
+    """Withdraw the chat projection and delivery, preserving the content-free rate ledger."""
+    _retire(turn)
+    for delivery in s.scalars(_records("initiative_delivery", DATA["turn_id"].astext == turn.id)):
+        _retire(delivery)
 
 
 def reflect_idle(db, now=None):
@@ -625,6 +632,38 @@ def record_call_followup_answer(db, item_id, turn_id):
         }, "pending")
 
 
+def _life_share(s, current, owner, suppressed):
+    """Optional conversation starters never compete with a pending follow-up."""
+    last = _instant(owner.created_at)
+    if not timedelta(minutes=30) <= current - last < timedelta(days=3):
+        return None
+    if not _prefs(s)["share_experiences"]:
+        return None
+    midnight = datetime.combine(current.astimezone(ZONE).date(), time.min, ZONE).astimezone(timezone.utc)
+    for attempt in s.scalars(_latest(_records("initiative_attempt",
+                                Record.created_at >= min(last, midnight).isoformat()))):
+        stamp = _instant(attempt.created_at)
+        if stamp >= last or (stamp >= midnight and json.loads(attempt.payload)["key"].startswith("life_share:")):
+            return None
+    if current - last < timedelta(hours=2) and s.scalar(_records(
+            "chat_reflection", DATA["source_turn_id"].astext == owner.id,
+            Record.status.in_(("pending", "active"))).limit(1)):
+        return None
+    from .home_sharing import suggest
+
+    return suggest(s, current, suppressed)
+
+
+def _followup_text(data):
+    words = data["quote"]
+    if (not data.get("material_id") and "知识库" in words
+            and re.search(r"整理|搭建|构思|规划|建立", words)):
+        return ("上次你提到要整理知识库。我想先挑一个你经常要查的问题，"
+                "用三份资料试试能不能找回答案、定位到原文，再决定怎么分类。你最想先查什么？")
+    reading = (" " + data["observation"] + "。") if data.get("material_id") else ""
+    return f"上次你说「{words}」。{reading}{data['question']}"
+
+
 def _suggestion(s, current, last_owner, suppressed):
     sid = json.loads(last_owner.payload).get("session_id") or "legacy"
     today = current.astimezone(ZONE).date()
@@ -672,11 +711,13 @@ def _suggestion(s, current, last_owner, suppressed):
                                     reason="后台已核对这次聊天交代的学习主题。",
                                     reply=f"你让我学的「{data['study_topic']}」，我查过本机资料了。{data['observation']}",
                                     refs=[reflection.id, *data["source_ids"]])
-            reading = (" " + data["observation"] + "。") if data.get("material_id") else ""
             return source, dict(key=key, trigger="open_loop", source_id=source.id,
                                 reason="你在这次聊天里提到还有想继续的事。",
-                                reply=f"上次你说「{data['quote']}」。{reading}{data['question']}",
+                                reply=_followup_text(data),
                                 refs=[reflection.id, *data["source_ids"]])
+    story = _life_share(s, current, last_owner, suppressed)
+    if story:
+        return last_owner, story
     # The 30-day decay constant and 5-event prior follow the relationship view.
     # New conversations reduce the expected interval; elapsed time uses the real clock.
     age = current - _instant(last_owner.created_at)
@@ -738,6 +779,10 @@ def _visible_contact(s, row):
             or not _live_refs(s, data.get("source_ids"), suppressed)
             or not eligible_owner_statement(s, s.get(Record, route["source_turn_id"]), suppressed)):
         return None
+    if route.get("trigger") == "life_share":
+        from .home_sharing import live
+        if not _prefs(s)["share_experiences"] or not live(s, data, suppressed):
+            return None
     for ref in data["source_ids"]:
         source = s.get(Record, ref)
         if source.kind == "home_help":
@@ -762,6 +807,24 @@ def deliverable(s, turn_id, *, now=None):
         return False
     latest = s.scalar(_owner_turns().limit(1))
     return bool(latest and _instant(latest.created_at) <= _instant(row.created_at))
+
+
+def today_summary(db):
+    """Describe only visible in-app contacts. A dispatch attempt is not a delivery receipt."""
+    current = _clock()
+    today = current.astimezone(ZONE).date()
+    start = datetime.combine(today, time.min, ZONE).astimezone(timezone.utc)
+    names = {"home_help": "居家求助", "anniversary": "纪念日", "open_loop": "话题跟进",
+             "relationship_gap": "近况问候", "life_share": "生活分享"}
+    with db.sessions() as s:
+        rows = _latest(_records("turn", Record.status == "completed",
+                                DATA["model_route"]["provider"].astext == "initiative",
+                                Record.created_at >= start.isoformat(), Record.created_at <= current.isoformat()))
+        labels = [names.get(item["trigger"], "留言") for row in s.scalars(rows)
+                  if (item := _visible_contact(s, row))]
+    if not labels:
+        return "今天的聊天记录里没有仍可见的主动留言。"
+    return f"今天的聊天里能看到我主动发的 {len(labels)} 条消息，涉及{'、'.join(dict.fromkeys(labels))}。我无法据此确认锁屏推送是否送达。"
 
 
 def feed(db, limit=30):

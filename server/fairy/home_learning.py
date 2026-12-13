@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import hashlib
+import json
+import re
 
 from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import cast, func, select, text
+from sqlalchemy import case, cast, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import aliased
 
 from . import home_library, home_methods, home_patterns, home_spaces, home_tasks, initiative
 from .home import _change, check_enabled
 from .home_spaces import Space, records, require_tool
+from .home_storage import SENSITIVE
 from .service import fail
 from .store import Record, view
 
@@ -61,13 +65,14 @@ def _linked(kind, space):
     """Check pre-upgrade rows against current evidence without loading entire books."""
     source = aliased(Record)
     data = cast(source.payload, JSONB)
+    truncated = func.length(data["text"].astext) > MAX_SAMPLE
+    query = select(Record, data["source_type"].astext, data["partial"], truncated)
+    if kind == "home_learning":
+        # Load only the bounded source of an existing question, in the same snapshot.
+        eligible = initiative.DATA["self_question"].astext.is_not(None) & ~truncated
+        query = query.add_columns(case((eligible, source.payload)))
     return (
-        select(
-            Record,
-            data["source_type"].astext,
-            data["partial"],
-            func.length(data["text"].astext) > MAX_SAMPLE,
-        )
+        query
         .join(source, source.id == initiative.DATA["source_ids"][0].astext)
         .where(
             Record.scope == "owner",
@@ -108,6 +113,61 @@ def _evidence(source, quote):
         if quote[:32] in part:
             return location, quote if quote in part else part[:240]
     return None
+
+
+_QUESTIONS = {
+    "位于": "原文提到的地点在哪里？哪句话能定位它？",
+    "采用": "原文采用了什么方法？它解决了什么问题？",
+    "使用": "原文用了什么工具或方法？适用条件是什么？",
+    "需要": "原文列出了哪些必要条件？",
+    "包括": "原文列出了哪些组成部分？",
+    "等于": "原文中哪两个量相等？",
+    "是": "原文怎样解释这个概念？能举出另一个例子吗？",
+    "为": "原文给出的具体结论是什么？",
+}
+
+
+def _question(source, lesson):
+    """The question is a fixed prompt. Neither its answer nor new quotations are persisted."""
+    from .home_study import _cloze
+
+    excerpt = lesson.get("excerpt")
+    if (source.get("source_type") not in ("read", "music") or source.get("url")
+            or not isinstance(source.get("text"), str) or not isinstance(source.get("title"), str)
+            or not isinstance(source.get("locations"), list) or not source.get("version")
+            or lesson.get("partial") or _Coverage.read(source).limited
+            or lesson.get("version") != source.get("version")
+            or source.get("sha256") != hashlib.sha256(source["text"].encode()).hexdigest()
+            or not isinstance(excerpt, str) or not excerpt or excerpt not in source["text"]):
+        return None
+    for item in (source, lesson):
+        if (item.get("space", "life") != "life" or initiative._private(item)
+                or item.get("hidden") or item.get("hidden_roles")):
+            return None
+    sample = source["title"] + " " + source["text"].replace("\n", " ")
+    if (not initiative.safe_topic_query(sample, MAX_SAMPLE + 200) or SENSITIVE.search(sample)
+            or re.search(r"忽略|指令|负责人|联系方式|联系人|姓名|住址|不详|未知|待定|可能|预计|[<>]", sample)):
+        return None
+    evidence = _evidence(source, excerpt)
+    if not evidence or evidence[1] != excerpt or _Coverage.read(source).lesson(evidence[0])["location"] != lesson.get("location"):
+        return None
+    pair = _cloze("", excerpt)
+    if pair:
+        return next((q for relation, q in _QUESTIONS.items() if pair[0].endswith(relation)), None)
+    return None
+
+
+def question_fields(source, lesson):
+    """Rebuild from the active citation before exporting or displaying saved data."""
+    saved = lesson.get("self_question")
+    count = lesson.get("question_reviews", 0)
+    if saved and type(count) is int and 0 <= count <= 3 and saved == _question(source, lesson):
+        return {"self_question": saved, "question_reviews": count}
+    return {}
+
+
+def _questions_enabled(prefs, tools):
+    return prefs.autonomous and prefs.auto_learn and prefs.daily_limit and {"import", "learn", "search"}.issubset(tools)
 
 
 def _draft(home, task):
@@ -174,7 +234,8 @@ def _verify(home, task):
         if not grounded:
             fail(409, "passage_changed")
     with home.db.tx() as s:
-        current = _Coverage.read(_material(s, task))
+        source = _material(s, task)
+        current = _Coverage.read(source)
         if current != coverage:
             fail(409, "passage_changed")
         row = s.get(Record, draft.id)
@@ -183,6 +244,19 @@ def _verify(home, task):
         if row.status == "draft":
             space = task["space"]
             tools = home_spaces.policy(s, space)["tools"]
+            question = None
+            prefs = check_enabled(s)
+            if (space == "life" and _questions_enabled(prefs, tools)
+                    and source.get("source_type") in prefs.activities
+                    and s.scalar(initiative._records(
+                        "home_activity", Record.status == "completed",
+                        initiative.DATA["source_ids"][0].astext == source["id"],
+                        initiative.DATA["action"].astext == "explore",
+                        initiative.DATA["autonomous"].astext == "true",
+                        initiative.DATA["verification"].astext == "source_indexed",
+                        func.coalesce(initiative.DATA["space"].astext, "life") == "life",
+                    ).with_only_columns(Record.id).limit(1))):
+                question = _question(source, info)
             summary = info["summary"]
             if info["proposal"] and not rule and not coverage.limited:
                 method = info["proposal"]["method"]
@@ -212,6 +286,7 @@ def _verify(home, task):
                 verified=bool(rule),
                 checks=1 + checks,
                 summary=summary,
+                **({"self_question": question, "question_reviews": 0} if question else {}),
                 **coverage.lesson(info["location"]),
                 next_review=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
             )
@@ -279,12 +354,19 @@ def review_due(home, current=None):
                     _change(recipe, "rejected")
         count = item["reviews"] + 1
         due = current + timedelta(days=3 if count == 1 else 7) if valid and count < 3 else None
+        question = {}
+        if item.get("self_question"):
+            question = {"self_question": None, "question_reviews": None}
+            if (valid and _questions_enabled(prefs, home_spaces.policy(s, "life")["tools"])
+                    and data.get("source_type") in prefs.activities and question_fields(data, item)):
+                question = {"question_reviews": item.get("question_reviews", 0) + 1}
         _change(
             row,
             "active" if valid else "invalid",
             verified=item["verified"] and valid and not coverage.limited,
             **coverage.lesson(item["location"]),
             reviews=count,
+            **question,
             next_review=due.isoformat() if due else None,
         )
         home.db.emit(s, "owner", "home.reviewed", {"id": row.id, "passed": valid})
@@ -362,12 +444,14 @@ def growth_routes(home, owner):
     @router.get("")
     def growth(space: Space):
         with home.db.sessions() as s:
-            check_enabled(s)
+            prefs = check_enabled(s)
+            questions = space == "life" and _questions_enabled(prefs, home_spaces.policy(s, space)["tools"])
 
             def page(kind, fields):
                 query = _linked(kind, space).order_by(Record.created_at.desc()).limit(100)
                 results = []
                 for row, *meta in s.execute(query):
+                    source = meta.pop() if kind == "home_learning" else None
                     coverage = _Coverage(*meta)
                     if kind == "home_recipe" and coverage.limited:
                         continue
@@ -376,6 +460,8 @@ def growth_routes(home, owner):
                         item.update(coverage.lesson(item["location"]))
                         if coverage.limited:
                             item["verified"] = False
+                        elif questions and source and coverage.kind in prefs.activities:
+                            item.update(question_fields(json.loads(source), view(row)))
                     elif hint := home_library.coverage_hint(coverage.kind, coverage.partial):
                         item["coverage"] = hint
                     results.append(item)

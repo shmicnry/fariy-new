@@ -129,6 +129,27 @@ def test_home_fails_closed_on_directory_links(home, tmp_path, folder):
     assert not list(outside.iterdir())
 
 
+def test_life_review_questions_follow_permissions_and_withdrawal_on_disk(owner_app):
+    from tests.test_home_curiosity import _learn
+    from tests.test_home import setup
+
+    app, client = owner_app
+    lesson = _learn(app, client)
+    storage = app.state.home.storage
+
+    def saved():
+        storage.sync(app.state.db)
+        return (storage.root / "学习成果" / "当前记录.json").read_text()
+
+    assert lesson["self_question"] in saved() and '"question_reviews": 0' in saved()
+    setup(client, autonomous=False)
+    assert "self_question" not in saved()
+    setup(client, autonomous=True)
+    assert lesson["self_question"] in saved()
+    client.delete("/v2/home/knowledge/" + lesson["source_ids"][0]).raise_for_status()
+    assert lesson["self_question"] not in saved()
+
+
 def test_views_are_private_idempotent_and_source_aware(home, tmp_path):
     store = Store(postgres_url())
     (tmp_path / "identity").mkdir()

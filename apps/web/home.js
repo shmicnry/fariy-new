@@ -153,7 +153,9 @@ export async function homePanel(ui, config) {
 
     const contactArea = section('求助与安静时段');
     const allow = check(contactArea, '允许 Fairy 主动发消息', contact.enabled);
-    contactArea.append(note('全局主动联系设置。关闭时仍可在此查看求助。推送还需要手机已注册通知。时间按上海时区计算。'));
+    const share = check(contactArea, '分享自主活动中的发现', contact.share_experiences ?? false);
+    contactArea.append(note('分享需要同时开启主动消息和自主活动。每天最多一次，计入联系上限。上条主动消息没得到回应时，先不分享。'));
+    contactArea.append(note('关闭分享仍可收到其他主动消息。关闭主动消息后仍可在这里查看求助。安静时段按北京时间计算。'));
     const hours = ['quiet_start', 'quiet_end'].map((key, i) => {
         const item = input(contactArea, i ? '结束静默' : '开始静默');
         Object.assign(item, {type: 'time', required: true, value: contact[key]});
@@ -162,7 +164,8 @@ export async function homePanel(ui, config) {
     contactArea.append(button('保存联系设置', async () => {
         if (!hours.every(item => item.reportValidity())) return false;
         await api('initiative/preferences', 'PATCH', {
-            enabled: allow.checked, quiet_start: hours[0].value, quiet_end: hours[1].value
+            enabled: allow.checked, share_experiences: share.checked,
+            quiet_start: hours[0].value, quiet_end: hours[1].value
         });
         await ui.refresh();
     }));

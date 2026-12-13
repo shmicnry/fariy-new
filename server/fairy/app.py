@@ -483,7 +483,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         elif device_location is not None:
             perception_channel = "location"
         r = service.start_turn(text, key, routing, device_location=location_body, owner_chat=owner_chat,
-                               perception_channel=perception_channel, **metadata)
+                               perception_channel=perception_channel, streamed=preview is not None, **metadata)
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
@@ -685,6 +685,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 entry, refs = call_followup
                 context["entries"].append(entry)
                 snapshot.update(refs)
+            if (owner_chat and conversational and attachment is None and not metadata.get("call_only")
+                    and not requested and not verified and service.attach_initiative_reply(r, context, snapshot)):
+                routing = "local_only"
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)

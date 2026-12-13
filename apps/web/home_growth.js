@@ -23,6 +23,10 @@ export async function growthPanel(context) {
             note(lesson.location + ((lesson.sample_truncated ?? lesson.partial) ? ' · 仅读取前 32,000 字' : '')),
             el('p', lesson.summary), note((lesson.verified ? '方法通过样例验证' : '只保留原文摘录') +
                 ' · 检查 ' + lesson.checks + ' 次 · 复习 ' + lesson.reviews + ' 次'));
+        if (space === 'life' && lesson.self_question && !lesson.partial) {
+            row.append(el('strong', '我想再弄清楚'), el('p', lesson.self_question),
+                note(lesson.question_reviews ? '已对照原文复核 ' + lesson.question_reviews + ' 次' : '下次复习时对照原文核对'));
+        }
         area.append(row);
     }
     area.append(note('可学习固定比例换算、字段提取和相关原句筛选。带偏移的温标换算和文本模板各需单独一份资料，每行一例，前两例用于归纳，另需至少两例检验，输入不能重复。'),

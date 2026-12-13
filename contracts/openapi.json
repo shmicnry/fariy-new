@@ -12595,6 +12595,18 @@
             "type": "string",
             "title": "Turn Id"
           },
+          "client_request_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Request Hash",
+            "description": "SHA-256 of the original request key on owner messages."
+          },
           "session_id": {
             "type": "string",
             "title": "Session Id"
@@ -14599,6 +14611,17 @@
               }
             ],
             "title": "Reflection Enabled"
+          },
+          "share_experiences": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Share Experiences"
           },
           "quiet_start": {
             "anyOf": [

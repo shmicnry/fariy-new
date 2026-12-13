@@ -153,7 +153,12 @@ def revoke(s, row):
 
     for turn in dependents("turn", row.id):
         data = json.loads(turn.payload)
-        if (data.get("model_route") or {}).get("provider") == "home":
+        route = data.get("model_route") or {}
+        if route.get("provider") == "initiative" and route.get("trigger") == "life_share":
+            from .initiative import retire_contact
+
+            retire_contact(s, turn)
+        elif route.get("provider") == "home":
             data["reply"] = "本次引用的资料已撤回。"
             turn.payload = json.dumps(data, ensure_ascii=False)
             turn.revision += 1

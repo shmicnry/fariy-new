@@ -11,6 +11,7 @@ class Preferences(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool | None = None
     reflection_enabled: bool | None = None
+    share_experiences: bool | None = None
     quiet_start: str | None = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     quiet_end: str | None = Field(None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     daily_limit: int | None = Field(None, ge=0, le=3)

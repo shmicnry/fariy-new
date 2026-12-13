@@ -1,11 +1,40 @@
 from __future__ import annotations
 import hashlib
 import json
+import re
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import select, text as sql_text
 from fastapi import HTTPException
 from .store import Record, Request, view, now, uid
-from .cognition import relevance, rrf
+from .cognition import relevance, rrf, tokens
+
+
+_CONTACT_REPLY = re.compile(
+    r"(?:嗯+|哦+|好(?:的|啊|呀|啦|吧|了)?|行|可以|想听|说说(?:看)?|讲讲|然后呢|后来呢|"
+    r"继续(?:说|聊)?|怎么了|怎么回事|什么事|为什么|还不错|挺好(?:的)?|还行|没问题|"
+    r"我?(?:还没(?:有|想好|开始)?|练完了|做完了|搞定了|完成了|试过了))"
+)
+_SHARE_REPLY = re.compile(
+    r"(?:[好很挺真太]?(?:厉害|棒|不错|有意思|好玩|好听|好看)(?:呀|啊|了|吗)?|"
+    r"怎么(?:玩|做到|学|选)的|再试试|再来一次|再来一局|前者|后者)"
+)
+
+
+def _answers_contact(words, item):
+    from . import initiative
+
+    if _CONTACT_REPLY.fullmatch(words) or initiative.CALL_SHORT_ANSWER.fullmatch(words):
+        return True
+    if item["trigger"] == "open_loop":
+        step = re.match(r"(?:我(?:最)?想)?(先[查学读看练试]).+", words)
+        if step and step[1] in item["message"]:
+            return True
+    if item["trigger"] == "life_share":
+        if _SHARE_REPLY.fullmatch(words):
+            return True
+        if "喜欢" in item["message"] and re.fullmatch(r"我?(?:最近|比较|更)?(?:喜欢|爱听|爱看)[^，。！？]{1,30}", words):
+            return True
+    return len(tokens(words) & tokens(item["message"])) >= 2
 
 
 def fail(status, detail):
@@ -178,7 +207,74 @@ class Service:
             return bool(record.scope == "owner" and data.get("media_type") in ("file", "image", "video")
                         and data.get("media_ref") and "user" not in data.get("hidden_roles", [])
                         and not data.get("retried_by"))
+        if session is not None and record.kind == "turn" and record.status == "completed":
+            data = json.loads(record.payload)
+            if (data.get("model_route") or {}).get("provider") == "initiative":
+                return self._live_contact(session, record, data) is not None
         return self.source_eligible(record) and (session is None or self.turn_source_visible(session, record))
+
+    def _live_contact(self, s, row, data):
+        """Only a published, assistant-only message can bypass the normal hidden-role exclusion."""
+        from . import initiative
+
+        route = data.get("model_route") or {}
+        if (route.get("provider") != "initiative" or data.get("hidden_roles") != ["user"]
+                or data.get("text") != "" or data.get("retried_by") or initiative._private(data)
+                or not self.source_eligible(row)):
+            return None
+        sent = initiative._instant(row.created_at)
+        if not sent or not timedelta(0) <= initiative._clock() - sent <= timedelta(days=7):
+            return None
+        prefs = initiative._prefs(s)
+        if not prefs["enabled"] or (route.get("trigger") == "open_loop" and not prefs["reflection_enabled"]):
+            return None
+        refs = data.get("source_ids") or []
+        if (row.id in initiative._suppressed(s) or route.get("source_turn_id") not in refs
+                or route.get("source_id") not in refs or not data.get("session_id") or not data.get("reply")):
+            return None
+        sources = s.scalars(select(Record).where(Record.id.in_(refs))).all()
+        if len(sources) != len(set(refs)) or any(initiative._private(json.loads(ref.payload)) for ref in sources):
+            return None
+        item = initiative._visible_contact(s, row)
+        if not item:
+            return None
+        original = json.loads(s.get(Record, item["source_turn_id"]).payload)
+        if (original.get("session_id") or "legacy") != item["session_id"]:
+            return None
+        return item, sources
+
+    def attach_initiative_reply(self, turn, context, snapshot):
+        """Add one local reply cue. A later or hidden turn must not revive an older invitation."""
+        from . import initiative
+
+        if (not context.pop("_latest_contact", False) or turn.get("owner_chat") is not True or turn.get("call_only")
+                or turn.get("routing") not in ("auto", "local_only")
+                or context.get("query_subject") or context.get("source_check") or context.get("attachment")):
+            return False
+        words = (turn.get("text") or "").strip().rstrip("。！？!?")
+        if not words or len(words) > 200 or initiative.LOCAL_PRIVATE.search(words) or initiative.SENSITIVE.search(words):
+            return False
+        with self.db.sessions() as s:
+            s.execute(sql_text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            previous = s.scalar(select(Record).where(
+                Record.scope == "owner", Record.kind == "turn", Record.id != turn["id"],
+                sql_text("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic")
+                .bindparams(topic=turn.get("session_id") or "legacy"),
+            ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
+            if not previous or previous.status != "completed":
+                return False
+            live = self._live_contact(s, previous, json.loads(previous.payload))
+            if not live:
+                return False
+            item, sources = live
+            if not _answers_contact(words, item):
+                return False
+            refs = [previous, *sources]
+            if any(snapshot.get(ref.id, ref.revision) != ref.revision for ref in refs):
+                return False
+            snapshot.update({ref.id: ref.revision for ref in refs})
+            context["entries"].append({"kind": "initiative_message", "assistant": item["message"]})
+            return True
 
     def _memory_candidates(self, s, query):
         items = []
@@ -262,9 +358,14 @@ class Service:
                 sql_text("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic")
                 .bindparams(topic=session_id or "legacy"),
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(6)).all()
+            latest_contact = False
             for turn in recent:
                 d = json.loads(turn.payload)
                 route = d.get("model_route") or {}
+                if route.get("provider") == "initiative":
+                    if turn is recent[0]:
+                        latest_contact = True  # A hint only. Revalidate before reading the message.
+                    continue
                 if route.get("provider") in ("iphone_location", "home") or route.get("contact_status"):
                     continue  # Private receipts and quotations never enter future model prompts.
                 origin = route.get("attachment_source_turn_id")
@@ -328,6 +429,7 @@ class Service:
                 "entries": entries + kept_dialogue[::-1],
                 "omitted": omitted,
                 "budget_unit": "characters",
+                **({"_latest_contact": True} if latest_contact else {}),
             }, snapshot
 
     def memory(self, text, sources, key):
@@ -390,7 +492,7 @@ class Service:
 
     def start_turn(self, text, key, routing="auto", session_id=None, media_type="text",
                    media_ref=None, asr_text=None, retry_of=None, device_location=None, owner_chat=None,
-                   perception_channel=None, call_only=False):
+                   perception_channel=None, call_only=False, streamed=False):
         with self.db.tx() as s:
             metadata = {"call_only": True} if call_only else {}
             if session_id:
@@ -451,6 +553,11 @@ class Service:
                 from .turn_cognition import initial_decision
 
                 metadata["cognition"] = initial_decision(ev.id, perception_channel or media_type, text)
+                # Keep the replay digest independent of the delivery transport.
+                if key and not call_only:
+                    metadata["client_request_hash"] = hashlib.sha256(key.encode("utf-8")).hexdigest()
+                    if streamed:
+                        metadata["streamed"] = True
             r = self.db.add(
                 s,
                 "owner",
