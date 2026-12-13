@@ -23,7 +23,7 @@ from .store import now, view
 
 _LOCAL = {"read", "music", "video"}
 _BOOK_LIMIT = 8 * 1024 * 1024
-_POST = re.compile(
+PUBLIC_POST = re.compile(
     r"https://(?:www\.douyin\.com/(?:video|note)/[0-9]{1,32}|v\.douyin\.com/[A-Za-z0-9_-]{1,64})/?"
 )
 _LOGIN = re.compile(
@@ -38,7 +38,23 @@ _DYNAMIC = re.compile(
 
 
 def _public_text(home, url, revision, rid, task):
+    def authorize(canonical):
+        home._live(rid, revision)
+        with home.db.sessions() as s:
+            _check_task(s, task, "douyin", url)
+            require_tool(s, "life", "learn")
+            require_tool(s, "life", "import")
+            KnowledgeService(home.db)._require_source_allowed(s, canonical)
+            if _known(s, _post_keys(canonical)):
+                fail(409, "home_stopped")
+
+    return read_public_post(url, authorize)
+
+
+def read_public_post(url, check_redirect):
     """Allow one official short-link mapping, never forward the redirect verbatim."""
+    if not PUBLIC_POST.fullmatch(url):
+        fail(422, "public_https_url_required")
     canonical = url
     try:
         try:
@@ -51,14 +67,7 @@ def _public_text(home, url, revision, rid, task):
             if not path or destination.netloc not in {"www.douyin.com", "www.iesdouyin.com"}:
                 raise
             canonical = f"https://www.douyin.com/{path[1]}/{path[2]}"
-            home._live(rid, revision)
-            with home.db.sessions() as s:
-                _check_task(s, task, "douyin", url)
-                require_tool(s, "life", "learn")
-                require_tool(s, "life", "import")
-                KnowledgeService(home.db)._require_source_allowed(s, canonical)
-                if _known(s, _post_keys(canonical)):
-                    fail(409, "home_stopped")
+            check_redirect(canonical)
             content = link_fetch.fetch_text(canonical)
     except (OSError, ValueError, http.client.HTTPException) as exc:
         code = (
@@ -217,7 +226,7 @@ def _reserve(home, active, sources, current, activity, url, task):
         _, allowed = eligible
         if activity == "douyin":
             key, error = "", "public_https_url_required"
-            if isinstance(url, str) and _POST.fullmatch(url):
+            if isinstance(url, str) and PUBLIC_POST.fullmatch(url):
                 keys = _post_keys(url)
                 key = keys[0]
                 if _known(s, keys):

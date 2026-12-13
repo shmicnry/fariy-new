@@ -103,6 +103,37 @@ def test_learning_request_distinguishes_instructions_from_questions():
         assert requested_study(words) is None
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_singing_study_question_waits_for_same_session_instruction(owner_app, enabled):
+    from fairy import initiative
+
+    app, client = owner_app
+    service = app.state.service
+    initiative.set_preferences(app.state.db, reflection_enabled=enabled)
+    topic, other = [client.post("/v2/sessions", json={}).raise_for_status().json()["session_id"] for _ in range(2)]
+
+    def send(sid, words, key):
+        response = client.post("/v2/turns/stream", json={"session_id": sid, "text": words},
+                               headers={"Idempotency-Key": key}).raise_for_status()
+        return json.loads(response.text.splitlines()[-1])["turn"]
+
+    ask = send(topic, "那你可以学习唱歌吗", "ask")
+    assert ask["model_route"]["provider"] == "capabilities"
+    assert ("你去学一下唱歌" in ask["reply"]) is enabled
+    assert ("学习与反思已关闭" in ask["reply"]) is not enabled
+    assert not service.list("chat_reflection") and not service.list("model_invocation")
+    assert "唱歌" not in send(other, "你去学一下", "other")["reply"]
+    assert not service.list("chat_reflection")
+    command = send(topic, "你去学一下", "start")
+    assert send(topic, "你去学一下", "start")["id"] == command["id"]
+    if not enabled:
+        assert "学习与反思已关闭" in command["reply"] and not service.list("chat_reflection")
+        return
+    pending, = service.list("chat_reflection")
+    assert pending["study_topic"] == "唱歌" and pending["session_id"] == topic
+    assert ask["id"] in pending["source_ids"] and command["id"] in pending["source_ids"]
+
+
 def test_private_unconfirmed_hidden_turns_are_never_learned(env):
     i, db, _ = env
     chat(env, owner=False)

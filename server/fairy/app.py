@@ -43,7 +43,7 @@ from .assessments import (
 from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
-from . import chat_reminder_list
+from . import chat_douyin, chat_reminder_list
 from .chat_reminders import finish_chat_reminder, reminder_input
 from . import chat_voice
 from .link_fetch import fetch_text, validate_url
@@ -567,8 +567,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                                                      "contact_status": True})
             if feature and owner_chat:
                 actions = chat_actions(owner_chat)
-                reply = (chat_capabilities.singing_answer("voice" in actions) if feature == "singing" else
-                         actions.get(feature) or "这台服务器的相关语音服务还没有就绪，请检查本地语音配置。")
+                if feature in ("singing", "singing_study"):
+                    reply = chat_capabilities.singing_answer(
+                        "voice" in actions, study="learning" in actions, learning_question=feature == "singing_study",
+                    )
+                else:
+                    reply = actions.get(feature) or "这台服务器的相关语音服务还没有就绪，请检查本地语音配置。"
                 return service.finish_turn(r["id"], text=reply,
                                            metadata={"provider": "capabilities"})
             if conversational and chat_capabilities.asking_for_overview(text):
@@ -580,6 +584,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                                                                          "contact_status": owner_chat})
             if conversational and owner_chat:
                 if media_type == "text" and not metadata.get("call_only") and not metadata.get("media_ref"):
+                    post = await chat_douyin.chat_reply(text, db, router)
+                    if post is not None:
+                        reply, route = post
+                        return service.finish_turn(r["id"], text=reply, metadata=route)
                     local = await asyncio.to_thread(home_chat.answer, home, text, r["id"])
                     if local is not None:
                         reply, refs = local

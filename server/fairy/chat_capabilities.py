@@ -124,6 +124,15 @@ def describes_tools(text):
             and any(word in text for word in ("语音", "视频", "摄像头", "提醒", "表格", "文件", "文档", "联网", "搜索")))
 
 
+def asks_about_singing_study(text):
+    phrase = unicodedata.normalize("NFKC", text).strip().lower().rstrip("。?!").strip()
+    return re.fullmatch(
+        r"(?:fairy[, ]*)?(?:请问|那[, ]*)?你(?:现在|自己|也)?(?:可以|可不可以|能不能|能|会不会|会)"
+        r"(?:自己|去|试着)?(?:学习|学会|学)(?:一下|一学)?(?:怎么|如何)?唱歌(?:的技巧|的知识)?"
+        r"(?:吗|嘛|么|呢|呀|啊)?", phrase,
+    ) is not None
+
+
 def feature_inquiry(text):
     if asks_about_contact(text):
         return "initiative"
@@ -134,6 +143,8 @@ def feature_inquiry(text):
         r"(?:的?(?:功能|能力))?(?:吗|嘛|么|呢|呀|啊)?", phrase,
     ):
         return "reminders"
+    if asks_about_singing_study(text):
+        return "singing_study"
     if re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你)?(?:现在)?(?:会不会|能不能|可以|会|能)(?:唱歌|唱首歌|唱一首歌)(?:给我听)?(?:吗|嘛|么|呢|呀|啊)?|(?:请|给我)?唱(?:一)?首歌(?:给我听)?(?:吧|好吗)?", phrase):
         return "singing"
     call = re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你|fairy)?(?:现在)?(?:能不能|可不可以|可以|能|会|支持|有没有|有)"
@@ -169,7 +180,13 @@ def available_actions(*, owner, voice, search, reviewed_memory, voice_call=False
     return actions
 
 
-def singing_answer(voice_available):
+def singing_answer(voice_available, *, study=False, learning_question=False):
+    learning = ("我可以从本机资料里学习唱歌的知识，比如节奏和音准的练习方法。"
+                "想让我开始，就说「你去学一下唱歌」。" if study else
+                "后台的学习与反思已关闭。我们可以先聊聊唱歌技巧。")
+    if learning_question:
+        voice = "我现在的语音只能朗读，" if voice_available else "语音合成暂时不可用，我也"
+        return learning + voice + "还不能按旋律演唱。"
     if voice_available:
-        return "我还不会唱歌，不过可以发语音消息。你说「给我发条语音」，就能听到我的声音。"
-    return "我现在还不能唱歌，后台的语音合成也暂时没就绪。我们可以先聊聊你想了解的歌曲或唱法。"
+        return "我还不能按旋律唱歌。你说「给我发条语音」，就能听到我的声音。" + learning
+    return "我还不能按旋律唱歌，语音合成也暂时不可用。" + learning

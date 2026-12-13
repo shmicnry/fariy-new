@@ -374,7 +374,7 @@ class Service:
                     if turn is recent[0]:
                         latest_contact = True  # A hint only. Revalidate before reading the message.
                     continue
-                if route.get("provider") in ("iphone_location", "home") or route.get("contact_status"):
+                if route.get("provider") in ("iphone_location", "home", "douyin") or route.get("contact_status"):
                     continue  # Private receipts and quotations never enter future model prompts.
                 origin = route.get("attachment_source_turn_id")
                 if not origin and d.get("media_type") in ("image", "file", "video"):

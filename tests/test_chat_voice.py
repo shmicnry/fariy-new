@@ -138,6 +138,33 @@ def test_singing_question_distinguishes_actual_voice_capabilities(tmp_path, monk
     assert ("「给我发条语音」" in turn["reply"]) is tts_ready
 
 
+def test_learning_to_sing_questions_are_not_commands_or_quotes():
+    from fairy.chat_capabilities import feature_inquiry
+    from fairy.initiative import requested_study
+
+    for words in ("那你可以学习唱歌吗", "你能学唱歌吗？", "那，你能不能自己学会唱歌？",
+                  "Fairy，你可不可以学一下怎么唱歌呀？"):
+        assert feature_inquiry(words) == "singing_study", words
+        assert requested_study(words) is None
+    for words in ("他说你可以学习唱歌吗", "翻译：那你可以学习唱歌吗", "别学唱歌了", "你不要学唱歌",
+                  "明天提醒我学习唱歌", "你去学一下唱歌", "我可以学习唱歌吗"):
+        assert feature_inquiry(words) is None, words
+    assert requested_study("你去学一下唱歌") == "唱歌"
+
+
+def test_singing_study_answer_tracks_learning_and_voice_independently():
+    from fairy.chat_capabilities import singing_answer
+
+    for voice in (True, False):
+        for study in (True, False):
+            reply = singing_answer(voice, study=study, learning_question=True)
+            assert "唱歌" in reply and "旋律" in reply
+            assert ("本机资料" in reply and "你去学一下唱歌" in reply) is study
+            assert ("学习与反思已关闭" in reply) is not study
+            assert ("语音合成暂时不可用" in reply) is not voice
+            assert "已加入" not in reply
+
+
 def test_v3_upgrade_preserves_indexed_history_and_enables_voice(tmp_path):
     from sqlalchemy import text
     from fairy.store import Store

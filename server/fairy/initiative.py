@@ -10,6 +10,7 @@ from sqlalchemy import ARRAY, Text, cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import aliased
 
+from .chat_capabilities import asks_about_singing_study
 from .chat_search import PRIVATE
 from .cognition import tokens
 from .service import Service, fail
@@ -162,9 +163,12 @@ def queue_requested_study(db, s, turn, data, topic):
         origin = eligible_owner_statement(s, prior, suppressed, allow_audio=True)
         if (origin and (data.get("call_only") or not origin.get("call_only"))
                 and timedelta(0) <= _clock() - _instant(prior.created_at) <= timedelta(minutes=15)):
-            match = STUDY_PREVIOUS_TOPIC.fullmatch(origin["text"].strip())
-            if match:
+            words = origin["text"].strip()
+            if asks_about_singing_study(words):
+                topic = "唱歌"
+            elif match := STUDY_PREVIOUS_TOPIC.fullmatch(words):
                 topic = match[1].strip()
+            if topic:
                 refs.extend((prior.id, origin["evidence_id"]))
         if not topic:
             return "你想让我学哪一项？给我一个主题，我就能安排。"
