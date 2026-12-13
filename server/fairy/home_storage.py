@@ -64,6 +64,9 @@ VIEWS = {
     "material": ("知识", "资料", "title source_type"),
     "world_claim": ("知识", "有出处的主张", "subject predicate value quote verification"),
     "home_space": ("设置", "知识空间", "space goal tools"),
+    "home_study": ("设置", "研读方向", "space topic enabled collect last_at"),
+    "home_recall": ("学习成果", "回忆练习", "space attempts correct streak due"),
+    "home_life_goal": ("经历", "生活目标", "space activity target_days"),
     "home_knowledge": ("知识", "本地学习", "space title source_type version text"),
     "home_learning": ("学习成果", "自主研读", "space title summary verified checks"),
     "home_recipe": ("技能", "已验证方法", "space title method checks uses"),
@@ -98,7 +101,8 @@ EPUB 和 RTF 可交给 Mac 阅读应用打开，内置阅读器暂不支持提�
 「视频」支持 MP4、MOV、M4V、MKV 和 WebM。
 音视频单个文件可上传至 128 MiB。本机分析限 64 MiB 和 5 分钟，长文件请分段。
 各分类下的「工作空间」「研究空间」子目录独立管理，其余归生活空间。
-可手动导入。启用自主学习后，Fairy 可以分析生活空间内已允许的资料。
+可手动导入。自主学习默认只分析生活空间允许的资料。其他空间须单独启用研读方向。
+研读方向和生活目标可在「Fairy 的家」管理。练习记录不含作答原文。
 可按主题创建最多三级子文件夹。自动发现会跳过隐藏文件和链接。
 
 「设置」「个人档案」「技能」「知识」「学习成果」「经历」「兴趣」「求助」会自动更新。

@@ -11,7 +11,9 @@ from enum import Enum
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import cast, func, select
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import aliased
 
 from . import home_game, home_intent, home_library, home_spaces, initiative
 from .home_desktop import HomeDesktop, desktop_idle, public_observation
@@ -97,14 +99,31 @@ def ask(db, s, activity, code):
     return message
 
 
-def _history(s, limit=96):
-    return [view(row) for row in s.scalars(_rows("home_activity").limit(limit))]
+def _history(s, limit=96, *, audit=False):
+    # The owner activity log keeps withdrawal notices. Neither chat nor the
+    # local chooser should treat a withdrawn reading as a recent experience.
+    query = _rows("home_activity").where(
+        func.coalesce(initiative.DATA["space"].astext, "life") == "life"
+    )
+    if not audit:
+        query = query.where(Record.status != "revoked")
+    return [view(row) for row in s.scalars(query.limit(limit))]
 
 
 def _automatic_history(s):
-    # A full day fits in 48 slots. Manual actions do not consume this budget.
-    query = _rows("home_activity").where(initiative.DATA["autonomous"].astext == "true")
-    return [view(row) for row in s.scalars(query.limit(48))]
+    # All spaces share the daily budget and minimum interval, even after
+    # withdrawal. Keep only the fields needed for accounting and repetition.
+    query = (
+        _rows("home_activity")
+        .where(initiative.DATA["autonomous"].astext == "true")
+        .with_only_columns(
+            Record.created_at, Record.status,
+            func.coalesce(initiative.DATA["space"].astext, "life").label("space"),
+            initiative.DATA["activity"].astext.label("activity"),
+        )
+        .limit(48)
+    )
+    return [dict(row, autonomous=True) for row in s.execute(query).mappings()]
 
 
 def _day(s, settings):
@@ -121,11 +140,27 @@ def _day(s, settings):
     }
 
 
+def _ratings():
+    # Old stores may have accepted a rating on a work/research study receipt.
+    # Recheck the original action instead of trusting a cached numeric score.
+    source = aliased(Record)
+    data = cast(source.payload, JSONB)
+    return (
+        _rows("home_interest", "active")
+        .join(source, source.id == initiative.DATA["source_ids"][0].astext)
+        .where(
+            source.scope == "owner",
+            source.kind == "home_activity",
+            source.status == "completed",
+            func.coalesce(data["space"].astext, "life") == "life",
+            func.coalesce(initiative.DATA["space"].astext, "life") == "life",
+            data["activity"].astext == initiative.DATA["activity"].astext,
+        )
+    )
+
+
 def _feedback(s):
-    return {
-        item["activity"]: item["score"]
-        for item in (view(row) for row in s.scalars(_rows("home_interest", "active")))
-    }
+    return {item["activity"]: item["score"] for item in map(view, s.scalars(_ratings()))}
 
 
 def _stale(s, db, current):
@@ -217,7 +252,7 @@ class HomeService(Service):
                 "preferences": settings.model_dump(),
                 "same_machine": same,
                 "day": _day(s, settings),
-                "recent": _history(s, 15),
+                "recent": _history(s, 15, audit=True),
                 "help": [view(r) for r in s.scalars(_rows("home_help", "active"))],
                 "feedback": _feedback(s),
                 "knowledge": home_library.catalog(s),
@@ -281,10 +316,12 @@ class HomeService(Service):
         with self.db.tx() as s:
             check_enabled(s)
             row = self.get(s, rid, "home_activity")
+            if view(row).get("space", "life") != "life":
+                fail(404, "record_not_found")
             if row.status != "completed":
                 fail(409, "home_activity_incomplete")
             activity = view(row)["activity"]
-            for old in s.scalars(_rows("home_interest", "active")):
+            for old in s.scalars(_ratings()):
                 if view(old)["activity"] == activity:
                     _change(old, "withdrawn")
             if score:
@@ -384,6 +421,8 @@ class HomeService(Service):
         )
 
     def _finish(self, rid, revision, details, code, *, playback_stage=None):
+        from .home_study import has_direction
+
         with self.db.tx() as s:
             row = self.get(s, rid, "home_activity")
             if row.status != "running":
@@ -395,6 +434,8 @@ class HomeService(Service):
                 or prefs.revision != revision
                 or host != machine_id()
                 or code == "home_stopped"
+                # A life direction may have been enabled while extracting a book.
+                or ("_book" in details and view(row).get("autonomous") and has_direction(s))
             ):
                 _change(
                     row,
@@ -445,6 +486,8 @@ class HomeService(Service):
             return view(row)
 
     def _options(self, s, prefs, current, busy):
+        from .home_study import has_direction
+
         contact = {**initiative._prefs(s), "enabled": True}
         if (
             not prefs.autonomous
@@ -453,11 +496,15 @@ class HomeService(Service):
         ):
             return []
         blocked = {view(r)["activity"] for r in s.scalars(_rows("home_help", "active"))}
-        if "import" not in home_spaces.policy(s, "life")["tools"]:
+        if "import" not in home_spaces.policy(s, "life")["tools"] or has_direction(s):
             blocked.add("read")
         if busy:
             blocked.update(("douyin", "music", "video"))
-        return choices(prefs, _automatic_history(s), blocked, _feedback(s), current)
+        from .home_life import prioritize
+
+        feedback = _feedback(s)
+        options = choices(prefs, _automatic_history(s), blocked, feedback, current)
+        return prioritize(s, options, current, feedback, prefs)
 
     def run(self, request=None, *, key=None, current=None, guard=None):
         live_clock = current is None
@@ -515,7 +562,7 @@ class HomeService(Service):
                     return None
                 _, request, reason = eligible[0]
                 decision = {"decided_by": "interests"}
-                if preference:
+                if preference and options == eligible and recent == history[:3]:
                     for _, candidate, explanation in eligible:
                         if candidate.activity == preference["activity"]:
                             request, reason = candidate, explanation
@@ -587,8 +634,14 @@ class HomeService(Service):
             if result is None and prefs.auto_learn and prefs.autonomous:
                 from .home_explore import explore_next
                 from .home_learning import review_due
+                from .home_study import has_direction, study_tick
 
-                result = review_due(self, current) or explore_next(self, current=current)
+                result = review_due(self, current) or study_tick(self, current)
+                if result is None:
+                    with self.db.sessions() as s:
+                        directed = has_direction(s, "life")
+                    if not directed:
+                        result = explore_next(self, current=current)
             if result is None:
                 result = self.run(current=current)
         except HTTPException as exc:

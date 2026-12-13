@@ -1607,6 +1607,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     from .home_match import match_routes
     from .home_media import media_routes
     from .home_wechat import wechat_routes
+    from .home_study import study_routes
+    from .home_compare import compare_routes
+    from .home_life import life_routes
+    from .home_continuity import continuity_routes
 
     api.include_router(wechat_routes(home, file_owner, web_login))
     api.include_router(match_routes(home, file_owner, key))
@@ -1616,6 +1620,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     api.include_router(home_task_routes(home, file_owner, key))
     api.include_router(growth_routes(home, file_owner))
     api.include_router(wiki_routes(home, file_owner))
+    api.include_router(study_routes(home, file_owner))
+    api.include_router(compare_routes(home, file_owner))
+    api.include_router(life_routes(home, file_owner))
+    api.include_router(continuity_routes(home, file_owner, app.state.worker_state_dir))
     register_mobile_files(api, file_root, file_owner, audit_file_delete)
 
     @api.get("/devices")

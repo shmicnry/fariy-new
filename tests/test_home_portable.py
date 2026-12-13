@@ -244,16 +244,28 @@ def test_replay_revokes_exact_grant_recipe_and_cancelled_task(archive, tmp_path,
             },
         )
         task = _task(db, s, "queued", desktop=True, approved=True)
+        plan = db.add(s, "owner", "home_study", {
+            "space": "work", "enabled": True, "topic": "旧研读方向", "collect": True,
+            "activity_id": None, "task_ids": [], "skipped": [],
+        })
+        card = db.add(s, "owner", "home_recall", {
+            "plan_id": plan.id, "source_ids": [source["id"]], "space": "work",
+        })
+        goal = db.add(s, "owner", "home_life_goal", {
+            "title": "旧生活目标", "activity": "game", "windows": [["2026-01-01T00:00:00Z", None]],
+        })
     portable.FairyHome().sync(db)
     package = tmp_path / "with-permissions"
     digest = portable.export_home(root, url, package)["sha256"]
     with db.tx() as s:
-        for row, status in [(grant, "revoked"), (recipe, "rejected"), (task, "cancelled")]:
+        for row, status in [(grant, "revoked"), (recipe, "rejected"), (task, "cancelled"),
+                            (plan, "revoked"), (goal, "cancelled")]:
             s.get(Record, row.id).status = status
     path = tmp_path / "latest.json"
     exported = portable.export_revocations(url, path)
-    assert exported["count"] == 3
-    assert all(row.id in path.read_text() for row in (grant, recipe, task))
+    assert exported["count"] == 5
+    assert all(row.id in path.read_text() for row in (grant, recipe, task, plan, goal))
+    assert "旧研读方向" not in path.read_text() and "旧生活目标" not in path.read_text()
     assert keep.id not in path.read_text() and source["id"] not in path.read_text()
     assert "项目标题" not in path.read_text() and "不再使用的技能" not in path.read_text()
     sync = portable.FairyHome.sync
@@ -264,6 +276,10 @@ def test_replay_revokes_exact_grant_recipe_and_cancelled_task(archive, tmp_path,
             assert [r["id"] for r in grants(s, "research")] == [source["id"]]
             assert s.get(Record, grant.id).status == "revoked"
             assert s.get(Record, recipe.id).status == "rejected"
+            assert s.get(Record, plan.id).status == "revoked"
+            assert s.get(Record, card.id).status == "revoked"
+            assert s.get(Record, goal.id).status == "cancelled"
+            assert "旧生活目标" not in s.get(Record, goal.id).payload
             cancelled = s.get(Record, task.id)
             assert cancelled.status == "cancelled" and not json.loads(cancelled.payload)["approved"]
             assert s.get(Record, source["id"]).status == "active"

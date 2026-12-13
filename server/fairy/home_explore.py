@@ -14,7 +14,7 @@ from sqlalchemy import text
 from . import home as lifecycle
 from . import home_library, initiative, link_fetch
 from .document_extract import join_segments
-from .home_policy import resources
+from .home_policy import recent_activities, resources
 from .home_spaces import policy, require_tool
 from .knowledge import KnowledgeService
 from .media_extract import MAX_MEDIA_BYTES
@@ -108,8 +108,13 @@ def _denied(task, code):
         fail(409, code)
 
 
-def _eligible(s, current, activity, url, task, revision=None):
+def _eligible(s, current, activity, url, task, revision=None, *, directed_space=None, collect=True):
     from .home_tasks import busy
+    from .home_study import has_direction
+
+    space = directed_space or "life"
+    if not directed_space and task is None and has_direction(s):
+        return None
 
     _check_task(s, task, activity, url)
     if task is None and busy(s, current):
@@ -121,20 +126,14 @@ def _eligible(s, current, activity, url, task, revision=None):
         return _denied(task, "exploration_disabled")
     if revision is not None and prefs.revision != revision:
         return _denied(task, "home_preferences_changed")
-    if not {"import", "learn"}.issubset(policy(s, "life")["tools"]):
+    required = {"import", "learn"} if collect else {"learn"}
+    if not required.issubset(policy(s, space)["tools"]):
         return _denied(task, "space_tool_disabled")
     contact = {**initiative._prefs(s), "enabled": True}
     if not initiative._locale_allowed(contact, current) or initiative._occupied(s, current):
         return _denied(task, "home_busy")
     # Importing audio/video is an offline read. Desktop authorization is never used.
-    history = [
-        view(row)
-        for row in s.scalars(
-            lifecycle._rows("home_activity")
-            .where(initiative.DATA["autonomous"].astext == "true")
-            .limit(48)
-        )
-    ]
+    history = lifecycle._automatic_history(s)
     today = current.astimezone(initiative.ZONE).date()
     times = [datetime.fromisoformat(item["created_at"]) for item in history]
     if sum(t.astimezone(initiative.ZONE).date() == today for t in times) >= prefs.daily_limit:
@@ -151,25 +150,25 @@ def _eligible(s, current, activity, url, task, revision=None):
     ]
     if not allowed:
         return _denied(task, "home_activity_denied")
-    recent = [item["activity"] for item in history[:3]]
-    feedback = lifecycle._feedback(s)
+    recent = recent_activities(history, space)
+    feedback = lifecycle._feedback(s) if space == "life" else {}
     allowed.sort(
         key=lambda k: prefs.interests.get(k, 3) + feedback.get(k, 0) - 2 * recent.count(k), reverse=True
     )
     return prefs, allowed
 
 
-def _known(s, keys):
+def _known(s, keys, *, space="life"):
     # Revoked versions retain the key. Discovery must never restore them.
     return set(
         s.scalars(
             text("""
         SELECT payload::jsonb->>'source_key' FROM records
         WHERE scope='owner' AND kind='home_knowledge'
-          AND COALESCE(payload::jsonb->>'space','life')='life'
+          AND COALESCE(payload::jsonb->>'space','life')=:space
           AND payload::jsonb->>'source_key' = ANY(CAST(:keys AS text[]))
     """),
-            {"keys": list(keys)},
+            {"keys": list(keys), "space": space},
         )
     )
 
@@ -182,8 +181,8 @@ def _post_keys(url):
     ]
 
 
-def _select(s, allowed, sources):
-    seen = _known(s, sources)
+def _select(s, allowed, sources, *, space="life"):
+    seen = _known(s, sources, space=space)
     unsupported = None
     for activity in allowed:
         for key, item in sources.items():
@@ -248,6 +247,7 @@ def _reserve(home, active, sources, current, activity, url, task):
 
 def _commit(home, rid, revision, key, kind, title, result, url, task):
     from .home_tasks import complete_step, enqueue_learning
+    from .home_study import has_direction
 
     with home.db.tx() as s:
         row = home.get(s, rid, "home_activity")
@@ -256,6 +256,8 @@ def _commit(home, rid, revision, key, kind, title, result, url, task):
         if not lifecycle.host_active(s) or lifecycle.check_enabled(s).revision != revision:
             fail(409, "home_stopped")
         _check_task(s, task, kind, url)
+        if task is None and has_direction(s):
+            fail(409, "home_stopped")
         require_tool(s, "life", "learn")
         require_tool(s, "life", "import")
         if url:
@@ -299,6 +301,24 @@ def _commit(home, rid, revision, key, kind, title, result, url, task):
         return view(row)
 
 
+def check_resources(home):
+    env = resources(home.storage.root)
+    if min(env["free_mib"], env["memory_mib"]) < 256:
+        fail(409, "resource_low")
+
+
+def extract_local(home, source, check_live):
+    result = home_library.extract_source(home.storage, source)
+    check_live()
+    limit = _BOOK_LIMIT if source["kind"] == "read" else MAX_MEDIA_BYTES
+    # Reopen through the confined storage API after slow OCR/ASR. A replaced file
+    # must not be indexed under the path of the previous owner's selection.
+    data = home.storage.read_source(source["path"], max_bytes=limit)
+    if hashlib.sha256(data).hexdigest() != result["file_sha256"]:
+        fail(409, "home_source_unavailable")
+    return result
+
+
 def explore_next(home, *, current=None, activity=None, url=None, task=None):
     """Reserve at most one import, then recheck consent before committing any text."""
     activity = activity or (task or {}).get("activity") or None
@@ -328,9 +348,7 @@ def explore_next(home, *, current=None, activity=None, url=None, task=None):
             require_tool(s, "life", "import")
         if code:
             fail(422, code)
-        env = resources(home.storage.root)
-        if min(env["free_mib"], env["memory_mib"]) < 256:
-            fail(409, "resource_low")
+        check_resources(home)
         if url:
             with home.db.sessions() as s:
                 KnowledgeService(home.db)._require_source_allowed(s, url)
@@ -339,14 +357,7 @@ def explore_next(home, *, current=None, activity=None, url=None, task=None):
         else:
             source = sources[key]
             title = source["title"][:160]
-            result = home_library.extract_source(home.storage, source)
-            home._live(rid, prefs.revision)
-            limit = _BOOK_LIMIT if kind == "read" else MAX_MEDIA_BYTES
-            # Reopen through the confined storage API after slow OCR/ASR. A replaced file
-            # must not be indexed under the path of the previous owner's selection.
-            data = home.storage.read_source(source["path"], max_bytes=limit)
-            if hashlib.sha256(data).hexdigest() != result["file_sha256"]:
-                fail(409, "home_source_unavailable")
+            result = extract_local(home, source, lambda: home._live(rid, prefs.revision))
         return _commit(home, rid, prefs.revision, key, kind, title, result, url, task)
     except HTTPException as exc:
         code = exc.detail

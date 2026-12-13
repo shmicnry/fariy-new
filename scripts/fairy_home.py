@@ -26,7 +26,7 @@ from fairy.home_library import revoke
 from fairy.home_storage import CATEGORIES, MEDIA, FairyHome
 from fairy.mac_file_shares import walk
 from fairy.maintenance import backup_database, file_sha256, native_url
-from fairy.store import Record, Store
+from fairy.store import Record, Store, now, view
 from psycopg import sql
 from sqlalchemy import select
 
@@ -42,6 +42,8 @@ WITHDRAWALS = {
     "grants": ("home_grant", "revoked"),
     "recipes": ("home_recipe", "rejected"),
     "tasks": ("home_task", "cancelled"),
+    "study": ("home_study", "revoked"),
+    "life_goals": ("home_life_goal", "cancelled"),
 }
 
 
@@ -187,7 +189,7 @@ def export_revocations(url, path):
                 (kind, status),
             )
             groups[field] = [str(UUID(rid)) for (rid,) in rows]
-    data = json.dumps({"format": "fairy-revocations-v2", **groups}).encode()
+    data = json.dumps({"format": "fairy-revocations-v3", **groups}).encode()
     if len(data) > MAX_MANIFEST:
         raise ValueError("manifest_too_large")
     with tempfile.TemporaryDirectory(prefix=".fairy-revocations-", dir=path.parent) as tmp:
@@ -214,6 +216,8 @@ def _revocations(path, expected):
     if version == "fairy-revocations-v1":
         fields = {"ids"}  # The original format can only withdraw knowledge versions.
     elif version == "fairy-revocations-v2":
+        fields = {"ids", "grants", "recipes", "tasks"}
+    elif version == "fairy-revocations-v3":
         fields = set(WITHDRAWALS)
     else:
         raise ValueError("invalid_revocations")
@@ -242,6 +246,23 @@ def _fence_tasks(db, session):
         # those recovered as unknown or already completed.
         row.payload = json.dumps({**json.loads(row.payload), "approved": False})
     home_tasks.stop_tasks(db, session)
+    # Never carry a collection reservation or a live goal into another installation.
+    # The restored copy contains no activity after the last exported snapshot.
+    from fairy.home_study import stop_direction
+
+    active = select(Record).where(
+        Record.scope == "owner", Record.status == "active",
+        Record.kind.in_(("home_study", "home_life_goal")),
+    )
+    closed_at = now()
+    for row in session.scalars(active):
+        if row.kind == "home_study":
+            stop_direction(db, session, row)
+        else:
+            windows = view(row)["windows"]
+            if windows and windows[-1][1] is None:
+                windows[-1][1] = closed_at
+            _change(row, "paused", windows=windows)
 
 
 def _apply_withdrawals(db, session, groups):
@@ -259,6 +280,12 @@ def _apply_withdrawals(db, session, groups):
                 if kind == "home_task":
                     if row.status not in home_tasks.TERMINAL:
                         home_tasks._transition(db, session, row, "cancel", status, approved=False)
+                elif kind == "home_study" and row.status == "active":
+                    from fairy.home_study import stop_direction
+
+                    stop_direction(db, session, row, remove=True)
+                elif kind == "home_life_goal" and row.status in ("active", "paused"):
+                    _change(row, status, title="", windows=[])
                 elif row.status == "active":
                     if kind == "home_knowledge":
                         revoke(session, row)
@@ -322,7 +349,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     rev = commands.add_parser(
-        "export-revocations", help="导出已撤回的资料与共享、已拒绝的技能和已取消的任务编号"
+        "export-revocations", help="导出已撤回的资料、共享、技能、研读方向以及已取消的任务和生活目标编号"
     )
     rev.add_argument("file", type=Path, help="新的 JSON 文件，存放在备份目录之外")
     for action in ("export", "verify", "restore"):

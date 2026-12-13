@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from fractions import Fraction
 
+from . import home_patterns
 from .home_library import terms
 
 FIELD = re.compile(r"([\w -]{2,32})[：:]\s*(.{1,200})")
@@ -29,10 +30,20 @@ def _sentences(content):
 def propose(content, goal):
     """Reserve independent examples for verification. Never use them to fit the rule."""
     lines = content.splitlines()
+    marked = any(home_patterns.MARKED.match(line) for line in lines)
+    if "->" in content and (marked or any(home_patterns.BROKEN_PAIR.fullmatch(line) for line in lines)):
+        return None
+    if "=>" in content or "→" in content:
+        rows = home_patterns.rows(content)
+        if marked:
+            return home_patterns.fit_template(rows)
+        affine = home_patterns.fit_affine(rows)
+        if affine:
+            return affine
     pairs = _pairs(lines)
     if pairs:
         a, unit, b, target = pairs[0]
-        if not a or not b:
+        if not a or not b or not home_patterns.compatible_units(unit, target):
             return None
         return {
             "method": "按样例换算",
@@ -46,6 +57,8 @@ def propose(content, goal):
         labels = list(dict.fromkeys(label for label, _ in fields[: len(fields) // 2]))[:12]
         if len(labels) >= 2:
             return {"method": "按字段提取", "labels": labels}
+    if marked or any(home_patterns.UNMARKED.match(line) for line in lines):
+        return None
     # A recurring subject can become a reusable filter, even in plain prose.
     sentences = _sentences(content)
     if len(sentences) > 1:
@@ -59,7 +72,11 @@ def propose(content, goal):
 def apply(method, content):
     """Fail closed on unfamiliar inputs. Results are plain text only."""
     kind = method["method"]
+    if kind in home_patterns.METHODS:
+        return home_patterns.apply(method, content)
     if kind == "按样例换算":
+        if not home_patterns.compatible_units(method["unit"], method["target"]):
+            return ""
         value = VALUE.fullmatch(content.strip())
         if not value or value[2] != method["unit"]:
             return ""
@@ -79,6 +96,8 @@ def practice(method, content):
     """Return a tested method and check count, or an explicit abstention."""
     if not method:
         return None, 0
+    if method["method"] in home_patterns.METHODS:
+        return home_patterns.practice(method, home_patterns.rows(content))
     lines = content.splitlines()
     if method["method"] == "按样例换算":
         examples = _pairs(lines)

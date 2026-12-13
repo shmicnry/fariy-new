@@ -132,7 +132,7 @@ def revoke(s, row):
         for rating in dependents("home_interest", item.id):
             rating.status = "withdrawn"
             rating.revision += 1
-    for kind in ("home_grant", "home_learning", "home_recipe"):
+    for kind in ("home_grant", "home_learning", "home_recipe", "home_recall"):
         for derived in dependents(kind, row.id):
             derived.status = "revoked"
             derived.revision += 1

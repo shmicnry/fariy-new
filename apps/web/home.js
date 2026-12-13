@@ -4,6 +4,10 @@ import {matchPanel} from './home_match.js';
 import {activitySummary, mediaPanel} from './home_media.js';
 import {feedPanel} from './home_feed.js';
 import {wechatPanel} from './home_wechat.js';
+import {studyPanel} from './home_study.js';
+import {comparePanel} from './home_compare.js';
+import {lifePanel} from './home_life.js';
+import {continuityPanel} from './home_continuity.js';
 
 const activities = {
     game: '玩游戏', read: '看书', music: '听歌', video: '看视频', douyin: '浏览抖音', desktop: '操作应用'
@@ -244,7 +248,14 @@ export async function homePanel(ui, config) {
     if (!compartment) return home;
     const {space, path, payload, original, sharing, canSearch, canImport} = compartment;
     state = {...state, ...compartment.state};
-    await mediaPanel({...controlsUI, state, space, update});
+    const context = {...controlsUI, state, space, update};
+    await Promise.all([
+        space === 'life' && lifePanel(context),
+        continuityPanel(context),
+        studyPanel(context),
+        canSearch && comparePanel(context),
+        mediaPanel(context),
+    ]);
     if (canImport) {
         const title = input(home, '笔记标题', 'input', {required: true, maxChars: 160});
         const text = input(home, '笔记正文', 'textarea', {required: true, maxChars: 256000, rows: 3});

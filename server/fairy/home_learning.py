@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 
-from . import home_library, home_methods, home_spaces, home_tasks, initiative
+from . import home_library, home_methods, home_patterns, home_spaces, home_tasks, initiative
 from .home import _change, check_enabled
 from .home_spaces import Space, records, require_tool
 from .service import fail
@@ -95,6 +95,8 @@ def _draft(home, task):
 
 
 def _example(rule):
+    if rule["method"] in home_patterns.METHODS:
+        return home_patterns.example(rule)
     if rule["method"] == "按样例换算":
         return "示例输入 · 7 " + rule["unit"]
     if rule["method"] == "按字段提取":
@@ -127,8 +129,12 @@ def _verify(home, task):
             space = task["space"]
             tools = home_spaces.policy(s, space)["tools"]
             summary = info["summary"]
-            if info["proposal"] and not rule and info["proposal"]["method"] == "按样例换算":
-                summary += "（样例不足或结果不一致，未采用换算规则。）"
+            if info["proposal"] and not rule:
+                method = info["proposal"]["method"]
+                if method in ("按样例换算", home_patterns.AFFINE):
+                    summary += "（样例不足或结果不一致，未采用换算规则。）"
+                elif method == home_patterns.TEMPLATE:
+                    summary += "（样例不足或格式不一致，未采用文本模板。）"
             if rule and "skills" in tools and not _derived(s, "home_recipe", source["id"]):
                 home.db.add(
                     s,

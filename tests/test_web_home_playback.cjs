@@ -67,6 +67,7 @@ class Element extends EventTarget {
         this.value = items[0]?.value;
     }
     closest() { return this; }
+    setAttribute(name, value) { this[name] = String(value); }
 }
 
 async function render(t, item) {
@@ -85,6 +86,7 @@ async function render(t, item) {
         },
         'initiative/preferences': {},
         'home/spaces/life': {space: 'life', tools: [], grants: [], knowledge: [], sources: [file]},
+        'home/study/life': {plan: null, ready: false},
         'home/media': {items: [file], players: {video: ['模拟播放器']}, recent: []},
         'home/tasks?space=life': {tasks: []},
         'home/growth/life': {lessons: [], skills: []}

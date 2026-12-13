@@ -7,7 +7,9 @@ import fcntl
 import json
 import os
 import signal
+import stat
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -424,15 +426,104 @@ def run_cycle(db, autonomy, state_dir, started_at, cycle, *, check_initiative=Tr
     return error is None
 
 
-def home_cycle(db, state_dir):
-    from .home import HomeService
+def _home_clock():
+    return datetime.now(timezone.utc)
+
+
+def _home_marker(state_dir):
+    path = Path(state_dir) / "home-cycle.json"
     try:
+        # Never stall the main loop on a pipe or follow a substituted link.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
+                return {"failures": -1}
+            data = json.loads(stream.read(1024))
+        if isinstance(data, dict) and data:
+            return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {"failures": -1}
+
+
+def _home_status(marker):
+    """Only expose typed timestamps and counts, never the worker's exception."""
+    if not marker:
+        return {"status": "clear", "failures": 0}
+    count = marker.get("failures")
+    try:
+        if type(count) is not int or count < 0:
+            raise ValueError
+        stamp = datetime.fromisoformat(marker["failed_at" if count else "recovered_at"])
+        if not stamp.tzinfo:
+            raise ValueError
+        stamp = stamp.astimezone(timezone.utc)
+        if not count:
+            return {"status": "recovered", "failures": 0, "recovered_at": stamp.isoformat()}
+        # Ordinary home work checks once a minute. Wait 2, 4, 8, then 15 minutes.
+        retry = stamp + timedelta(minutes=min(15, 2 ** min(count, 4)))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {"status": "invalid", "failures": 0}
+    current = _home_clock()
+    # A wall-clock rollback must not block the next normal scheduler pass.
+    return {
+        "status": "backoff" if stamp <= current < retry else "due",
+        "failures": count,
+        "failed_at": stamp.isoformat(),
+        "retry_at": retry.isoformat() if current >= stamp else None,
+    }
+
+
+def read_home_status(state_dir):
+    return _home_status(_home_marker(state_dir))
+
+
+def _save_home_marker(state_dir, marker):
+    target = Path(state_dir) / "home-cycle.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=target.parent, prefix=".home-cycle-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(marker, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def home_cycle(db, state_dir, *, once=False, marker=None):
+    # The single home thread owns this in-memory copy under WorkerLock. No task,
+    # dispatch key or action is stored or resubmitted by the delay mechanism.
+    if marker is None:
+        marker = _home_marker(state_dir)
+    before = _home_status(marker)
+    if not once and before["status"] == "backoff":
+        return True
+    try:
+        from .home import HomeService
+
         HomeService(db, state_dir).tick()
-    except Exception as exc:
-        # Avoid exposing file names or content in the worker log.
-        logging.getLogger(__name__).warning("Home cycle failed: %s", type(exc).__name__)
-        return False
-    return True
+    except Exception:
+        logging.getLogger(__name__).warning("Home cycle failed")
+        changes = {"failures": before["failures"] + 1, "failed_at": _home_clock().isoformat()}
+    else:
+        if before["status"] in ("clear", "recovered") and not marker.get("_unsaved"):
+            return True
+        changes = {"failures": 0, "recovered_at": before.get("recovered_at") or _home_clock().isoformat()}
+    marker.clear()
+    marker.update(changes)
+    try:
+        _save_home_marker(state_dir, marker)
+    except OSError:
+        # A later ordinary pass can publish recovery if the disk was unavailable.
+        # This flag belongs only to the in-memory copy and is cleared before writing.
+        marker["_unsaved"] = True
+        logging.getLogger(__name__).warning("Cannot persist home cycle status")
+    return not changes["failures"]
 
 
 def main():
@@ -470,6 +561,7 @@ def main():
 
     with WorkerLock(state_dir), ThreadPoolExecutor(max_workers=1, thread_name_prefix="fairy-home") as pool:
         pending = None
+        home_marker = _home_marker(state_dir)
         cycle = 0
         failures = 0
         next_initiative = 0.0
@@ -481,7 +573,7 @@ def main():
             healthy = run_cycle(db, autonomy, state_dir, started_at, cycle, check_initiative=due)
             # A slow reader or native app must not delay reminders and the worker heartbeat.
             if due and not stopping and (pending is None or pending.done()):
-                pending = pool.submit(home_cycle, db, state_dir)
+                pending = pool.submit(home_cycle, db, state_dir, once=args.once, marker=home_marker)
             if args.once:
                 return 1 if pending is not None and not pending.result() else 0
             failures = 0 if healthy else min(failures + 1, 5)

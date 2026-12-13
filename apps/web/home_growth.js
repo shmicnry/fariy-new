@@ -15,7 +15,7 @@ export async function growthPanel(context) {
         area.append(note('暂时读不到学习成果，请刷新家中状态。'));
         return;
     }
-    area.append(note('在「任务与续办」中选择一份资料。Fairy 会先摘录原句，再用其他样例检验方法。只有生活空间参与自主复习。'));
+    area.append(note('在「任务与续办」中选择一份资料。Fairy 会先摘录原句，再用其他样例检验方法。技能自动复习限生活空间，各空间可单独设置定向研读。'));
     if (!data.lessons.length) area.append(note('还没有完成的研读。'));
     for (const lesson of data.lessons) {
         const row = el('article', undefined, 'memory-row');
@@ -25,8 +25,11 @@ export async function growthPanel(context) {
                 ' · 检查 ' + lesson.checks + ' 次 · 复习 ' + lesson.reviews + ' 次'));
         area.append(row);
     }
+    area.append(note('可学习固定比例换算、字段提取和相关原句筛选。带偏移的温标换算和文本模板各需单独一份资料，每行一例，前两例用于归纳，另需至少两例检验，输入不能重复。'),
+        note('温标换算可写「0 C => 32 F」，试用时输入「1 C」。仅支持摄氏、华氏和开尔文，数值用最多 9 位的整数。请核对样例推导出的公式。'),
+        note('文本模板每行都要标记，如「文本示例：A12 => 单号【A12】」。试用时输入「E90」。输入限 1 至 32 位英文字母和数字，每一位的大小写或数字类型须与样例一致，固定前后缀各不超过 16 字。'));
     if (!data.skills.length) return;
-    area.append(el('h4', '可复用的方法'), note('方法来自你的示例。换算只验证正整数间的固定比例，请先核对适用条件。'));
+    area.append(el('h4', '可复用的方法'));
     for (const skill of data.skills) {
         const row = el('article', undefined, 'memory-row');
         const endpoint = path + '/skills/' + skill.id;

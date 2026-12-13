@@ -142,6 +142,14 @@ def resources(root):
     }
 
 
+def recent_activities(history, space="life"):
+    """A shared time budget does not imply a shared activity preference."""
+    return [
+        item["activity"] for item in history
+        if item.get("space", "life") == space and item.get("status") != "revoked"
+    ][:3]
+
+
 def choices(prefs, history, blocked, feedback, current):
     """Only owner-rated or declared interests are reinforced. Repetition adds a cooldown."""
     autonomous = [a for a in history if a.get("autonomous")]
@@ -158,6 +166,7 @@ def choices(prefs, history, blocked, feedback, current):
         minutes=prefs.interval_minutes
     ):
         return None
+    recent = recent_activities(history)
     ranked = []
     for name in prefs.activities:
         if name in blocked or name == "desktop":
@@ -171,7 +180,6 @@ def choices(prefs, history, blocked, feedback, current):
         boost = int(
             (prefs.temperament, name) in (("playful", "game"), ("quiet", "music"), ("curious", "read"))
         )
-        recent = [a["activity"] for a in history[:3]]
         penalty = 2 * recent.count(name) + int(recent[:1] == [name])
         learned = feedback.get(name, 0)
         score = base + boost + learned - penalty
