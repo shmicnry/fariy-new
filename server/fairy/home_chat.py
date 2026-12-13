@@ -6,7 +6,7 @@ import re
 from fastapi import HTTPException
 from sqlalchemy import func
 
-from . import home_life, initiative
+from . import home_life, home_spaces, initiative
 from .home import _history, check_enabled
 from .home_commands import command
 from .home_policy import STYLES, Action
@@ -21,6 +21,84 @@ COMMANDS = {
     "在家看视频": "video",
     "在家刷抖音": "douyin",
 }
+
+
+_SPACE_NAMES = {"生活": "life", "工作": "work", "研究": "research"}
+_QUERY = re.compile(
+    r"(?:请|帮我)?(?:查询|查一下|查|搜索)(?:我的|个人)?"
+    r"(?:(生活|工作|研究)(?:空间)?(?:的)?)?知识库[ ：:，,]*(.{1,500})"
+)
+
+
+class SearchSources(dict):
+    """Per-turn permission snapshot. Only the actual sources are stored in chat."""
+
+    def __init__(self, hits, revision, policy, query, result, discovery):
+        super().__init__((hit["id"], hit["revision"]) for hit in hits)
+        self.home_revision = revision
+        self.space = policy["space"]
+        self.space_revision = policy["revision"]
+        self.query = query
+        self.gaps = result["gaps"]
+        self.ambiguous = result["ambiguous"]
+        self.discovery = discovery
+
+    def authorized(self, s):
+        try:
+            settings = check_enabled(s)
+        except HTTPException:
+            return False
+        policy = home_spaces.policy(s, self.space)
+        return (settings.revision == self.home_revision and policy["revision"] == self.space_revision
+                and policy["chat_search"])
+
+    def observe(self, service, s, turn_id):
+        from .home_gaps import enabled_revision, observe
+
+        if (self.discovery is not None and self.gaps and not self.ambiguous
+                and self.discovery == enabled_revision(s, self.space)):
+            observe(service, s, self.query, {
+                "space": self.space, "gaps": self.gaps, "ambiguous": False, "turn_id": turn_id,
+            })
+
+
+def _lookup(home, name, query):
+    from .home_gaps import enabled_revision
+    from .home_research import research
+
+    space = _SPACE_NAMES[name]
+    with home.db.sessions() as s:
+        revision = check_enabled(s).revision
+        policy = home_spaces.policy(s, space)
+        if not policy["chat_search"]:
+            return f"{name}空间没有开放聊天查询。可在「空间设置」中允许检索和聊天查询。", {}
+        discovery = enabled_revision(s, space)
+        result = research(s, query, space=space)
+
+    hits = result["hits"]
+    if result["ambiguous"]:
+        reply = result["gaps"][0]
+    elif result["mode"] != "rag":
+        label = "动态专题" if result["mode"] == "wiki" else "多轮核对"
+        lines = [f"{label} · {result['rounds']} 轮", result["answer"]]
+        lines.extend(
+            f"[{i}] 《{r['title']}》第 {r['version']} 版，{r['location']}"
+            for i, r in enumerate(hits, 1)
+        )
+        lines.extend("缺少证据 · " + gap for gap in result["gaps"])
+        reply = "\n".join(lines)
+    else:
+        hits = home.rank_sources(query, hits, revision, 5, space=space)["results"]
+        if hits:
+            lines = [
+                f"《{r['title']}》第 {r['version']} 版，{r['location']}\n{r['quote']}" for r in hits
+            ]
+            reply = "我找到了以下原文。\n\n" + "\n\n".join(lines)
+        else:
+            reply = "当前知识库里没找到足够的原文。可以补充文件名或关键词。"
+    if space != "life":
+        reply = f"【{name}空间】\n" + reply
+    return reply, SearchSources(hits, revision, policy, query, result, discovery)
 
 
 def _current_life(s):
@@ -114,9 +192,7 @@ def answer(home, text, turn_id):
     if words in ("停止居家活动", "暂停居家活动", "Fairy，停止居家活动"):
         home.stop()
         return "已停止居家活动。已发出的操作不会自动撤销，重新启用需要在管理台确认。", {}
-    query = re.fullmatch(
-        r"(?:请|帮我)?(?:查询|查一下|查|搜索)(?:我的|个人|生活)?知识库[ ：:，,]*(.{1,500})", words
-    )
+    query = _QUERY.fullmatch(words)
     skill = re.fullmatch(r"使用学到的技能[ ：:]+(\S{1,160})\s+(.{1,4000})", words, re.DOTALL)
     reuse = re.fullmatch(r"用已学方法处理[ ：:]+(.{1,4000})", words, re.DOTALL)
     recent = words in ("你刚才在家做了什么", "你在家做了什么", "居家活动记录")
@@ -147,7 +223,7 @@ def answer(home, text, turn_id):
                 words,
             ):
                 return (
-                    "聊天仅使用生活空间。可以说“查我的知识库 关键词”，工作和研究资料请在管理台选择对应空间。",
+                    "请一次指定一个空间，例如“查工作知识库 关键词”。“查我的知识库”默认查生活空间。",
                     {},
                 )
             return None
@@ -156,30 +232,7 @@ def answer(home, text, turn_id):
 
             return apply_in_chat(home, skill[1] if skill else None, skill[2] if skill else reuse[1])
         if query:
-            from .home_research import research
-
-            with home.db.sessions() as s:
-                revision = check_enabled(s).revision
-                result = research(s, query[1])
-            if result.get("ambiguous"):
-                return result["gaps"][0], {}
-            if result["mode"] != "rag":
-                hits = result["hits"]
-                label = "动态专题" if result["mode"] == "wiki" else "多轮核对"
-                lines = [f"{label} · {result['rounds']} 轮", result["answer"]]
-                lines.extend(
-                    f"[{i}] 《{r['title']}》第 {r['version']} 版，{r['location']}"
-                    for i, r in enumerate(hits, 1)
-                )
-                lines.extend("缺少证据 · " + gap for gap in result["gaps"])
-                return "\n".join(lines), {r["id"]: r["revision"] for r in hits}
-            hits = home.rank_sources(query[1], result["hits"], revision, 5)["results"]
-            if not hits:
-                return "当前知识库里没找到足够的原文。可以补充文件名或关键词。", {}
-            lines = [
-                f"《{r['title']}》第 {r['version']} 版，{r['location']}\n{r['quote']}" for r in hits
-            ]
-            return "我找到了以下原文。\n\n" + "\n\n".join(lines), {r["id"]: r["revision"] for r in hits}
+            return _lookup(home, query[1] or "生活", query[2].strip())
         if motive:
             with home.db.sessions() as s:
                 check_enabled(s)
@@ -216,7 +269,7 @@ def answer(home, text, turn_id):
         return receipt.get("summary", "正在处理。"), {rid: 1 for rid in receipt.get("source_ids", [])}
     except HTTPException as exc:
         if exc.detail == "space_tool_disabled":
-            return "生活空间已停用这项工具，可以在空间设置中调整。", {}
+            return "当前空间已停用这项工具，可以在空间设置中调整。", {}
         if exc.detail == "skill_input_mismatch":
             return "这份输入不符合已验证的样例，暂时无法套用这个方法。", {}
         if exc.detail == "home_activity_denied":

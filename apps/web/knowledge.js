@@ -2,6 +2,69 @@ import {mountWebSearch} from './web-search.js';
 import {facts, recordTitle, foldPanel, panelPair, sectionNav} from './workspace.js';
 import {renderWorldExplorer} from './explorers.js';
 
+const courseSpaces = {life: '生活空间', work: '工作空间', research: '研究空间'};
+
+async function courseRequest(ui, path, method, data) {
+    try {
+        return await ui.api(path, method, data);
+    } catch (error) {
+        if (/space_tool_disabled/.test(error.message)) throw Error('目标空间未允许收录。请在「Fairy 的家」检查空间设置。');
+        if (/home_disabled|home_machine_changed/.test(error.message)) throw Error('请先在「Fairy 的家」检查居家活动授权。');
+        if (/^40[49]|^410/.test(error.message)) throw Error('来源或空间已变化，请刷新后重新确认。');
+        throw error;
+    }
+}
+
+function courseImport(ui, box, source, review) {
+    const {el, button, controlLabel, validateFields} = ui;
+    if (source.quality?.expires_at) {
+        box.append(el('p', '知识空间暂不支持按有效期自动撤回。带有效期的课程材料不能收录，仍可在学习中心查看。', 'muted'));
+        return;
+    }
+    if (!source.source_eligible || !source.text?.trim()) return;
+    const path = 'home/courses/' + encodeURIComponent(source.id);
+    const target = el('select');
+    target.append(new Option('请选择空间', ''));
+    for (const [space, name] of Object.entries(courseSpaces)) target.append(new Option(name, space));
+    controlLabel('目标知识空间', target, box, {required: true});
+    const original = review.map(field => field.value);
+    const unchanged = () => review.every((field, index) => field.value === original[index]);
+    box.append(button('收录到知识库', async () => {
+        if (!validateFields(target) || !Object.hasOwn(courseSpaces, target.value)) return false;
+        if (!unchanged()) throw Error('请先保存复核结果，再收录当前版本。');
+        const space = target.value, name = courseSpaces[space];
+        const current = () => target.isConnected && !ui.viewSignal?.aborted && target.value === space && unchanged();
+        const proposal = await courseRequest(ui, path + '?space=' + space, 'GET');
+        if (!current()) return false;
+        if (proposal.space !== space || proposal.revision !== source.revision ||
+            proposal.source_version !== (source.source_version ?? 1)) {
+            throw Error('课程材料已变化，请刷新后重新确认。');
+        }
+        const action = proposal.restore_id ? '重新收录' : '收录';
+        const body = el('div', undefined, 'confirm-content');
+        body.append(el('p', '将《' + source.title + '》第 ' + proposal.source_version + ' 版的原文收录到' + name +
+            '。来源删除、失效、换版或设置有效期后，已收录的副本会撤回。'));
+        if (proposal.restore_id) body.append(el('p', '你曾撤回这份资料。重新收录会创建新版本，之前的共享授权不会恢复。'));
+        const actions = el('div', undefined, 'button-row dialog-actions');
+        const confirm = button('确认' + action, async () => {
+            if (!current() || !body.isConnected) return false;
+            const result = await courseRequest(ui, path, 'POST', {...proposal, confirmed: true});
+            if (!current() || !body.isConnected) return false;
+            if (!result.id || result.space !== space) throw Error('暂时无法核实收录结果，请刷新目标空间。');
+            ui.closeDialog();
+            ui.showToast('已收录到' + name + '。');
+            return false;
+        }, 'primary');
+        const cancel = button('取消', () => {
+            if (!confirm.disabled) ui.closeDialog();
+            return false;
+        }, 'secondary');
+        actions.append(cancel, confirm);
+        body.append(actions);
+        ui.openDialog(action + '到' + name, body, {variant: 'confirm', dismissOnBackdrop: false});
+    }, 'secondary'));
+}
+
 export async function renderKnowledge(ui) {
     const {
         el,
@@ -98,7 +161,7 @@ export async function renderKnowledge(ui) {
         })
     );
     const sources = panel('来源复核');
-    sources.append(el('p', '争议、拒绝或过期来源会退出有效检索。', 'muted'));
+    sources.append(el('p', '有争议、不采纳或已过期的来源不参与检索。网页更新后，请先核对新原文并标为「一手来源」或「已交叉核对」。', 'muted'));
     const materials = await api('learning/sources');
     if (!materials.length) sources.append(el('p', '暂无可复核的来源。', 'workspace-empty'));
     for (const r of materials) {
@@ -108,6 +171,14 @@ export async function renderKnowledge(ui) {
         record.append(head);
         const box = el('div', undefined, 'disclosure-body');
         box.append(el('p', r.title, 'record-text'), el('p', '来源 ID ' + r.id, 'muted'), el('p', r.url || '手动导入', 'record-text'));
+        if (r.text) {
+            const preview = el('details', undefined, 'record-disclosure');
+            preview.append(el('summary', '查看来源原文'));
+            preview.addEventListener('toggle', () => {
+                if (preview.open && preview.children.length === 1) preview.append(el('p', r.text, 'record-text'));
+            });
+            box.append(preview);
+        }
         if (r.previous_diff) {
             box.append(el(
                 'small',
@@ -136,8 +207,13 @@ export async function renderKnowledge(ui) {
         }
         select.value = r.quality?.rating || 'unreviewed';
         controlLabel('来源评级', select, box);
-        const reason = controlLabel('复核理由', el('textarea'), box, {rows: 2, maxChars: 2000, required: true});
-        const expiry = controlLabel('有效期截止（可选）', el('input'), box, {help: '填写带时区的日期时间，例如 2026-12-01T00:00:00+08:00。'});
+        const reason = el('textarea');
+        if (r.quality?.method === 'owner_review' || select.value !== 'unreviewed') reason.value = r.quality?.reason ?? '';
+        controlLabel('复核理由', reason, box, {rows: 2, maxChars: 2000, required: true});
+        const expiry = controlLabel('有效期截止（可选）', el('input'), box, {
+            help: '填写带时区的日期时间，例如 2026-12-01T00:00:00+08:00。设置有效期、标记有争议或不采纳，会立即撤回各知识空间的课程副本。'
+        });
+        expiry.value = r.quality?.expires_at ?? '';
         box.append(button('保存复核结果', async () => {
             if (!validateFields(reason)) return false;
             await api('learning/sources/' + r.id, 'PATCH', {
@@ -148,6 +224,7 @@ export async function renderKnowledge(ui) {
             });
             await ui.refresh()
         }));
+        courseImport(ui, box, r, [select, reason, expiry]);
         if (r.source_type === 'web_link' && r.url) {
             box.append(confirmButton(
                 '检查并更新来源',

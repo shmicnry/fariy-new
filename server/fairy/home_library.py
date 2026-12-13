@@ -14,7 +14,7 @@ from typing import NamedTuple
 from sqlalchemy import delete, select, text
 
 from .document_extract import MAX_TEXT, extract
-from .home_compare import copy_sha256, non_assertion
+from .home_compare import bounded_excerpt, copy_sha256, non_assertion, sentence_bounds
 from .home_spaces import require_tool
 from .link_fetch import request_url
 from .service import fail
@@ -185,10 +185,10 @@ def revoke(s, row):
 
     retained = json.loads(row.payload)
     dirty(s, retained.get("space", "life"))
-    # Older records hashed the URL as typed. Retain only the request fingerprint
-    # once the spelling itself is erased, so future aliases see this tombstone.
+    # Legacy imports hashed the URL as typed, and collectors sometimes stripped
+    # its trailing slash. Preserve the actual request fingerprint before erasure.
     url = retained.get("url")
-    if url and retained.get("source_key") == web_key(url):
+    if isinstance(url, str) and retained.get("source_key") in (web_key(url), web_key(url.rstrip("/"))):
         try:
             retained["source_key"] = web_key(request_url(url))
         except ValueError:
@@ -205,6 +205,9 @@ def revoke(s, row):
             Record.id.startswith(row.id + ":"),
         )
     )
+    from .home_gaps import source_withdrawn
+
+    source_withdrawn(s, retained.get("space", "life"))
 
 
 def _latest_source(space, source_key):
@@ -284,6 +287,23 @@ def article_revision(s, space, url):
     return ArticleRevision(highest, tuple(revisions))
 
 
+def withdraw(s, rid, space):
+    """Owner withdrawal covers all live spellings of this request in one space."""
+    row = require_source(s, rid, space)
+    data = json.loads(row.payload)
+    url = data.get("url")
+    if (data.get("source_type") == "article" and isinstance(url, str)
+            and (data.get("source_key") or "").startswith("web:")):
+        try:
+            aliases = article_revision(s, space, url).revisions
+        except ValueError:
+            aliases = ()  # An invalid legacy URL must not prevent withdrawal by ID.
+        for alias, _, status in aliases:
+            if alias != rid and status == "active":
+                revoke(s, s.get(Record, alias))
+    revoke(s, row)
+
+
 def put(
     db,
     s,
@@ -323,12 +343,13 @@ def put(
     if previous:
         last = view(previous)
         if previous.status == "active":
-            # Equal words can describe a different time range or a different extraction.
-            same_evidence = not coverage or (
-                kind == last.get("source_type")
-                and partial == last.get("partial")
-                and (segments or []) == last.get("locations", [])
-            )
+            # Matching text can move to a different paragraph, page or time range.
+            same_evidence = True
+            if coverage or kind == "read":
+                same_evidence = (segments or []) == (last.get("locations") or [])
+            if coverage:
+                same_evidence = (same_evidence and kind == last.get("source_type")
+                                 and partial == last.get("partial"))
             if last["sha256"] == sha and same_evidence:
                 return summary(previous)
             revoke(s, previous)
@@ -364,6 +385,7 @@ def put(
                 "location": f"{coverage} · {location}" if coverage else location,
                 "quote": quote,
                 "terms": keywords,
+                "bounds": sentence_bounds(content, location, quote),
             },
         )
         piece.id = f"{row.id}:{index:06}"
@@ -441,7 +463,19 @@ def _supports_variant(variant, title, quote):
     return False
 
 
-def search(s, query, limit=5, *, space="life", shared=(), indexed_locations=False):
+def complete_excerpt(s, part):
+    """Raw search keeps all words. Claims and exercises require uncut sentences."""
+    bounds = part.get("bounds")
+    if bounds is None:
+        # Pre-existing indexes have no boundaries. Read only the referenced live source.
+        row = s.get(Record, part["source"])
+        if not row or row.kind != "home_knowledge" or row.scope != "owner" or row.status != "active":
+            return part["location"], ""
+        bounds = sentence_bounds(view(row)["text"], part["location"], part["quote"])
+    return bounded_excerpt(part["location"], part["quote"], bounds)
+
+
+def search(s, query, limit=5, *, space="life", shared=(), whole_sentences=False, include_passage_id=False):
     """Rank across all active sources, then return only short attributable quotations."""
     require_tool(s, space, "search")
     keys = list(dict.fromkeys(terms(query)))[:48]
@@ -454,7 +488,7 @@ def search(s, query, limit=5, *, space="life", shared=(), indexed_locations=Fals
     rows = (
         s.execute(
             text("""
-        SELECT k.id, k.revision, k.payload::jsonb->>'title' AS title,
+        SELECT k.id, k.revision, p.id AS passage_id, k.payload::jsonb->>'title' AS title,
                k.payload::jsonb->>'source_type' AS source_type, k.payload::jsonb->'partial' AS partial,
                k.payload::jsonb->>'version' AS version, p.payload::jsonb AS part
         FROM records p JOIN records k ON k.id=p.payload::jsonb->>'source'
@@ -500,16 +534,21 @@ def search(s, query, limit=5, *, space="life", shared=(), indexed_locations=Fals
     results = []
     for r in sorted(rows, key=score, reverse=True):
         part = r["part"]
+        location, quote = (complete_excerpt(s, part) if whole_sentences
+                           else (part["location"], part["quote"]))
+        if not quote:
+            continue
         results.append(
             {
                 "id": r["id"],
                 "revision": r["revision"],
                 "title": r["title"],
                 "version": int(r["version"]),
-                "location": part["location"] if indexed_locations else coverage_location(
-                    part["location"], r["source_type"], r["partial"]
+                **({"passage_id": r["passage_id"]} if include_passage_id else {}),
+                "location": coverage_location(
+                    location, r["source_type"], r["partial"]
                 ),
-                "quote": part["quote"],
+                "quote": quote,
             }
         )
         if len(results) == limit:

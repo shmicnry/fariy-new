@@ -1,4 +1,4 @@
-const CACHE = 'fairy-shell-v66';
+const CACHE = 'fairy-shell-v68';
 const SHELL = [
   '/',
   '/assets/style.css',
@@ -29,6 +29,8 @@ const SHELL = [
   '/assets/home_spaces.js',
   '/assets/home_growth.js',
   '/assets/home_study.js',
+  '/assets/home_clips.js',
+  '/assets/home_gaps.js',
   '/assets/home_compare.js',
   '/assets/home_life.js',
   '/assets/home_continuity.js',

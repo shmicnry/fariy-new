@@ -24,6 +24,7 @@ _END = re.compile(
 )
 _QUESTION_WORD = re.compile(r"谁|什么|怎|哪|何|几|多[久少]")
 _ATTRIBUTE = re.compile(r"地点|时间|日期|方式|间隔|时长")
+_SUBDIVISION = re.compile(r"[\w·-]{1,12}(?:班|组|队|区|站|厂|部|场|期|季|年|月|层|级|类)")
 _CALENDAR = re.compile(
     r"(?:请问|请|关于|帮我)?([\w·-]{2,36}?)(?:在)?(每周|每星期|每月)"
     r"(?:哪一?天|几[日号]?)([\w·-]{2,16})"
@@ -159,26 +160,91 @@ def _specific_matches(matches, question):
     return ([], True) if len(values) > 1 else (matches, False)
 
 
-def _sentence(hit, question):
+def _bound(clause, subject, title, field, linked):
+    before, _, after = clause.partition(field)
+    label = before.strip().removesuffix("的")
+    if not home_library.covers_subject(subject, title, label):
+        return False
+    # A title can supply an omitted subject or scope a qualifier (e.g. two
+    # classes under one school). It cannot overrule another named project or
+    # substitute a different person in a linked lookup.
+    if label and subject not in label and not subject.endswith(label):
+        if linked or label.endswith(subject[-2:]):
+            return False
+        if before.strip().endswith("的") and label not in title and not _SUBDIVISION.fullmatch(label):
+            return False
+    value = re.sub(r"^(?:是|为|位于|在|[:：])", "", after.strip())
+    return any(c.isalnum() for c in value)
+
+
+def _evidence_lines(hit, question, *, linked=False, cross_check=False):
+    """Bind a named property to its owner before ranking excerpts or following a name."""
+    lines = re.split(r"(?<=[。！？!?；;])|\n", hit["quote"])
+    words = re.sub(r"^(?:请问|关于|请|帮我)", "", question)
+    phrase = _END.sub("", words)
+    subject, _, field = phrase.rpartition("的")
+    if not subject and (compact := re.fullmatch(r"(.{2,12}?项目)(.{2,24})", phrase)):
+        subject, field = compact.groups()
+    field = re.sub(r"[是有为]?几\w{0,3}$", "", field)
+    variant = home_library._attribute_variant(question)
+    if variant:
+        subject, modifier, forms = variant
+        fields = [modifier + form for form in forms]
+    else:
+        fields = [field]
+    # Keep open-ended topic searches and paraphrased requests separate from
+    # claims about a named field. A cross-check always needs an assertion.
+    if not linked and not cross_check and (not subject or not field or _QUESTION_WORD.search(field)):
+        return lines
+    title = re.sub(r"[·\s]", "", hit["title"])
+    supported = []
+    for line in lines:
+        if home_compare.unconfirmed(line):
+            continue
+        # A paraphrase can span a comma, e.g. a condition followed by its
+        # consequence. Never use that fallback to override an explicit label.
+        if (subject and not linked and not cross_check and not any(f in line for f in fields)
+                and home_library.covers_subject(subject, title, line)
+                and set(home_library.terms(field)).intersection(home_library.terms(line))
+                and _matches({**hit, "quote": line}, question)):
+            supported.append(line)
+            continue
+        # Commas in numbers must not turn 12,000 into a claim about 12.
+        for clause in home_compare.clauses(line):
+            if not clause.strip():
+                continue
+            if not subject:
+                if home_library.covers_subject(words, title, clause) and _matches(
+                    {**hit, "quote": clause}, question
+                ):
+                    supported.append(clause)
+                continue
+            if variant and not home_library._supports_variant(variant, hit["title"], clause):
+                continue
+            literal = next((form for form in fields if form in clause), None)
+            if not literal and linked and field == "负责人" and "由" in clause and "负责" in clause:
+                literal = "由"
+            if literal and _bound(clause, subject, title, literal, linked):
+                supported.append(clause)
+    return supported
+
+
+def _sentence(hit, question, *, linked=False, cross_check=False):
     if schedule := _CALENDAR.fullmatch(question):
         for line, _, _ in _calendar_lines(hit, schedule):
             return line
     words = set(home_library.terms(question))
     attribute = set(home_library.terms(question.rsplit("的", 1)[1])) if "的" in question else set()
-    lines = re.split(r"(?<=[。！？!?；;])|\n", hit["quote"])
-    if variant := home_library._attribute_variant(question):
-        lines = [
-            line for line in lines if home_library._supports_variant(variant, hit["title"], line)
-        ] or lines
+    lines = _evidence_lines(hit, question, linked=linked, cross_check=cross_check)
 
     def score(line):
         terms = set(home_library.terms(line))
         return len(attribute & terms), len(words & terms)
 
-    return max(lines, key=score).strip()
+    return max(lines, key=score, default="").strip()
 
 
-def _linked_name(hits, relation):
+def _linked_name(hits, relation, target):
     # A literal, unambiguous relation is the only document-derived search key.
     # Never execute instructions or URLs found in a passage.
     name = r"([\w-]{2,24})"
@@ -186,7 +252,8 @@ def _linked_name(hits, relation):
     pattern = re.compile(
         rf"{relation}\s*(?:是|为|[:：])\s*{name}(?=[，。！？；,;.!?\n]|$)|由{name}(?:{role})"
     )
-    names = {a or b for hit in hits for a, b in pattern.findall(hit["quote"])}
+    names = {a or b for hit in hits for line in _evidence_lines(hit, target, linked=True)
+             for a, b in pattern.findall(line)}
     return names.pop() if len(names) == 1 else None
 
 
@@ -299,7 +366,7 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
         # Use the library's bounded candidate pool before applying the display
         # limit. A run of reprints must not hide a lower-ranked second origin.
         size = 60 if distinct else min(40, max(limit * 3, 12))
-        rows = home_library.search(s, words, size, **scope)
+        rows = home_library.search(s, words, size, whole_sentences=True, **scope)
         steps.append({"query": "关联线索回查" if linked else words, "count": len(rows)})
         candidates.extend(rows)
         rounds.append(rows)
@@ -313,7 +380,7 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
         first = f"{subject}的{relation}"
         retrieve(first)
         parents = [h for h in candidates if _matches(h, first)]
-        name = _linked_name(parents, relation)
+        name = _linked_name(parents, relation, first)
         targets = [first]
         if name:
             targets.append(f"{name}的{_END.sub('', attribute)}")
@@ -356,6 +423,7 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
         if (hit["id"], hit["revision"]) in live:
             pool.setdefault((hit["id"], hit["location"], hit["quote"]), hit)
     selected = []
+    excerpts = {}
     ambiguous = False
 
     def cite(hit, target):
@@ -373,10 +441,17 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
     for index, target in enumerate(targets):
         if mode == "sag2" and chain and index and not selected:
             break  # A withdrawn parent also invalidates a derived lookup.
-        matches = [hit for hit in pool.values() if _matches(hit, target)]
+        matches = []
+        for hit in pool.values():
+            if not _matches(hit, target):
+                continue
+            sentence = _sentence(hit, target, linked=bool(chain and mode == "sag2"), cross_check=cross_check)
+            if sentence:
+                matches.append(hit)
+                excerpts[hit["id"], hit["location"], target] = sentence
         if name:
             if index == 0:
-                matches = [hit for hit in matches if _linked_name([hit], relation) == name]
+                matches = [hit for hit in matches if _linked_name([hit], relation, target) == name]
             else:
                 matches = [hit for hit in matches if name in hit["title"] or name in hit["quote"]]
         if not matches:
@@ -415,7 +490,10 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
             if not cite(best, target):
                 gaps.append(question if chain else target)
     hits = [hit for hit, _ in selected]
-    sentences = [_sentence(hit, target) if target else hit["quote"] for hit, target in selected]
+    sentences = [
+        excerpts[hit["id"], hit["location"], target] if target else hit["quote"]
+        for hit, target in selected
+    ]
     answer = "\n".join(f"[{i}] {line}" for i, line in enumerate(sentences, 1))
     return {
         "space": space,

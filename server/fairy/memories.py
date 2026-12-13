@@ -476,6 +476,8 @@ class MemoryService(Service):
                 if row.status in ("deleted", "invalidated"):
                     continue
                 if set(json.loads(row.payload).get("source_ids", [])) & affected:
+                    if row.kind == "turn":
+                        self._withdraw_imports(s, row)
                     row.status = "invalidated"
                     row.revision += 1
                     row.payload = json.dumps(

@@ -278,8 +278,10 @@ def session_routes(service):
             if row.status != "deleted":
                 row.status = "deleted"
                 row.revision += 1
+                from . import home_clips
                 from .initiative import revoke_topic
                 revoke_topic(db, s, sid)
+                home_clips.revoke_topic(s, sid)
                 db.emit(s, "owner", "session.deleted", {"session_id": sid})
         return {"session_id": sid}
 
@@ -391,6 +393,10 @@ def session_routes(service):
                 from .initiative import revoke_derived
                 revoke_derived(db, s, [row.id])
             if action == "hidden_roles":
+                if message["role"] == "user":
+                    from .home_clips import revoke_turn
+
+                    revoke_turn(s, row.id)
                 db.emit(s, "owner", "message.deleted", {"session_id":sid, "msg_id":mid, "at": now()})
         return {"msg_id":mid, "favorite":value} if action == "favorite_roles" else {"msg_id":mid}
 

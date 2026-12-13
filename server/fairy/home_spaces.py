@@ -20,6 +20,7 @@ class Policy(BaseModel):
     revision: int = Field(ge=0)
     goal: str = Field(min_length=1, max_length=240, pattern=r"^[^\x00]+$")
     tools: list[Tool] = Field(max_length=4)
+    chat_search: bool | None = Field(default=None, strict=True)
 
 
 class Grant(BaseModel):
@@ -39,9 +40,13 @@ def records(kind, space):
 
 def policy(s, space):
     row = s.scalar(records("home_space", space))
-    if row:
-        return {**json.loads(row.payload), "revision": row.revision}
-    return {"space": space, "goal": DEFAULTS[space], "tools": list(get_args(Tool)), "revision": 0}
+    data = json.loads(row.payload) if row else {
+        "space": space, "goal": DEFAULTS[space], "tools": list(get_args(Tool)),
+    }
+    # Pre-existing spaces allowed only life lookups in chat. Never infer a
+    # grant for other spaces from their ordinary owner search permission.
+    enabled = data.get("chat_search", space == "life") is True and "search" in data["tools"]
+    return {**data, "revision": row.revision if row else 0, "chat_search": enabled}
 
 
 def require_tool(s, space, tool):
@@ -53,12 +58,22 @@ def configure(db, s, space, body):
     row = s.scalar(records("home_space", space))
     if body.revision != (row.revision if row else 0):
         fail(409, "revision_conflict")
-    data = {"space": space, "goal": body.goal, "tools": sorted(set(body.tools))}
+    old = policy(s, space)["chat_search"]
+    allowed = old if body.chat_search is None else body.chat_search
+    data = {
+        "space": space, "goal": body.goal, "tools": sorted(set(body.tools)),
+        "chat_search": allowed and "search" in body.tools,
+    }
     if row:
         row.payload = json.dumps(data, ensure_ascii=False)
         row.revision += 1
     else:
         row = db.add(s, "owner", "home_space", data)
+    if old and not data["chat_search"]:
+        from .home_gaps import discard_chat
+
+        discard_chat(db, s, space)
+    s.info["sync_home_views"] = True
     db.emit(s, "owner", "home.space_updated", {"space": space, "revision": row.revision})
     return {**data, "revision": row.revision}
 

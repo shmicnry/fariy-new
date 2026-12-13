@@ -111,6 +111,7 @@ def home_routes(home: HomeService, owner, key):
 
     @router.post("/research")
     def investigate(body: Research):
+        from .home_gaps import observe
         from .home_research import research
 
         # Serialize with withdrawals and grant changes for this bounded, local-only read.
@@ -121,7 +122,9 @@ def home_routes(home: HomeService, owner, key):
                 r["id"] for r in home_spaces.grants(s, body.space)
             }:
                 fail(403, "source_not_shared")
-            return research(s, body.query, space=body.space, mode=body.mode, shared=body.shared)
+            result = research(s, body.query, space=body.space, mode=body.mode, shared=body.shared)
+            observe(home, s, body.query, result, shared=body.shared)
+            return result
 
     @router.put("/preferences")
     def configure(body: HomePreferences):
@@ -294,7 +297,7 @@ def home_routes(home: HomeService, owner, key):
     def withdraw(rid: str, space: Space = "life"):
         with db.tx() as s:
             check_enabled(s)
-            home_library.revoke(s, home_library.require_source(s, rid, space))
+            home_library.withdraw(s, rid, space)
         home.storage.sync(db)
         return {"revoked": rid}
 

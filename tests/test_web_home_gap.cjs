@@ -27,12 +27,12 @@ const question = '请帮我交叉验证：青鸟项目的预算？';
 const one = {space: 'work', mode: 'sag2', rounds: 2, answer: '[1] 纪要', steps: [], hits: [hit],
     gaps: ['青鸟项目的预算 缺少第二份可对照的来源。']};
 
-async function panel(t, {plan = null, tools = ['search', 'learn', 'import'], shared = []} = {}) {
+async function panel(t, {plan = null, tools = ['search', 'learn', 'import'], shared = [], chat = false, save} = {}) {
     const {spacePanel} = await import('../apps/web/home_spaces.js');
     const {studyPanel} = await import('../apps/web/home_study.js');
     const calls = [], controls = {}, alerts = [], dialogs = [], saved = [], areas = {};
     const home = new Element('div');
-    const policy = {space: 'work', tools, shared, grants: [], knowledge: [], revision: 1, goal: '工作'};
+    const policy = {space: 'work', tools, chat_search: chat, shared, grants: [], knowledge: [], revision: 1, goal: '工作'};
     const replies = {
         'home/spaces/work': policy,
         'home/study/work': {plan, progress: {total: 0}, ready: true},
@@ -77,8 +77,8 @@ async function panel(t, {plan = null, tools = ['search', 'learn', 'import'], sha
         return area;
     };
     const bar = (...items) => { const row = new Element('div'); row.append(...items); return row; };
-    const context = {ui, home, section, input, select, check: input, bar, note: text => new Element('p', text),
-        update: () => assert.fail('Unexpected write')};
+    const context = {ui, home, section, input, select, check: (el, name, checked) => Object.assign(input(el, name), {checked}), bar, note: text => new Element('p', text),
+        update: save || (() => assert.fail('Unexpected write'))};
     const {state, space} = await spacePanel(context);
     await studyPanel({...context, state, space});
     calls.length = 0;
@@ -212,3 +212,70 @@ for (const change of ['space', 'version', 'revision', 'withdrawn', 'later', 'wro
         assert.equal(dialogs.length, 0);
     });
 }
+
+test('an empty personal space explains the separate course library and chat scope', async t => {
+    const {home, calls} = await panel(t);
+    assert.match(home.content, /当前空间尚未收录资料/);
+    assert.match(home.content, /收录笔记/);
+    assert.match(home.content, /课程材料/);
+    assert.match(home.content, /聊天.*生活空间/);
+    assert.deepEqual(calls, []);
+});
+
+test('an empty read-only space does not suggest importing through disabled controls', async t => {
+    const {home} = await panel(t, {tools: ['search']});
+    assert.match(home.content, /当前空间尚未收录资料/);
+    assert.doesNotMatch(home.content, /收录笔记|课程材料/);
+    assert.match(home.content, /空间设置.*收录资料/);
+});
+
+test('study drafts keep the field without requiring interrogatives in the source', async t => {
+    for (const [query, topic] of [
+        ['青鸟项目的预算是多少？', '青鸟项目的预算'],
+        ['帮我查一下青鸟项目的负责人是谁？', '青鸟项目的负责人'],
+        ['青鸟项目的办公室在哪里？', '青鸟项目的办公室'],
+        ['什么是知识库？', '什么是知识库']
+    ]) {
+        const {controls, run, calls} = await panel(t);
+        await run(query);
+        await controls['预填研读方向'].click();
+        assert.equal(controls['研读方向'].value, topic);
+        assert.equal(calls[0].data.query, query);
+        assert.ok(calls.slice(1).every(call => call.method === 'GET'));
+    }
+});
+
+
+test('chat permission is independent of grants and is saved only by the current space', async t => {
+    const writes = [];
+    const {home, controls} = await panel(t, {save: (...args) => writes.push(args)});
+    const chat = controls['允许聊天查询本空间'];
+    assert.equal(chat.checked, false);
+    assert.match(home.content, /聊天查询已关闭/);
+    chat.checked = true;
+    assert.deepEqual(writes, []);
+    await controls['保存空间设置'].click();
+    assert.deepEqual(writes, [['spaces/work', 'PUT', {
+        revision: 1, goal: '工作', tools: ['import', 'search', 'learn'], chat_search: true
+    }]]);
+    controls['知识空间'].value = 'research';
+    controls['知识空间'].dispatchEvent(new Event('change'));
+    await controls['保存空间设置'].click();
+    assert.equal(writes.length, 1);
+});
+
+test('disabling search also turns off chat and shows the scoped example only when enabled', async t => {
+    const writes = [];
+    const {home, controls} = await panel(t, {chat: true, save: (...args) => writes.push(args)});
+    assert.match(home.content, /查工作知识库/);
+    const search = controls['检索与研读'];
+    const chat = controls['允许聊天查询本空间'];
+    assert.equal(chat.checked, true);
+    search.checked = false;
+    search.dispatchEvent(new Event('change'));
+    assert.equal(chat.checked, false);
+    assert.equal(chat.disabled, true);
+    await controls['保存空间设置'].click();
+    assert.equal(writes[0][2].chat_search, false);
+    assert.ok(!writes[0][2].tools.includes('search'));
+});

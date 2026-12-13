@@ -21,6 +21,10 @@ _UNCERTAIN = re.compile(
     r"待定|待确认|未定|不详|未知|可能|预计|暂定|尚未|取消|不是|并非|多少|什么|谁|何时|或"
 )
 _NON_ASSERTION = re.compile(r"是否|不是|并非|不确定|未确定|未确认|待确认|待定|[?？]")
+_UNCONFIRMED = re.compile(
+    r"未通过|未获批|已否决|作废|已取消|调整为|改为|变更为|更正为|修订为|未披露|未公布|未定|不详|未知|待核实|待议|"
+    r"不为|不在|并不|尚未确认|或许|可能|暂定|(?:是多少|是什么|是谁|在哪里|吗)[。！；;!]*$"
+)
 _LAYOUT_SPACE = re.compile(r"(?<![A-Za-z0-9_]) | (?![A-Za-z0-9_])")
 _QUANTITY = re.compile(
     r"[+-]?\d+(?:\.\d+)? ?(?:元|万元|亿元|人|天|小时|分钟|秒|%|公里|米|公斤)"
@@ -44,6 +48,16 @@ def copy_sha256(text):
 def non_assertion(text):
     # Check before parsing 是/为. Otherwise 不是 turns into a field ending in 不.
     return bool(_NON_ASSERTION.search(text.replace(" ", "")))
+
+
+def unconfirmed(line):
+    """Check the whole sentence before a comma can hide a correction or rejection."""
+    return non_assertion(line) or bool(_UNCONFIRMED.search(line.strip()))
+
+
+def clauses(line):
+    """Do not split a grouped amount such as 12,000 into two assertions."""
+    return re.split(r"(?<!\d)[，,]|[，,](?!\d)", line)
 
 
 def _value(text):
@@ -153,6 +167,46 @@ def _compare(query, hits):
     return sorted(groups, key=lambda group: group["status"] != "conflict")
 
 
+def sentence_bounds(body, location, quote):
+    """Offsets of intact sentences inside one overlapping, whitespace-trimmed window."""
+    position = re.search(r" · 字符 ([0-9]{1,10})$", location)
+    if not position or int(position[1]) < 1 or not quote:
+        return 0, 0, 0
+    start = int(position[1]) - 1
+    while start < len(body) and body[start].isspace():
+        start += 1
+    if not body.startswith(quote, start):
+        return 0, 0, 0
+    origin = start
+    end = start + len(quote)
+    while start and body[start - 1] in " \t\u3000":
+        start -= 1
+    while end < len(body) and body[end] in " \t\u3000":
+        end += 1
+    left, right = 0, len(quote)
+    if start and not _BREAK.match(body[start - 1]):
+        first = _BREAK.search(quote)
+        if not first:
+            return 0, 0, 0
+        left = first.end()
+        while left < len(quote) and quote[left].isspace():
+            left += 1
+    if end < len(body) and not _BREAK.match(body[end]):
+        last = list(_BREAK.finditer(quote))
+        if not last:
+            return 0, 0, 0
+        right = last[-1].end()
+    return left, right, origin + left
+
+
+def bounded_excerpt(location, quote, bounds):
+    """Keep the 1-based Unicode offset in sync with the excerpt highlighted in Web."""
+    left, right, offset = bounds
+    if left:
+        location = location.rsplit(" ", 1)[0] + f" {offset + 1}"
+    return location, quote[left:right]
+
+
 def _verified(source, hits):
     """Check the indexed excerpt against its version and trim cut-off assertions."""
     body = source["text"]
@@ -160,35 +214,13 @@ def _verified(source, hits):
     for hit in hits:
         if hit["version"] != source["version"]:
             continue
-        # home_library.passages numbers characters before stripping leading whitespace.
-        position = re.search(r" · 字符 (\d+)$", hit["location"])
-        if not position or int(position[1]) < 1:
-            continue
-        start = int(position[1]) - 1
-        quote = hit["quote"]
-        while start < len(body) and body[start].isspace():
-            start += 1
-        if not body.startswith(quote, start):
-            continue
-        end = start + len(quote)
-        while start and body[start - 1] in " \t\u3000":
-            start -= 1
-        while end < len(body) and body[end] in " \t\u3000":
-            end += 1
-        if start and not _BREAK.match(body[start - 1]):
-            first = _BREAK.search(quote)
-            if not first:
-                continue
-            quote = quote[first.end() :]
-        if end < len(body) and not _BREAK.match(body[end]):
-            last = list(_BREAK.finditer(quote))
-            if not last:
-                continue
-            quote = quote[: last[-1].end()]
+        bounds = sentence_bounds(body, hit["location"], hit["quote"])
+        location, quote = bounded_excerpt(hit["location"], hit["quote"], bounds)
         if quote:
             yield dict(
                 hit,
                 title=source["title"],
+                location=location,
                 quote=quote,
                 sha256=fingerprint,
                 source_key=source["source_key"],

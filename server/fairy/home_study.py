@@ -16,7 +16,9 @@ from sqlalchemy import select, text
 
 from . import home as lifecycle
 from . import home_explore, home_library, home_tasks
-from .home_compare import answer_key, copy_key, non_assertion
+from .home_compare import (
+    answer_key, bounded_excerpt, clauses, copy_key, sentence_bounds, unconfirmed,
+)
 from .home_spaces import Space, policy, records, require_tool
 from .home_wiki import Follow
 from .service import fail
@@ -86,61 +88,54 @@ def _key(value):
     return unicodedata.normalize("NFKC", value).casefold().strip(" \t\r\n。！？")
 
 
-def _matches(topic, title, quote=""):
-    wanted = set(home_library.terms(topic))
-    found = set(home_library.terms(title + " " + quote))
-    return bool(wanted) and len(wanted & found) * 3 >= len(wanted) * 2
-
-
-# Prefer the complete object of a stated relation over an arbitrary missing word.
+# Only an affirmative clause about the direction may supply a missing word.
 _RELATION = re.compile(
     r"分别为|负责人为|位于|采用|包括|需要|必须|使用|负责(?!人)|等于|是|为|：|:|=>|→|\bis\b",
     re.I,
 )
+_UNRESOLVED = re.compile(r"取消|尚未|预计|多少|什么|谁|何时|不再|并未|未曾")
 
 
 def _cloze(topic, quote):
-    parts = [
-        p for p in re.split(r"[。！!；;\n]|(?<=[?？])", quote) if not non_assertion(p)
-    ]
-    parts.sort(key=lambda p: not _matches(topic, p))
-    for part in parts:
+    wanted = set(home_library.terms(topic))
+    # Untargeted self-review passes an empty topic after checking the source.
+    if topic and not wanted:
+        return None
+    fallback = None
+    for part in re.split(r"[。！!；;\r\n]|(?<=[?？])", quote):
         line = part.strip()
-        if not 4 <= len(line) <= 180:
+        if not 4 <= len(line) <= 180 or unconfirmed(line) or _UNRESOLVED.search(line):
             continue
-        for match in _RELATION.finditer(line):
-            lead = line[: match.end()].strip()
-            answer = re.split("[，,]", line[match.end() :], 1)[0].strip()
-            if (
-                len(lead) >= 3
-                and 1 <= len(answer) <= 48
-                and any(c.isalnum() for c in answer)
-            ):
-                return lead, answer
-    for part in parts:
-        line = part.strip()
-        if 8 <= len(line) <= 120:
-            # Cloze the final clause, or the last few words of plain prose.
-            tail = re.split("[，,]", line)[-1].strip()
-            if tail == line:
-                words = line.split()
-                tail = (
-                    " ".join(words[-2:])
-                    if len(words) >= 5
-                    else line[-min(8, len(line) // 2) :]
-                )
-            if 2 <= len(tail) <= 48 and any(c.isalnum() for c in tail):
-                return line[: -len(tail)].strip(), tail
-    return None
+        for clause in clauses(line):
+            clause = clause.strip()
+            if not wanted.issubset(home_library.terms(clause)):
+                continue
+            match = _RELATION.search(clause)
+            if match:
+                lead, answer = clause[:match.end()].strip(), clause[match.end():].strip()
+                if (len(lead) >= 3 and wanted.issubset(home_library.terms(lead))
+                        and 1 <= len(answer) <= 48 and any(c.isalnum() for c in answer)):
+                    return lead, answer
+            elif not fallback and 12 <= len(clause) <= 120:
+                words = clause.split()
+                tail = " ".join(words[-2:]) if len(words) >= 5 else clause[-min(8, len(clause) // 2):]
+                lead = clause[:-len(tail)].strip()
+                if (2 <= len(tail) <= 48 and any(c.isalnum() for c in tail)
+                        and wanted.issubset(home_library.terms(lead))):
+                    fallback = lead, tail
+    return fallback
 
 
-def _hits(s, info, *, indexed_locations=False):
-    topic = info["topic"]
-    for hit in home_library.search(
-        s, topic, 60, space=info["space"], indexed_locations=indexed_locations
-    ):
-        if _matches(topic, hit["title"], hit["quote"]):
-            yield hit
+def _hits(s, info, *, include_passage_id=False):
+    hits = home_library.search(
+        s, info["topic"], 60, space=info["space"], whole_sentences=True,
+        include_passage_id=include_passage_id,
+    )
+    if info.get("gap_id"):
+        from .home_gaps import safe_hit
+
+        return [hit for hit in hits if safe_hit(hit)]
+    return hits
 
 
 def _live_question(s, item):
@@ -156,20 +151,23 @@ def _live_question(s, item):
     ):
         fail(404, "knowledge_not_found")
     part = view(row)
-    pair = _cloze(plan["topic"], part["quote"])
-    if (
-        not pair
-        or part["source"] != source["id"]
-        or part["quote"] not in source["text"]
-    ):
+    bounds = sentence_bounds(source["text"], part["location"], part["quote"])
+    location, quote = bounded_excerpt(part["location"], part["quote"], bounds)
+    if plan.get("gap_id"):
+        from .home_gaps import safe_hit
+
+        if not safe_hit({"title": source["title"], "quote": quote}):
+            fail(409, "passage_changed")
+    pair = _cloze(plan["topic"], quote)
+    if not pair or part["source"] != source["id"]:
         fail(409, "passage_changed")
     citation = {
         "source_id": source["id"],
         "version": source["version"],
         "title": source["title"],
-        "quote": part["quote"],
+        "quote": quote,
         "location": home_library.coverage_location(
-            part["location"], source.get("source_type"), source.get("partial")
+            location, source.get("source_type"), source.get("partial")
         ),
     }
     return plan, pair, citation
@@ -224,7 +222,7 @@ def _overview(s, space):
     )
     cards = []
     if plan and permitted:
-        cards = [view(card) for card in s.scalars(_cards(s, space).limit(LIMIT))]
+        cards, _ = _deck(s, plan)
         cards.sort(key=lambda c: datetime.fromisoformat(c["due"]))
     clock = _now()
     due = [c for c in cards if datetime.fromisoformat(c["due"]) <= clock]
@@ -308,6 +306,10 @@ def stop_direction(db, s, row, *, remove=False):
             home_tasks._transition(db, s, task, "pause", "paused", code="home_stopped")
     lifecycle._change(row, "active", enabled=False, activity_id=None, task_ids=[])
     if remove:
+        if data.get("gap_id"):
+            from .home_gaps import ignored
+
+            ignored(s, data["gap_id"])
         for card in s.scalars(records("home_recall", data["space"])):
             if view(card).get("plan_id") != row.id:
                 continue
@@ -327,7 +329,7 @@ def _edit(home, s, space, revision, *, body=None, remove=False):
         _guard(s, space, body.collect)
         if not set(home_library.terms(body.topic)):
             fail(422, "invalid_topic")
-        if row and view(row)["topic"] != body.topic:
+        if row and (view(row)["topic"] != body.topic or (view(row).get("gap_id") and body.collect)):
             stop_direction(home.db, s, row, remove=True)
             row = None
         if row:
@@ -362,6 +364,10 @@ def _edit(home, s, space, revision, *, body=None, remove=False):
             )
             row.revision = (previous or 0) + 1
     elif row:
+        if remove and not view(row).get("gap_id"):
+            from .home_gaps import dismiss_matching
+
+            dismiss_matching(s, view(row))
         stop_direction(home.db, s, row, remove=remove)
     home.db.emit(s, "owner", "home.study_changed", {"space": space})
     return {"revision": row.revision if row and not remove else 0}
@@ -455,10 +461,14 @@ def _question_key(topic, quote):
     return (_key(pair[0]), answer_key(pair[1])) if pair else None
 
 
-def _used(s, topic, cards):
-    return {
-        _question_key(topic, view(passage)["quote"])
-        for passage in s.scalars(
+def _deck(s, info):
+    """Skip unusable legacy cards without hiding the next question or using a slot."""
+    cards = [view(row) for row in s.scalars(_cards(s, info["space"]))]
+    if not cards:
+        return [], {None}
+    passages = {
+        row.id: view(row)
+        for row in s.scalars(
             select(Record).where(
                 Record.scope == "owner",
                 Record.kind == "home_passage",
@@ -466,31 +476,27 @@ def _used(s, topic, cards):
                 Record.id.in_([card["passage_id"] for card in cards]),
             )
         )
-    } | {None}
-
-
-def _candidate(s, info, cards):
-    seen = {card["source_ids"][0] for card in cards}
-    used = _used(s, info["topic"], cards)
-    # Match the stored passage, including legacy media with no display prefix.
-    for hit in _hits(s, info, indexed_locations=True):
-        if hit["id"] in seen or _question_key(info["topic"], hit["quote"]) in used:
+    }
+    valid, used = [], {None}
+    for card in cards:
+        part = passages.get(card["passage_id"])
+        if not part or part["source"] != card["source_ids"][0]:
             continue
-        passage_id = s.scalar(
-            select(Record.id)
-            .where(
-                Record.kind == "home_passage",
-                Record.scope == "owner",
-                Record.status == "active",
-                Record.id.startswith(hit["id"] + ":"),
-                text(
-                    "payload::jsonb->>'location'=:loc AND payload::jsonb->>'quote'=:quote"
-                ).bindparams(loc=hit["location"], quote=hit["quote"]),
-            )
-            .limit(1)
-        )
-        if passage_id:
-            return hit["id"], passage_id
+        _, quote = home_library.complete_excerpt(s, part)
+        key = _question_key(info["topic"], quote)
+        if key:
+            valid.append(card)
+            used.add(key)
+            if len(valid) == LIMIT:
+                break
+    return valid, used
+
+
+def _candidate(s, info, cards, used):
+    seen = {card["source_ids"][0] for card in cards}
+    for hit in _hits(s, info, include_passage_id=True):
+        if hit["id"] not in seen and _question_key(info["topic"], hit["quote"]) not in used:
+            return hit["id"], hit["passage_id"]
     return None
 
 
@@ -502,7 +508,8 @@ def _learn(db, s, plan, source_id, passage_id, current):
         .where(text("payload::jsonb->>'knowledge_id'=:kid").bindparams(kid=source_id))
         .limit(1)
     )
-    if not existing:
+    # Gap discovery is authorized for recall from indexed passages only.
+    if not existing and not info.get("gap_id"):
         job = home_tasks.enqueue_learning(db, s, source_id, space)
         task = s.get(Record, job["id"])
         _checkpoint(task, study_plan_id=plan.id)
@@ -549,7 +556,10 @@ def _finish(db, s, plan, activity, result, skip=None):
 
 
 def _reserve(home, current):
+    from .home_gaps import activate
+
     with home.db.tx() as s:
+        activate(home, s, current)
         plans = s.scalars(lifecycle._rows("home_study", "active").limit(3)).all()
         for plan in sorted(plans, key=lambda p: view(p)["last_at"] or ""):
             info = view(plan)
@@ -567,10 +577,10 @@ def _reserve(home, current):
             )
             if not allowed or lifecycle._stale(s, home.db, current):
                 continue
-            cards = [view(row) for row in s.scalars(_cards(s, space).limit(LIMIT))]
+            cards, used = _deck(s, info)
             if len(cards) >= LIMIT:
                 continue
-            candidate = _candidate(s, info, cards)
+            candidate = _candidate(s, info, cards, used)
             if not candidate:
                 if not info["collect"]:
                     continue
@@ -685,20 +695,14 @@ def study_tick(home, current=None):
                 kind="read",
                 space=space,
             )
-            used = _used(
-                s,
-                info["topic"],
-                [view(r) for r in s.scalars(_cards(s, space).limit(LIMIT))],
-            )
+            _, used = _deck(s, info)
             pieces = home_library.passages(result["text"], result["segments"])
-            passage = next(
-                (
-                    f"{item['id']}:{index:06}"
-                    for index, (_, quote) in enumerate(islice(pieces, 60))
-                    if _question_key(info["topic"], quote) not in used
-                ),
-                None,
-            )
+            passage = None
+            for index, (location, quote) in enumerate(islice(pieces, 60)):
+                left, right, _ = sentence_bounds(result["text"], location, quote)
+                if _question_key(info["topic"], quote[left:right]) not in used:
+                    passage = f"{item['id']}:{index:06}"
+                    break
             _learn(home.db, s, plan, item["id"], passage, clock)
             return _finish(
                 home.db, s, plan, activity, "collected" if passage else "indexed"

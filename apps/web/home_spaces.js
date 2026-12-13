@@ -23,7 +23,8 @@ function citationStart(text, {location, quote}) {
 function direction(query) {
     const name = query.normalize('NFKC').trim()
         .replace(/^(?:(?:请|帮我|查一下|交叉验证|交叉核对|多轮检索|多轮核对|查询|检索|核对|比较|对比|查证|整理|关于|sag2\b|rag\b|wiki\b)[: ]*)+/iu, '')
-        .replace(/[?。! ]+$/u, '');
+        .replace(/[?。! ]+$/u, '')
+        .replace(/(?:是多少|有多少|为多少|是谁|是什么|是哪个|在哪里|在哪儿)$/u, '').trim();
     if ([...name].length > 120 || !/[a-z0-9\u3400-\u9fff]/iu.test(name)
         || /[\p{C}\p{Zl}\p{Zp}<>]|:\/\/|www\./iu.test(name)) return '';
     return name;
@@ -107,21 +108,40 @@ export async function spacePanel({ui, home, bar, note, section, select, input, c
     const payload = data => space === 'life' ? data : {...data, space};
     const path = endpoint => space === 'life' ? endpoint : endpoint + (endpoint.includes('?') ? '&' : '?') + 'space=' + space;
     home.append(note(state.goal));
+    if (!state.knowledge.length) {
+        home.append(note('当前空间尚未收录资料。' + (canImport
+            ? '可以在下方「收录笔记」，或在「书房与影音」上传文件后点「收录到知识库」。课程材料请到「世界模型 → 来源管理 → 来源复核」选择空间收录。'
+            : '请先在「空间设置」中允许收录资料。')));
+    }
+    const chatAllowed = canSearch && (state.chat_search ?? space === 'life');
+    const phrase = space === 'life' ? '查我的知识库' : '查' + spaces[space].slice(0, -2) + '知识库';
+    home.append(note(chatAllowed
+        ? '聊天时说“' + phrase + ' 关键词”即可查这个空间。每次只查一个空间。'
+        : '本空间的聊天查询已关闭，可在「空间设置」中开启。未指定空间时只查生活空间。'));
+    const inSpace = () => home.isConnected && !changed && currentSpace === space && state.space === space;
     const settings = section('空间设置');
     const goal = input(settings, '空间目标', 'input', {required: true, maxChars: 240});
     goal.value = state.goal;
     goal.dispatchEvent(new Event('input'));
     const options = el('div', undefined, 'home-grid');
     const controls = Object.entries(tools).map(([key, label]) => [key, check(options, label, state.tools.includes(key))]);
-    settings.append(options, button('保存空间设置', async () => {
-        if (!validateFields(goal)) return false;
-        await update('spaces/' + space, 'PUT', {
-            revision: state.revision, goal: goal.value.trim(),
-            tools: controls.filter(([, box]) => box.checked).map(([key]) => key)
-        });
-    }));
+    const search = controls.find(([key]) => key === 'search')[1];
+    const chat = check(options, '允许聊天查询本空间', chatAllowed);
+    chat.disabled = !canSearch;
+    search.addEventListener('change', () => {
+        chat.disabled = !search.checked;
+        if (chat.disabled) chat.checked = false;
+    });
+    settings.append(options, note('仅在你明确要求查库时使用。引用会出现在聊天记录中。关闭后停止新查询，已有消息仍保留。'),
+        button('保存空间设置', async () => {
+            if (!inSpace() || !validateFields(goal)) return false;
+            await update('spaces/' + space, 'PUT', {
+                revision: state.revision, goal: goal.value.trim(),
+                tools: controls.filter(([, box]) => box.checked).map(([key]) => key),
+                chat_search: search.checked && chat.checked
+            });
+        }));
 
-    const inSpace = () => home.isConnected && !changed && currentSpace === space && state.space === space;
     let opening = 0;
     const original = (id, hit, active = inSpace) => button('查看原文', async () => {
         if (!active() || state.shared.some(item => item.id === id)) return false;

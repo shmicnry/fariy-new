@@ -4,6 +4,8 @@ import {matchPanel} from './home_match.js';
 import {activitySummary, mediaPanel} from './home_media.js';
 import {feedPanel} from './home_feed.js';
 import {wechatPanel} from './home_wechat.js';
+import {clipPanel} from './home_clips.js';
+import {gapPanel} from './home_gaps.js';
 import {studyPanel} from './home_study.js';
 import {comparePanel} from './home_compare.js';
 import {lifePanel} from './home_life.js';
@@ -286,6 +288,8 @@ export async function homePanel(ui, config) {
     await Promise.all([
         space === 'life' && lifePanel(context),
         continuityPanel(context),
+        canImport && clipPanel(context),
+        gapPanel(context),
         studyPanel(context),
         canSearch && comparePanel(context),
         mediaPanel(context),

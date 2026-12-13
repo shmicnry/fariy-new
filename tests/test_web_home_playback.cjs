@@ -124,6 +124,7 @@ async function render(t, item, latestLabel = '待协助', desktop = false, conta
         'initiative/preferences': contact ?? {},
         'home/spaces/life': {space: 'life', tools: [], grants: [], knowledge: [], sources: [file]},
         'home/study/life': {plan: null, ready: false},
+        'home/gaps/life': {space: 'life', enabled: false, revision: 0, items: []},
         'home/media': {items: [file], players: {video: ['模拟播放器']}, recent: item.media ?
             [{...item.media, source: file.id, at: '2026-01-01', summary: item.summary}] : []},
         'home/tasks?space=life': {tasks: []},

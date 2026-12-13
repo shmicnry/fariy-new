@@ -169,7 +169,13 @@ class Service:
     def source_eligible(self, r):
         if not r or r.status not in ("active", "completed"):
             return False
-        quality = json.loads(r.payload).get("quality", {})
+        data = json.loads(r.payload)
+        quality = data.get("quality", {})
+        # A changed web page needs its own review. The owner's initial import
+        # remains usable, but approval cannot transfer to an unseen revision.
+        if (r.kind == "material" and data.get("source_type") == "web_link" and data.get("previous_source_id")
+                and quality.get("rating") not in ("primary", "corroborated")):
+            return False
         if quality.get("rating") in ("disputed", "rejected"):
             return False
         expiry = quality.get("expires_at")
@@ -462,10 +468,22 @@ class Service:
         with self.db.tx() as s:
             return self._invalidate(s, id, revision)
 
+    @staticmethod
+    def _withdraw_imports(s, record):
+        if record.kind == "material":
+            from .home_courses import revoke_material
+
+            revoke_material(s, record.id)
+        elif record.kind == "turn":
+            from .home_clips import revoke_turn
+
+            revoke_turn(s, record.id)
+
     def _invalidate(self, s, id, revision):
         r = self.get(s, id)
         if r.revision != revision:
             fail(409, "revision_conflict")
+        self._withdraw_imports(s, r)
         r.status = "deleted"
         r.revision += 1
         # Explicit erasure of content; downstream proposals cannot read a retained hidden copy.
@@ -478,6 +496,7 @@ class Service:
                 if child.status not in ("deleted", "invalidated") and (
                     set(data.get("source_ids", [])) & invalid
                 ):
+                    self._withdraw_imports(s, child)
                     child.status = "invalidated"
                     child.revision += 1
                     child.payload = json.dumps({"invalidated_by": id})
@@ -621,6 +640,14 @@ class Service:
                 if not self.snapshot_source_valid(source, revision, s):
                     error = "context_snapshot_invalidated"
                     text = None
+            search = None
+            if (metadata or {}).get("provider") == "home":
+                from .home_chat import SearchSources
+
+                search = snapshot if isinstance(snapshot, SearchSources) else None
+                if search is not None and not search.authorized(s):
+                    error = "context_snapshot_invalidated"
+                    text = None
             data["source_ids"] = list(
                 dict.fromkeys(data.get("source_ids", []) + list(snapshot or {}))
             )
@@ -688,6 +715,8 @@ class Service:
             r.payload = json.dumps(data)
             r.revision += 1
             if not error:
+                if search is not None and data.get("owner_chat"):
+                    search.observe(self, s, r.id)
                 if data.get("owner_chat") and study_topic is None:
                     from .initiative import observe_completed_turn
 

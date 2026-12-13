@@ -63,6 +63,9 @@ class KnowledgeService(LearningService):
 
     def _revoke_course(self, s, course, reason):
         data = json.loads(course.payload)
+        # Blocking an unread or partially read job must not unlock assessment.
+        if data.get("stage") in ("queued", "reading"):
+            return []
         data.update(
             mastered=False,
             stage="needs_practice",
@@ -351,12 +354,17 @@ class KnowledgeService(LearningService):
             self._notify_revision(s)
             from .initiative import revoke_derived
             revoke_derived(self.db, s, [id])
+            eligible = self.source_eligible(source)
+            if not eligible or expires_at:
+                from .home_courses import revoke_material
+
+                revoke_material(s, id)
             for job in self.rows(s, "job"):
                 if id in json.loads(job.payload).get(
                     "source_ids", []
                 ) and job.status in ("queued", "blocked"):
-                    job.status = "queued" if self.source_eligible(source) else "blocked"
-            if not self.source_eligible(source):
+                    job.status = "queued" if eligible else "blocked"
+            if not eligible:
                 for course in self.rows(s, "course"):
                     if id in json.loads(course.payload).get("source_ids", []):
                         self._revoke_course(s, course, "source_not_eligible")
@@ -421,7 +429,7 @@ class KnowledgeService(LearningService):
                     and x["predicate"] == c["predicate"]
                     and x["value"] != c["value"]
                     and x["source_eligible"]
-                ]
+                ] if c["source_eligible"] else []
             return claims
 
     def grade(self, id, revision, score, feedback):

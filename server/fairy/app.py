@@ -391,6 +391,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     from .home import HomeService
     from . import home_chat
     home = HomeService(db, semantic=semantic)
+    db.sync_home_views = lambda: home.storage.sync(db)
     voice = VoiceService()
     streams = MobileTurnStreams()
     forecasts = CityForecasts(transport)
@@ -1219,6 +1220,23 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             service.get(s, id, "course")
         return [r for r in service.list("practice") if r["course_id"] == id]
 
+    def current_learning_hits(ranked, limit=20):
+        # Awaiting embeddings can overlap a review, expiry or withdrawal.
+        # Check each page of chunks and all its references in one fresh read.
+        results = []
+        with db.sessions() as session:
+            for start in range(0, len(ranked), limit):
+                page = ranked[start:start + limit]
+                ids = {ref for hit in page for ref in (hit["id"], *hit["source_ids"])}
+                records = session.scalars(select(Record).where(Record.scope == "owner", Record.id.in_(ids)))
+                live = {row.id: row.revision for row in records if service.source_eligible(row)}
+                for hit in page:
+                    if live.get(hit["id"]) == hit["revision"] and all(ref in live for ref in hit["source_ids"]):
+                        results.append(hit)
+                        if len(results) == limit:
+                            return results
+        return results
+
     @api.get("/learning/search")
     async def search_learning(q: str = Query(min_length=1, max_length=1000)):
         from .cognition import relevance
@@ -1228,14 +1246,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             for row in service.rows(s, "learning_chunk"):
                 if row.status != "active":
                     continue
-                d = json.loads(row.payload)
-                if any(
-                    not service.source_eligible(service.get(s, id))
-                    for id in d["source_ids"]
-                ):
+                item = view(row)
+                if any(not service.source_eligible(service.get(s, ref)) for ref in item["source_ids"]):
                     continue
-                score = relevance(q, d["text"])
-                candidates.append(dict(view(row), lexical_relevance=score))
+                item["lexical_relevance"] = relevance(q, item["text"])
+                candidates.append(item)
+        # Bound model work by relevance, never by insertion order. All other
+        # lexical matches remain eligible even if the model omits them.
+        candidates.sort(key=lambda item: (-item["lexical_relevance"], item["id"]))
         reranked = await semantic.rerank(
             q,
             [
@@ -1243,38 +1261,23 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 for item in candidates[:200]
             ],
         )
-        if reranked is None:
-            results = [
-                dict(item, relevance=item["lexical_relevance"])
-                for item in candidates
-                if item["lexical_relevance"] > 0
-            ]
-            return {
-                "results": sorted(
-                    results, key=lambda r: (-r["relevance"], r["id"])
-                )[:20],
-                "retrieval_mode": "local_character_vector_hybrid_chunks",
-                "semantic_available": False,
-            }
-        semantic_by_id = {
-            item["id"]: item["semantic_relevance"] for item in reranked
-        }
+        semantic_by_id = {item["id"]: item["semantic_relevance"] for item in reranked or []}
         results = []
         for item in candidates:
-            if item["id"] not in semantic_by_id:
+            lexical = item["lexical_relevance"]
+            score = semantic_by_id.get(item["id"], 0)
+            if lexical <= 0 and score < 0.68:
                 continue
-            item["semantic_relevance"] = semantic_by_id[item["id"]]
-            item["relevance"] = round(
-                item["lexical_relevance"] * 0.55
-                + max(0.0, item["semantic_relevance"] - 0.35) * 0.45,
-                6,
-            )
-            if item["lexical_relevance"] > 0 or item["semantic_relevance"] >= 0.68:
-                results.append(item)
+            if item["id"] in semantic_by_id:
+                item["semantic_relevance"] = score
+            item["relevance"] = lexical if reranked is None else round(lexical * 0.55 + max(0, score - 0.35) * 0.45, 6)
+            results.append(item)
+        results.sort(key=lambda item: (-item["relevance"], item["id"]))
         return {
-            "results": sorted(results, key=lambda r: (-r["relevance"], r["id"]))[:20],
-            "retrieval_mode": "ollama_semantic_rerank_with_local_character_fallback",
-            "semantic_available": True,
+            "results": current_learning_hits(results),
+            "retrieval_mode": ("local_character_vector_hybrid_chunks" if reranked is None else
+                               "ollama_semantic_rerank_with_local_character_fallback"),
+            "semantic_available": reranked is not None,
         }
 
     @api.get("/learning/courses/{id}/effect")
@@ -1624,6 +1627,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     from .initiative_routes import contact_routes
     api.include_router(contact_routes(db, file_owner))
     from .home_routes import home_routes
+    from .home_courses import course_routes
+    from .home_clips import clip_routes
+    from .home_gaps import gap_routes
     from .home_topics import topic_routes
     from .home_tasks import home_task_routes
     from .home_learning import growth_routes
@@ -1640,6 +1646,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     api.include_router(match_routes(home, file_owner, key))
     api.include_router(media_routes(home, file_owner))
     api.include_router(home_routes(home, file_owner, key))
+    api.include_router(course_routes(home, file_owner))
+    api.include_router(clip_routes(home, file_owner))
+    api.include_router(gap_routes(home, file_owner))
     api.include_router(topic_routes(home, file_owner))
     api.include_router(home_task_routes(home, file_owner, key))
     api.include_router(growth_routes(home, file_owner))

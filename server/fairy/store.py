@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 from contextlib import contextmanager
 import json
+import logging
 from sqlalchemy import (
     create_engine,
     Column,
@@ -99,6 +100,7 @@ class Store:
 
         migrate(self.engine, Base.metadata)
         self.sessions = sessionmaker(self.engine, expire_on_commit=False)
+        self.sync_home_views = None
 
     @contextmanager
     def tx(self, scope="owner"):
@@ -112,6 +114,14 @@ class Store:
                 .values(version=ScopeLock.version + 1)
             )
             yield s
+        # A revoked chat or course source can also have an exported home view.
+        # Refresh once, only after committing and releasing the writer connection.
+        if s.info.get("sync_home_views") and self.sync_home_views is not None:
+            try:
+                self.sync_home_views()
+            except OSError as error:
+                # The worker retries the projection. The database change is durable.
+                logging.getLogger(__name__).warning("Home view sync failed: %s", type(error).__name__)
 
     def add(self, s, scope, kind, data, status="active"):
         r = Record(
