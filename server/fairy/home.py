@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import cast, func, select
@@ -236,8 +234,7 @@ class HomeService(Service):
     def _sources(self, space="life"):
         found = {}
         for item in self.storage.discover_sources(limit=200, space=space):
-            name = str(Path(item["path"]).relative_to(self.storage.root))
-            key = hashlib.sha256(name.encode()).hexdigest()
+            key = self.storage.source_key(item["path"])
             found[key] = item
         return found
 

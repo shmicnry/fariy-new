@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from uuid import UUID
 
@@ -20,7 +21,7 @@ if __name__ == "__main__":
     sys.path[:0] = [str(project / "server"), str(project)]
 
 import psycopg
-from fairy import home_tasks
+from fairy import home_tasks, storage_layout as layout
 from fairy.home import _change
 from fairy.home_library import revoke
 from fairy.home_storage import CATEGORIES, MEDIA, FairyHome
@@ -36,6 +37,14 @@ MANIFEST = "校验清单.json"
 DUMP = "数据库.dump"
 ASSETS = ("identity", "files", "transfers", "skills", "models")
 SHELVES = (*MEDIA, *CATEGORIES)
+LEGACY_ROOTS = frozenset((*ASSETS, *SHELVES))
+V12_ROOTS = frozenset({
+    "storage", "identity", "transfers", "models", "workspace", "memory", "resources",
+    *layout.VIEWS.values(),
+})
+LEGACY_ONLY = (LEGACY_ROOTS - V12_ROOTS) | {"fairy", "fairy-data-v1"}
+WORKSPACE_SECRETS = {"credentials", "web-password.json", "api-token"}
+VIEW_FOLDERS = (*layout.VIEWS.values(), "memory", *(f"knowledge/{s}" for s in layout.SPACES))
 MAX_MANIFEST = 32 * 1024 * 1024
 WITHDRAWALS = {
     "ids": ("home_knowledge", "revoked"),
@@ -63,26 +72,65 @@ def _file(directory, name):
     return os.fdopen(fd, "rb")
 
 
-def _transfer(source, target=None, *, exporting=False):
+def _private(parent, name):
+    """Exclude host-only paths on export and reject them on import, even with a new checksum."""
+    return (
+        name.startswith(".")
+        or (parent == Path("models") and name.casefold() == "mlx-env")
+        or (parent.parts[0] == "workspace" and name.casefold() in WORKSPACE_SECRETS)
+    )
+
+
+def _validate_entry(relative, mode, version):
+    if relative == Path(DUMP):
+        if not stat.S_ISREG(mode):
+            raise ValueError("invalid_database_dump")
+    elif len(relative.parts) == 1 and not stat.S_ISDIR(mode):
+        raise ValueError("invalid_asset_folder")
+    if version == 2 and relative.parent == Path("storage"):
+        if relative.name != "files" or not stat.S_ISDIR(mode):
+            raise ValueError("invalid_storage_entry")
+    if version == 2 and relative.parts[0] == "resources" and len(relative.parts) in (2, 3):
+        allowed = layout.MEDIA.values() if len(relative.parts) == 2 else layout.SPACES
+        if relative.name not in allowed or not stat.S_ISDIR(mode):
+            raise ValueError("invalid_resource_folder")
+
+
+def _transfer(source, target=None, *, version, exporting=False):
     """Only use names listed by the filesystem, never paths supplied by a manifest."""
     files = {}
+    roots = V12_ROOTS if version == 2 else LEGACY_ROOTS
+    # A package can originate on a case-sensitive disk. Reserve the canonical
+    # names that initialization and the first projection sync will create.
+    canonical = {
+        name: name for folder in VIEW_FOLDERS for name in (folder, f"{folder}/current.json")
+    }
 
     def visit(directory, name, relative):
         item = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if stat.S_ISLNK(item.st_mode):
             raise ValueError("unsafe_package_link")
+        _validate_entry(relative, item.st_mode, version)
+        if version == 2:
+            key = unicodedata.normalize("NFD", relative.as_posix()).casefold()
+            if canonical.setdefault(key, str(relative)) != str(relative):
+                raise ValueError("portable_path_collision")
         if stat.S_ISDIR(item.st_mode):
             files[str(relative)] = None
             if target:
-                (target / relative).mkdir(mode=0o700)
+                # Only a private, newly initialized V12 staging tree has directories.
+                (target / relative).mkdir(mode=0o700, exist_ok=version == 2 and not exporting)
             with walk(directory, (name,)) as child:
                 for entry in os.listdir(child):
                     if entry == ".DS_Store":
                         continue
-                    if exporting and (
-                        entry.startswith(".") or relative / entry == Path("models/mlx-env")
-                    ):
+                    # Never descend into the live cluster or the state/credentials tree.
+                    if exporting and relative == Path("storage") and entry != "files":
                         continue
+                    if _private(relative, entry):
+                        if exporting:
+                            continue
+                        raise ValueError("private_package_entry")
                     visit(child, entry, relative / entry)
             return
         with _file(directory, name) as stream:
@@ -100,7 +148,7 @@ def _transfer(source, target=None, *, exporting=False):
             files[str(relative)] = digest
 
     with walk(source, ()) as root:
-        if exporting:
+        if exporting and version == 1:
             # The old layout keeps the shelves beneath fairy-data-v1/fairy. Never
             # enumerate the live cluster, old dumps, login files or provider keys.
             for name in ASSETS:
@@ -116,9 +164,16 @@ def _transfer(source, target=None, *, exporting=False):
             for name in os.listdir(root):
                 if name in (MANIFEST, ".DS_Store"):
                     continue
-                if name not in (*ASSETS, *SHELVES, DUMP):
+                if exporting:
+                    if name.casefold() in LEGACY_ONLY:
+                        raise ValueError("mixed_storage_layout")
+                    if name not in roots:
+                        continue
+                elif name not in roots and name != DUMP:
                     raise ValueError("unexpected_package_entry")
                 visit(root, name, Path(name))
+    if version == 2 and "storage/files" not in files:
+        raise ValueError("missing_file_center")
     return files
 
 
@@ -141,13 +196,14 @@ def _backup(url, destination):
 
 def export_home(root, url, package):
     _new_target(root, package)
+    version = 2 if layout.is_v12(root) else 1
     with tempfile.TemporaryDirectory(prefix=".fairy-export-", dir=package.parent) as temporary:
         stage = Path(temporary) / "fairy"
         stage.mkdir(mode=0o700)
-        files = _transfer(root, stage, exporting=True)
+        files = _transfer(root, stage, version=version, exporting=True)
         counts, files[DUMP] = _backup(url, stage / DUMP)
         manifest = json.dumps(
-            {"format": 1, "counts": counts, "files": files},
+            {"format": version, "counts": counts, "files": files},
             ensure_ascii=False,
             sort_keys=True,
             indent=2,
@@ -168,11 +224,20 @@ def verify_home(package, expected):
     if len(data) > MAX_MANIFEST or hashlib.sha256(data).hexdigest() != expected:
         raise ValueError("manifest_digest_mismatch")
     manifest = json.loads(data)
+    if not isinstance(manifest, dict):
+        raise ValueError("invalid_package_manifest")
+    version = manifest.get("format")
+    counts = manifest.get("counts")
+    files = manifest.get("files")
     if (
-        manifest.get("format") != 1
-        or not manifest.get("counts")
-        or not manifest.get("files", {}).get(DUMP)
-        or manifest["files"] != _transfer(package)
+        type(version) is not int
+        or version not in (1, 2)
+        or not isinstance(counts, dict)
+        or not {"records", "schema_version"}.issubset(counts)
+        or any(type(n) is not int or n < 0 for n in counts.values())
+        or not isinstance(files, dict)
+        or not files.get(DUMP)
+        or files != _transfer(package, version=version)
     ):
         raise ValueError("package_integrity_failed")
     return manifest
@@ -295,7 +360,7 @@ def _apply_withdrawals(db, session, groups):
 
 def _replay(stage, pg, socket, groups):
     """Reopen only the unbound staging cluster. Any failure prevents publication."""
-    cluster = stage / "database"
+    cluster = layout.area(stage, "database")
     options = shlex.join(["-h", "", "-k", str(socket), "-p", local.PORT])
     previous = os.environ.get("FAIRY_DATA_ROOT")
     try:
@@ -325,15 +390,18 @@ def _replay(stage, pg, socket, groups):
 
 def restore_home(package, selection, expected, pg, *, revocations=None, revocations_sha256=None):
     """Never stop the installed service, reuse its socket or update its binding."""
-    target = selection / "fairy"
-    _new_target(package, target)
     groups = _revocations(revocations, revocations_sha256)
     manifest = verify_home(package, expected)
+    version = manifest["format"]
+    target = selection / ("Fairy" if version == 2 else "fairy")
+    _new_target(package, target)
     counts = [f"{name}|{count}" for name, count in sorted(manifest["counts"].items())]
     with tempfile.TemporaryDirectory(prefix=".fairy-restore-", dir=selection) as temporary:
-        stage = Path(temporary) / "fairy"
+        stage = Path(temporary) / target.name
         stage.mkdir(mode=0o700)
-        if _transfer(package, stage) != manifest["files"]:
+        if version == 2:
+            layout.create_v12(stage)
+        if _transfer(package, stage, version=version) != manifest["files"]:
             raise ValueError("package_changed_during_restore")
         with tempfile.TemporaryDirectory(prefix="fairy-pg-", dir="/tmp") as socket:
             local.initialize_database(
@@ -361,7 +429,7 @@ def main():
             )
             sub.add_argument("--revocations-sha256", help="导出撤回清单时独立保存的可信 SHA-256")
             sub.add_argument(
-                "selection", type=Path, help="existing parent folder for a new fairy directory"
+                "selection", type=Path, help="existing parent for a new Fairy (legacy fairy) directory"
             )
         if action != "export":
             sub.add_argument("--sha256", required=True, help="trusted checksum printed by export")

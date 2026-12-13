@@ -53,7 +53,7 @@ from .autonomy import AutonomyService
 from .evolution import EvolutionService, ExperimentInput
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
-from . import chat_capabilities, chat_search, initiative, web_search
+from . import chat_capabilities, chat_search, initiative, storage_layout, web_search
 from .weather import CityForecasts
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
@@ -716,10 +716,13 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     mobile_calls = MobileCalls(duplex)
     app.state.duplex = duplex
 
-    app.state.worker_state_dir = os.getenv("FAIRY_STATE_DIR", "var")
+    data_root = os.getenv("FAIRY_DATA_ROOT")
+    home_root = Path(data_root) if data_root else None
+    modern = home_root is not None and storage_layout.is_v12(home_root)
+    app.state.worker_state_dir = str(storage_layout.state_dir())
     state_dir = Path(app.state.worker_state_dir).absolute()
     app.state.backup_dir = os.getenv(
-        "FAIRY_BACKUP_DIR", str(state_dir.parent / "backups")
+        "FAIRY_BACKUP_DIR", str((home_root if modern else state_dir.parent) / "backups")
     )
 
     @app.exception_handler(RequestValidationError)
@@ -1436,10 +1439,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @api.get("/worker/status")
     def worker_status():
-        return read_status(app.state.worker_state_dir) or {
-            "status": "missing",
-            "alive": False,
-        }
+        status = read_status(app.state.worker_state_dir)
+        if not status:
+            return {"status": "missing", "alive": False}
+        if not status.get("alive"):
+            return {**status, "status": "offline"}
+        return status
 
     @api.get("/maintenance/backup/status")
     def backup_status():
@@ -1606,8 +1611,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             snapshot["attention"] = {"focus": items[0] if items else None, "alternatives": items[1:]}
         return snapshot
 
-    file_root = Path(os.environ.get("FAIRY_FILES_ROOT") or
-                     Path(os.environ.get("FAIRY_DATA_ROOT") or state_dir) / "files")
+    default_files = storage_layout.area(home_root, "files") if home_root else state_dir / "files"
+    file_root = Path(os.environ.get("FAIRY_FILES_ROOT") or default_files)
     @contextmanager
     def audit_file_delete(path, is_dir, operation):
         # Keep owner file paths outside the general device-readable event stream.

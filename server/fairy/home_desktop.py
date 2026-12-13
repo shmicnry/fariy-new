@@ -143,11 +143,13 @@ def _media_file(activity, path, allowed, home):
             if (
                 root.is_symlink()
                 or home.data_root.is_symlink()
-                or _media_kind(parts) != activity
+                or _media_kind(parts, v12=home.v12) != activity
                 or root.resolve().joinpath(*parts) != target
             ):
                 fail(403, "home_source_unavailable")
-        elif not any(
+        # A grant covering an ancestor of the home must not let an external
+        # alias re-enter it without the shelf checks above.
+        elif target.is_relative_to(root.resolve()) or not any(
             directory.is_absolute()
             and directory.is_dir()
             and directory.resolve(strict=True) in target.parents

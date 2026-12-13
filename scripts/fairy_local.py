@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import fcntl
 import getpass
 import hashlib
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import plistlib
 import secrets
+import stat
 import shlex
 import shutil
 import subprocess
@@ -21,6 +23,11 @@ import time
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+
+from fairy import storage_layout as layout, storage_migration
 
 SUPPORT = Path.home() / "Library/Application Support/Fairy"
 RUNTIME = SUPPORT / "worker-runtime"
@@ -125,6 +132,20 @@ def wait_for(check, description, seconds=30):
     raise RuntimeError(f"{description} did not become ready")
 
 
+def worker_ready(state_dir, launched):
+    """A cached heartbeat from a previous process cannot confirm this launch."""
+    status = api("/v2/worker/status")
+    if status.get("status") != "running" or status.get("alive") is not True:
+        return False
+    try:
+        pid = int((state_dir / "worker.pid").read_text())
+        started = datetime.fromisoformat(status["started_at"]).timestamp()
+        heartbeat = datetime.fromisoformat(status["heartbeat_at"]).timestamp()
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return pid > 0 and status.get("pid") == pid and launched <= started <= heartbeat
+
+
 def postgres_ready(pg):
     result = subprocess.run([pg / "pg_isready", "-h", SOCKET, "-p", PORT],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -172,6 +193,9 @@ def bound_root(config):
             or root.resolve() != root or marker.is_symlink() or not marker.is_file()
             or not config.get("marker") or marker.read_text().strip() != config["marker"]):
         raise RuntimeError(f"数据目录标识已变化，请接回原数据盘：{root}")
+    version = 12 if layout.is_v12(root) else 1
+    if config.get("layout", 1) != version:
+        raise RuntimeError("绑定的存储版本与磁盘不一致，未启动服务。")
     return root
 
 
@@ -190,6 +214,9 @@ DATA_DIRS = ("state", "models", "backups", "transfers", "integrations", "identit
 def data_entries(source):
     if source == SUPPORT:
         return [source / name for name in DATA_DIRS if (source / name).exists()]
+    if layout.is_v12(source):
+        return ([source / name for name in layout.TOP if (source / name).exists()]
+                + [source / "storage" / name for name in ("files", "state")])
     return sorted(entry for entry in source.iterdir() if entry.name not in {"database", ".fairy-storage"})
 
 
@@ -258,7 +285,16 @@ def promote_home(target):
     nested.rmdir()
 
 
-def copy_data(source, target, pg, dump, expected, *, home_root=False):
+def copy_data(source, target, pg, dump, expected, *, home_root=False, v12=False):
+    if v12 or (source != SUPPORT and layout.is_v12(source)):
+        plan = storage_migration.stage_files(source, target, support=source == SUPPORT)
+        def verify_source():
+            if plan != storage_migration.inventory(source, support=source == SUPPORT):
+                raise RuntimeError("迁移中原目录有变化，未切换数据根。")
+        verify_source()
+        marker = initialize_database(target, pg, dump, expected)
+        verify_source()
+        return marker
     target.mkdir(mode=0o700)
     for origin in data_entries(source):
         copy_entry(source, origin, target / origin.name)
@@ -280,8 +316,8 @@ def initialize_database(target, pg, dump, expected, *, socket=None, logs=None):
     logs = logs or LOGS
     url = database_url(socket=socket)
     for name in DATA_DIRS:
-        (target / name).mkdir(mode=0o700, exist_ok=True)
-    pg_root = target / "database"
+        layout.area(target, name).mkdir(mode=0o700, exist_ok=True)
+    pg_root = layout.area(target, "database")
     run(pg / "initdb", "-D", pg_root, "--auth-local=peer", "--auth-host=scram-sha-256",
         "--username", OWNER, "--no-locale", "--encoding=UTF8", stdout=subprocess.DEVNULL)
     options = shlex.join(["-h", "", "-k", str(socket), "-p", PORT])
@@ -332,9 +368,10 @@ def stage_runtime(source, stage):
     script = stage / "scripts/fairy_local.py"
     script.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / "scripts/fairy_local.py", script)
-    portable = source / "scripts/fairy_home.py"
-    if portable.is_file():
-        shutil.copy2(portable, script.parent / portable.name)
+    for name in ("fairy_home.py", "fairy_archive.py"):
+        tool = source / "scripts" / name
+        if tool.is_file():
+            shutil.copy2(tool, script.parent / name)
     if (source / "requirements.lock").is_file():
         shutil.copy2(source / "requirements.lock", stage / "requirements.lock")
     relative = Path("apps/mac-bridge/FairyMacBridge/.build/release/FairyMacBridge")
@@ -387,9 +424,30 @@ def installation_target(selection, old_root, home_root):
     return legacy
 
 
-def install(selection, *, home_root=False):
+def plan_v12(source, selection):
+    """Read-only preflight. Don't create a token, staging directory or service here."""
+    if selection.is_symlink() or not selection.is_dir():
+        raise RuntimeError("请指定已存在的独立父目录。")
+    selection = selection.resolve(strict=True)
+    target = selection / "Fairy"
+    if selection == source.parent or selection.is_relative_to(source) or source.is_relative_to(target):
+        raise RuntimeError("请使用与原数据和旧工程分开的目录。")
+    if any((d / ".git").exists() or (d / ".fairy-storage").exists()
+           for d in [selection, *selection.parents]):
+        raise RuntimeError("请勿在已有数据、Git 仓库或其子目录中迁移。")
+    if os.path.lexists(target):
+        raise RuntimeError("目标已存在，不覆盖或合并。")
+    plan = storage_migration.inventory(source, support=source == SUPPORT)
+    sizes = [x.size for x in plan.values() if stat.S_ISREG(x.mode)]
+    return {"target": str(target), "files": len(sizes), "bytes": sum(sizes),
+            "interpreter_links": sum(x.link is not None for x in plan.values())}
+
+
+def install(selection, *, home_root=False, v12=False):
     source = Path(__file__).resolve().parents[1]
     selection = selection.expanduser().absolute()
+    if selection.is_symlink():
+        raise RuntimeError("请直接选择数据目录，不使用链接。")
     volume = volume_id(selection)
     selection = selection.resolve(strict=True)
     if not selection.is_dir() or volume_id(selection) != volume:
@@ -397,7 +455,20 @@ def install(selection, *, home_root=False):
     old_config = CONFIG.read_bytes() if CONFIG.exists() else None
     binding = json.loads(old_config) if old_config else {}
     old_root = bound_root(binding) if binding else SUPPORT
-    destination = installation_target(selection, old_root, home_root)
+    modern = binding.get("layout") == 12
+    # Keep existing deployments on their chosen layout. Adopt a verified restore only
+    # on a fresh installation. Never replace the outer legacy project named Fairy.
+    found = next((p for p in (selection, selection / "Fairy")
+                  if (p / ".fairy-storage").is_file() and layout.is_v12(p)), None)
+    if found:
+        if home_root or (binding and found != old_root):
+            raise RuntimeError("目标位置已有 Fairy 数据。")
+        destination, v12 = found, True
+    elif v12 or modern:
+        destination = Path(plan_v12(old_root, selection)["target"])
+        v12 = True
+    else:
+        destination = installation_target(selection, old_root, home_root)
     selection = destination.parent
     marker_file = destination / ".fairy-storage"
     if destination.is_symlink() or marker_file.is_symlink() or (destination.exists() and not marker_file.is_file()):
@@ -426,6 +497,7 @@ def install(selection, *, home_root=False):
         saved = Path(scratch)
         prior_runtime = RUNTIME.with_name(RUNTIME.name + ".previous-" + uuid4().hex)
         activated = False
+        published = False
         try:
             for role in ("backup", "api", "worker"):
                 stop(role)
@@ -440,12 +512,19 @@ def install(selection, *, home_root=False):
                 marker = marker_file.read_text().strip()
             else:
                 staged = Path(staging) / "data"
-                marker = copy_data(old_root, staged, pg, dump, expected, home_root=destination.name == "fairy")
+                marker = copy_data(old_root, staged, pg, dump, expected,
+                                   home_root=destination.name == "fairy", v12=v12)
+                if binding and (CONFIG.read_bytes() != old_config or bound_root(binding) != old_root):
+                    raise RuntimeError("迁移中原绑定发生变化，未切换。")
+                if os.path.lexists(destination) or volume_id(selection) != volume:
+                    raise RuntimeError("迁移中目标目录或挂载发生变化，未切换。")
                 staged.rename(destination)
+                published = True
                 if expected:
                     print(f"已核对 {len(expected)} 个数据库表的记录数。", flush=True)
             atomic(CONFIG, json.dumps({
                 "data_dir": str(destination), "marker": marker, "pg_bin": str(pg), "volume_uuid": volume,
+                "layout": 12 if v12 else 1,
             }, ensure_ascii=False, indent=2).encode())
             stage = saved / "next-runtime"
             stage_runtime(source, stage)
@@ -454,7 +533,7 @@ def install(selection, *, home_root=False):
             stage.rename(RUNTIME)
             activated = True
             python = prepare_runtime(RUNTIME)
-            password_file = destination / "state/web-password.json"
+            password_file = layout.area(destination, "state") / "web-password.json"
             if not password_file.is_file():
                 run(python, "-m", "fairy.web_login", password_file,
                     env=dict(os.environ, PYTHONPATH=str(RUNTIME / "server")))
@@ -463,8 +542,20 @@ def install(selection, *, home_root=False):
             wait_for(lambda: postgres_ready(pg), "PostgreSQL")
             start("api")
             wait_for(lambda: api("/healthz")["status"] == "ok", "Fairy API")
+            if v12:
+                home = api("/v2/home/status")
+                if Path(home["directory"]) != destination:
+                    raise RuntimeError("服务没有使用新数据根。")
+                if home["same_machine"] and home["preferences"]["enabled"]:
+                    req = Request(BASE + "/v2/home/sync", method="POST", data=b"",
+                                  headers={"Authorization": "Bearer " + TOKEN.read_text().strip()})
+                    with urlopen(req, timeout=30) as response:
+                        if "counts" not in json.load(response):
+                            raise RuntimeError("新目录摘要同步失败。")
+            state_dir = layout.area(destination, "state")
+            launched = time.time()
             start("worker")
-            wait_for(lambda: api("/v2/worker/status")["status"] == "running", "Fairy worker")
+            wait_for(lambda: worker_ready(state_dir, launched), "Fairy worker")
             start("backup")
         except BaseException:
             for role in reversed(LABELS):
@@ -480,10 +571,24 @@ def install(selection, *, home_root=False):
             for role in LABELS:
                 if role in previous:
                     atomic(plist(role), previous[role][0])
-                    if previous[role][1]:
-                        start(role)
                 else:
                     plist(role).unlink(missing_ok=True)
+            if published and v12 and not destination.is_symlink() and not marker_file.is_symlink():
+                # Keep the unpublished copy private. Don't treat it as a valid
+                # restore target or overwrite any data that may have arrived.
+                if marker_file.is_file() and marker_file.read_text().strip() == marker:
+                    failed = destination.with_name(".fairy-failed-" + uuid4().hex)
+                    destination.rename(failed)
+                    print(f"已回退绑定。失败副本保留在 {failed}", file=sys.stderr)
+            failures = []
+            for role in LABELS:
+                if role in previous and previous[role][1]:
+                    try:
+                        start(role)
+                    except Exception:
+                        failures.append(role)
+            if failures:
+                raise RuntimeError("原绑定和启动配置已恢复，以下旧服务未能重启：" + ", ".join(failures))
             raise
         if prior_runtime.exists():
             shutil.rmtree(prior_runtime)
@@ -508,16 +613,16 @@ def launch_service(role, root, pg):
         "PATH": os.pathsep.join([str(pg), "/opt/homebrew/bin", "/usr/local/bin", os.defpath]),
         "LC_ALL": "C",
         "PYTHONPATH": str(RUNTIME / "server"),
-        "FAIRY_STATE_DIR": str(root / "state"),
+        "FAIRY_STATE_DIR": str(layout.area(root, "state")),
         "FAIRY_DATA_ROOT": str(root),
-        "FAIRY_FILES_ROOT": str(root / "files"),
+        "FAIRY_FILES_ROOT": str(layout.area(root, "files")),
         "FAIRY_BACKUP_DIR": str(root / "backups"),
         "FAIRY_DATABASE_URL": database_url("postgresql+psycopg"),
-        "FAIRY_WEB_PASSWORD_FILE": str(root / "state/web-password.json"),
+        "FAIRY_WEB_PASSWORD_FILE": str(layout.area(root, "state") / "web-password.json"),
         "FAIRY_WHISPER_MODEL": str(root / "models/ggml-small.bin"),
     })
     if role == "postgres":
-        cmd = [pg / "postgres", "-D", root / "database", "-h", "", "-k", SOCKET, "-p", PORT]
+        cmd = [pg / "postgres", "-D", layout.area(root, "database"), "-h", "", "-k", SOCKET, "-p", PORT]
     else:
         wait_for(lambda: postgres_ready(pg), "PostgreSQL")
         cmd = [sys.executable, "-m"]
@@ -543,12 +648,22 @@ def main():
     commands.add_parser("data-root", help="print the verified, bound data root")
     setup = commands.add_parser("install", help="install or select another data folder")
     setup.add_argument("--data-folder", type=Path, help="existing directory, omit to show macOS folder picker")
-    setup.add_argument("--home-root", action="store_true", help="place all business data in <data-folder>/fairy")
+    mode = setup.add_mutually_exclusive_group()
+    mode.add_argument("--home-root", action="store_true", help="keep the legacy flat layout")
+    mode.add_argument("--v12", action="store_true", help="在指定父目录下新建 Fairy 英文目录并切换服务")
+    commands.add_parser("state-dir", help="print the verified service state path")
+    plan = commands.add_parser("plan-v12", help="只读核对迁移目标、路径冲突和文件量")
+    plan.add_argument("--data-folder", type=Path, required=True)
     agent = commands.add_parser("run")
     agent.add_argument("role", choices=LABELS)
     args = argparser.parse_args()
-    if args.command == "data-root":
-        print(bound_root(json.loads(CONFIG.read_text())))
+    if args.command == "plan-v12":
+        source = bound_root(json.loads(CONFIG.read_text())) if CONFIG.exists() else SUPPORT
+        print(json.dumps(plan_v12(source, args.data_folder.expanduser()), ensure_ascii=False))
+        return
+    if args.command in ("data-root", "state-dir"):
+        root = bound_root(json.loads(CONFIG.read_text()))
+        print(layout.area(root, "state") if args.command == "state-dir" else root)
         return
     if args.command == "run":
         run_service(args.role)
@@ -558,11 +673,11 @@ def main():
     SOCKET.chmod(0o700)
     with (SUPPORT / ".storage-install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        install(args.data_folder or choose_folder(), home_root=args.home_root)
+        install(args.data_folder or choose_folder(), home_root=args.home_root, v12=args.v12)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, subprocess.CalledProcessError, AssertionError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, AssertionError) as error:
         sys.exit(f"Fairy: {error}")

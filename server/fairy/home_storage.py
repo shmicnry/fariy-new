@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from uuid import uuid4
 
 from sqlalchemy import select, text, union_all
 
+from . import storage_layout as layout
 from .home_spaces import FOLDERS
 from .mac_file_shares import walk
 from .persona import read_persona
@@ -21,6 +23,16 @@ from .service import Service
 from .store import Record
 
 MEDIA = {"书房": "read", "文档": "read", "音乐": "music", "视频": "video"}
+_RESOURCE_PATHS = {
+    layout.media_parts(folder, space): (folder, space)
+    for folder in MEDIA
+    for space in layout.SPACES
+}
+_VIEW_PATHS = (
+    *((name,) for name in layout.VIEWS.values()),
+    ("memory",),
+    *((layout.VIEWS["知识"], space) for space in layout.SPACES),
+)
 EXTENSIONS = {
     "read": {".txt", ".md", ".pdf", ".epub", ".rtf", ".docx"},
     "music": {".mp3", ".wav", ".flac", ".m4a", ".aac", ".aiff", ".ogg"},
@@ -357,7 +369,53 @@ def _views(db):
     return output
 
 
-def _media_kind(parts):
+def _projection_files(views, v12):
+    if not v12:
+        return {(folder,): entries for folder, entries in views.items()}
+
+    # Always write empty projections, too. After a withdrawal a previous file
+    # must not outlive the last visible record in its category or space.
+    files = {path: [] for path in _VIEW_PATHS}
+    for folder, entries in views.items():
+        for entry in entries:
+            path = (layout.VIEWS[folder],)
+            if entry["类别"] == VIEWS["home_knowledge"][1]:
+                space = entry.get("space", "life")
+                if space not in layout.SPACES:
+                    continue
+                path += (space,)
+            elif folder == "个人档案" and entry["类别"] == VIEWS["memory"][1]:
+                path = ("memory",)
+            files[path].append(entry)
+    return files
+
+
+def _ensure_path(directory, parts):
+    if not parts:
+        return
+    try:
+        os.mkdir(parts[0], 0o700, dir_fd=directory)
+    except FileExistsError:
+        pass
+    with walk(directory, parts[:1]) as child:
+        _ensure_path(child, parts[1:])
+
+
+def _legacy_shelf(folder, space):
+    return (folder,) if space == "life" else (folder, FOLDERS[space])
+
+
+def _media_kind(parts, *, v12=False):
+    if v12:
+        shelf = _RESOURCE_PATHS.get(parts[:3])
+        if not shelf or len(parts) < 4:
+            return None
+        folder, space = shelf
+        # These names at the top of life would collide with the historical
+        # identifier of a different space. Never issue such an identifier.
+        if space == "life" and parts[3] in FOLDERS.values():
+            return None
+        parts = (folder, *parts[3:])
     if not 2 <= len(parts) <= 5 or any(
         part.startswith(".") or not part.isprintable() for part in parts
     ):
@@ -374,7 +432,9 @@ def _media_kind(parts):
 
 def _sources(home, folder, space):
     """Limit both visited entries and depth, including trees of unsupported files."""
-    pending = [(folder,)] if space == "life" else [(folder, FOLDERS[space])]
+    shelf = home.shelf(folder, space)
+    pending = [shelf]
+    max_depth = len(shelf) + 4 if home.v12 else 5
     budget = 1024
     while pending and budget:
         prefix = pending.pop()
@@ -384,17 +444,17 @@ def _sources(home, folder, space):
                     budget -= 1
                     if item.name.startswith(".") or not item.name.isprintable():
                         continue
-                    if len(prefix) == 1 and item.name in FOLDERS.values():
+                    if space == "life" and prefix == shelf and item.name in FOLDERS.values():
                         continue
                     parts = (*prefix, item.name)
                     info = item.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode) and len(parts) < 5:
+                    if stat.S_ISDIR(info.st_mode) and len(parts) < max_depth:
                         pending.append(parts)
                     elif (
                         stat.S_ISREG(info.st_mode)
                         and info.st_nlink == 1
                         and info.st_size
-                        and _media_kind(parts)
+                        and _media_kind(parts, v12=home.v12)
                     ):
                         yield {
                             "kind": MEDIA[folder],
@@ -410,8 +470,23 @@ class FairyHome:
     def __init__(self, state_dir=None):
         configured = os.getenv("FAIRY_DATA_ROOT")
         self.data_root = Path(configured or state_dir or os.getenv("FAIRY_STATE_DIR", "var")).absolute()
-        self.root = self.data_root if self.data_root.name == "fairy" else self.data_root / "fairy"
+        self.v12 = layout.is_v12(self.data_root)
+        flat = self.v12 or self.data_root.name == "fairy"
+        self.root = self.data_root if flat else self.data_root / "fairy"
         self.bound = bool(configured)
+
+    def shelf(self, folder, space):
+        if self.v12:
+            return layout.media_parts(folder, space)
+        return _legacy_shelf(folder, space)
+
+    def source_key(self, path):
+        """Preserve v1 bookmark, preference and withdrawal keys across a relocation."""
+        parts = Path(path).relative_to(self.root).parts
+        if self.v12:
+            folder, space = _RESOURCE_PATHS[parts[:3]]
+            parts = (*_legacy_shelf(folder, space), *parts[3:])
+        return hashlib.sha256("/".join(parts).encode()).hexdigest()
 
     def _folder(self, parts=()):
         return walk(self.data_root, self.root.relative_to(self.data_root).parts + tuple(parts))
@@ -427,28 +502,33 @@ class FairyHome:
                     pass
             with walk(data, self.root.relative_to(self.data_root).parts) as root:
                 fcntl.flock(root, fcntl.LOCK_EX)
-                for folder in (*MEDIA, *CATEGORIES):
-                    try:
-                        os.mkdir(folder, 0o700, dir_fd=root)
-                    except FileExistsError:
-                        with walk(root, (folder,)):
-                            pass
-                _write(root, "使用说明.txt", GUIDE)
+                if self.v12:
+                    for parts in (*_RESOURCE_PATHS, *_VIEW_PATHS):
+                        _ensure_path(root, parts)
+                else:
+                    for folder in (*MEDIA, *CATEGORIES):
+                        _ensure_path(root, (folder,))
+                    _write(root, "使用说明.txt", GUIDE)
         return self.root
 
     def sync(self, db):
-        self.ensure()
+        error = None
+        try:
+            self.ensure()
+        except OSError as exc:
+            # Reopen each projection under the pinned root even if a sibling
+            # directory is unavailable. Withdrawals must reach unaffected files.
+            error = exc
         with self._folder() as root:
             fcntl.flock(root, fcntl.LOCK_EX)
             views = _views(db)
-            error = None
-            for folder, entries in views.items():
+            for parts, entries in _projection_files(views, self.v12).items():
                 try:
-                    with walk(root, (folder,)) as directory:
+                    with walk(root, parts) as directory:
                         document = {"生成者": "Fairy 自动更新", "记录": entries}
                         _write(
                             directory,
-                            "当前记录.json",
+                            "current.json" if self.v12 else "当前记录.json",
                             json.dumps(document, ensure_ascii=False, indent=2) + "\n",
                         )
                 except OSError as exc:
@@ -488,14 +568,10 @@ class FairyHome:
             raise ValueError("home_source_too_large")
         try:
             self.ensure()
-            parts = (folder,)
-            if space != "life":
-                with self._folder(parts) as parent:
-                    try:
-                        os.mkdir(FOLDERS[space], 0o700, dir_fd=parent)
-                    except FileExistsError:
-                        pass
-                parts += (FOLDERS[space],)
+            parts = self.shelf(folder, space)
+            if not self.v12 and space != "life":
+                with self._folder() as root:
+                    _ensure_path(root, parts)
             with self._folder(parts) as directory, _staged(directory, data) as (temporary, original):
                 linked = False
 
@@ -550,7 +626,7 @@ class FairyHome:
         """Reopen beneath a pinned folder even if discovery happened much earlier."""
         try:
             parts = Path(path).relative_to(self.root).parts
-            if not _media_kind(parts):
+            if not _media_kind(parts, v12=self.v12):
                 raise ValueError
             with self._folder(parts[:-1]) as directory:
                 fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)

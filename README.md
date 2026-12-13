@@ -130,9 +130,9 @@ export FAIRY_ALLOWED_HOSTS='你的精确HTTPS主机名'
 /opt/homebrew/bin/python3.12 scripts/fairy_local.py install --data-folder /Volumes/FastStorage/Fairy
 ```
 
-安装器需要 Homebrew Python 3.12 和 PostgreSQL 16。示例的实际数据根为 `/Volumes/FastStorage/Fairy/fairy-data-v1`。运行 `python3 scripts/fairy_local.py data-root` 可核对当前绑定。代码、虚拟环境、数据库套接字、服务日志及 API 管理凭据使用本机目录。
+安装器需要 Homebrew Python 3.12 和 PostgreSQL 16。这个兼容旧布局的示例使用 `/Volumes/FastStorage/Fairy/fairy-data-v1`。运行 `python3 scripts/fairy_local.py data-root` 可核对当前绑定。代码、虚拟环境、数据库套接字、服务日志及 API 管理凭据使用本机目录。
 
-数据库、状态、身份形象与音色、语音模型、文件中心、传输文件及备份分别存放在数据根的 `database`、`state`、`identity`、`models`、`files`、`transfers`、`backups`。Ollama 的权重位置由运行 `ollama serve` 的进程决定。如果使用专用 Ollama 服务，可在该服务启动配置中将 `OLLAMA_MODELS` 指向数据根的 `models/ollama`。既有权重需在停写、复制并校验后切换。共享 Ollama 实例应先确认其他调用方的模型需求。
+V1 布局中，数据库、状态、身份形象与音色、语音模型、文件中心、传输文件及备份分别存放在数据根的 `database`、`state`、`identity`、`models`、`files`、`transfers`、`backups`。Ollama 的权重位置由运行 `ollama serve` 的进程决定。如果使用专用 Ollama 服务，可在该服务启动配置中将 `OLLAMA_MODELS` 指向数据根的 `models/ollama`。既有权重需在停写、复制并校验后切换。共享 Ollama 实例应先确认其他调用方的模型需求。
 
 本机所有者对话从数据根的 `identity/persona.yaml` 读取已确认的人设（`status: confirmed`）。维护这个文件即可更新说话方式；读取器识别原版的单行身份字段、性格种子、语气和简单列表。旧版资料位于所选目录的 `orchestrator/identity`。旧后端还通过 `orchestrator/code/persona_profile.py` 定义了气质、音乐喜好、闲聊和工作风格。已核实的四项文本可保存在数据根的 `identity/dialogue-profile.json`，随主档一起读取。首次沿用旧设定时，应核对并保全原件。人格资料仅供本机模型使用。已确认的个人偏好和经历由 PostgreSQL 保存，涉及 Fairy 本人时按记忆主体区分。
 
@@ -141,6 +141,36 @@ export FAIRY_ALLOWED_HOSTS='你的精确HTTPS主机名'
 每日 `backups/fairy-*.dump` 和恢复演练覆盖 PostgreSQL 数据。完整的文件级备份还应包含数据根的其他业务目录，特别是 `files`、`transfers`、`identity`、`state` 和 `models`。
 
 安装完成后访问 `http://127.0.0.1:8010/`。首次安装在服务终端中设置密码，浏览器和原生客户端都使用此密码连接。浏览器刷新保留会话，原生客户端将密码存入钥匙串。「设备与连接」显示当前数据目录。服务只监听本机。受信的旧设备与命令行自动化仍可走兼容 API，网页和原生客户端都使用密码。浏览器验收脚本使用环境变量 `FAIRY_PASSWORD`。
+
+### V12 存储迁移
+
+旧数据盘仍按原绑定启动。选择 V12 时，指定一个独立的现有父目录，目标为该目录下新的 `Fairy`。不要把目标放进原工程、数据库目录或 Git 仓库。保留旧工程及原数据盘，先做独立备份，再在空闲时段执行迁移。以下示例假定已准备好父目录。
+
+```sh
+python3 scripts/fairy_local.py plan-v12 --data-folder "/Volumes/FastStorage/Fairy-V12"
+python3 scripts/fairy_local.py install --v12 --data-folder "/Volumes/FastStorage/Fairy-V12"
+python3 scripts/fairy_local.py data-root
+python3 scripts/fairy_local.py state-dir
+```
+
+第一行只读核对源文件、目录冲突和目标。文件量不含运行中的数据库。第二行会停服，在暂存目录复制文件、校验 SHA-256、导出并恢复 PostgreSQL，核对各表数量、源文件清单与原盘标识后切换。请暂停外部应用对旧目录的写入。若服务启动失败，安装器尝试还原旧绑定、运行副本和启动项，把已发布的失败副本隔离在同级 `.fairy-failed-*`。如某个旧服务也启动失败，终端会列出相应服务。成功切换后旧数据不会同步更新，回退前需先保护新增内容。
+
+| V12 位置 | 用途 |
+| --- | --- |
+| `manifest.json`、`README.md`、`.fairy-storage` | 版本、中文说明和绑定标记，请保留 |
+| `storage/database`、`storage/state`、`storage/files` | 数据库、运行状态和文件中心 |
+| `identity`、`models`、`integrations` | 人设原件、头像音色、模型和本机集成 |
+| `resources/{library,documents,music,videos}/{life,work,research}` | 依次为书房、文档、音乐、视频，每类按生活、工作和研究分区 |
+| `knowledge/{life,work,research}` | 各空间知识摘要。课程等非空间摘要另存于 `knowledge/current.json` |
+| `profile`、`memory`、`interests`、`experiences` | 档案、可展示的已确认记忆、兴趣和经历 |
+| `settings`、`skills`、`learning`、`requests` | 设置、技能、学习成果和求助 |
+| `transfers`、`workspace`、`backups` | 传输文件、工作区和本机备份 |
+
+界面保留中文。资料可使用中文文件名。系统迁移保留旧的资源编号，不要自行改空间名或整体拖动分类。在 `life` 下不要再建旧的「工作空间」「研究空间」一级目录，这两个名称会被跳过。请通过管理台修改知识与设置，自动生成的 `current.json` 仅用于查看，完整记录保存在数据库。
+
+**跨机备份**　使用服务的 Python 运行 `scripts/fairy_home.py export <新备份目录>`，离线保存返回的 SHA-256。用 `verify <备份目录> --sha256 <摘要>` 校验，用 `restore <备份目录> <空的父目录> --sha256 <摘要>` 恢复到未绑定的新目录。V12 包为格式 2，旧版包继续用格式 1。恢复过程不会切换服务。备份之后若发生撤回，请结合 `export-revocations` 的撤回清单及摘要恢复。跨机包包含数据库和可迁移资料，排除本机状态目录、隐藏项、外部集成及 MLX 虚拟环境。换机需重新配置本机密钥和运行环境。备份未加密，请妥善保管。
+
+**旧工程归档**　`python3 scripts/fairy_archive.py <旧工程目录>` 默认只读盘点。显式增加 `--archive` 才会复制到同级 `Fairy-Archive/<版本>/legacy`，再用 `python3 scripts/fairy_archive.py <版本目录> --verify <摘要>` 复核。只复制清单允许的历史代码、文档和媒体。跳过 .git、运行数据和可识别的凭据等，保留原件，不执行脚本。清单中的 `in_v1` 仅表示指定范围内的内容摘要相同。归档未加密，筛选不保证覆盖所有私人信息，不能用归档结果决定删除原件。
 
 ## 开发部署的独立 API 和学习 worker
 
@@ -254,7 +284,7 @@ docs/implementation/ v4.3 方案、P1 最新交付与运行证据
 
 移动端沿用现有的登录、会话 Cookie、设备吊销与本地模型设置。安装新版 API 并重启后，数据库会在事务中为既有对话建立可检索的消息索引。升级前请使用项目的备份流程。新版原生客户端访问 `/v2`；同一 REST API 也挂载在 `/api/v1`。
 
-- 文件中心默认开放 `$FAIRY_DATA_ROOT/files`，未设置数据目录时使用状态目录下的 `files`。可用 `FAIRY_FILES_ROOT` 指向专门授权的目录。上传、预览和下载使用同一文件路径，支持 HTTP Range。
+- 文件中心默认开放 `$FAIRY_DATA_ROOT/files`（V12 为 `$FAIRY_DATA_ROOT/storage/files`），未设置数据目录时使用状态目录下的 `files`。可用 `FAIRY_FILES_ROOT` 指向专门授权的目录。上传、预览和下载使用同一文件路径，支持 HTTP Range。
 - 主人在 iPhone 的「文件 → 选择目录 → 选择 Mac 文件夹」中，可以从后台 Mac 的个人文件夹或已挂载磁盘逐层进入目标目录，点「使用这个文件夹」后即可预览、下载和上传。选择记录存放在默认共享目录内。更换目录后，原先的额外共享路径失效，Fairy 默认共享目录仍可使用。Mac 对所选目录的读写权限同样适用于手机。
 - 会话列表、搜索和逐页回放位于 `/v2/sessions`。旧客户端的对话仍可在「历史对话」查看。发送文档或图片时，支持的文档摘录或图片数据随请求交给已配置的本地模型。图片理解依赖支持视觉输入的模型。
 - `/v2/notifications` 返回后台任务异常、待确认操作与到期提醒，`/v2/health` 返回主机资源及工作进程状态。两者均需登录。

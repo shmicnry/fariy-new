@@ -14,6 +14,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import storage_layout
 from .store import Store, now
 from .service import Service
 from .autonomy import AutonomyService
@@ -581,7 +582,7 @@ def main():
     parser.add_argument("--interval", type=float, default=2.0)
     parser.add_argument("--state-dir")
     args = parser.parse_args()
-    state_dir = args.state_dir or os.getenv("FAIRY_STATE_DIR", "var")
+    state_dir = args.state_dir or str(storage_layout.state_dir())
     if args.status:
         status = read_status(state_dir, include_home=True)
         if status is None:

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from . import storage_layout
 from .service import Service, fail
 
 
@@ -388,7 +389,7 @@ class ModelSettings:
         self.db = db
         self.service = Service(db)
         self.vault = CredentialVault(
-            secrets_dir or Path(os.getenv("FAIRY_STATE_DIR", "var")) / "credentials"
+            secrets_dir or storage_layout.state_dir() / "credentials"
         )
         with db.tx() as s:
             if not self.service.rows(s, "model_config"):

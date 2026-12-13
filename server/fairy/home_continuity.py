@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -11,7 +10,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 
-from . import home_tasks
+from . import home_tasks, storage_layout
 from .home import check_enabled
 from .home_routes import private
 from .home_spaces import Space, policy
@@ -313,7 +312,7 @@ def continuity_routes(home, owner, state_dir=None):
     router = APIRouter(
         prefix="/home/continuity", dependencies=[Depends(owner), Depends(private)]
     )
-    directory = state_dir or os.getenv("FAIRY_STATE_DIR", "var")
+    directory = state_dir or str(storage_layout.state_dir())
 
     @router.get("")
     def read(space: Space = "life", offset: int = Query(0, ge=0)):
