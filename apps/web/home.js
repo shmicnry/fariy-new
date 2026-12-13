@@ -216,7 +216,7 @@ export async function homePanel(ui, config) {
                 ui.showToast('请指定一个已授权应用。');
                 return false;
             }
-            await run({activity: activity.value, action: command.value, application: application.value,
+            return run({activity: activity.value, action: command.value, application: application.value,
                 control: command.value === 'click' ? key.value : ''});
         }));
     }
@@ -312,6 +312,7 @@ export async function homePanel(ui, config) {
         row.append(bar(el('span', item.title + ' · 第 ' + item.version + ' 版'), original(item.id),
             confirmButton('撤回', '撤回这份知识', '将移除检索结果和关联引用。保留原文件、版本号和既有备份。',
                 () => update(path('knowledge/' + item.id), 'DELETE'))), sharing(item.id));
+        if (item.coverage) row.append(note(item.coverage));
         library.append(row);
     }
     const shelf = section('书房与影音 · ' + state.sources.length + ' 份');

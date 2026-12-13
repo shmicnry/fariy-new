@@ -9,11 +9,14 @@ import unicodedata
 from collections import Counter
 from math import log
 from pathlib import Path
+from typing import NamedTuple
 
 from sqlalchemy import delete, select, text
 
 from .document_extract import MAX_TEXT, extract
+from .home_compare import copy_sha256, non_assertion
 from .home_spaces import require_tool
+from .link_fetch import request_url
 from .service import fail
 from .store import Record, view
 
@@ -60,9 +63,38 @@ def extract_source(storage, source):
     return info
 
 
+def limited_media(kind, partial):
+    """Even a successful video extraction samples frames, not the entire timeline."""
+    return kind == "video" or (kind == "music" and partial is not False)
+
+
+def coverage_hint(kind, partial):
+    if kind not in ("music", "video"):
+        return ""
+    method = "视频画面抽样与可用语音" if kind == "video" else "语音转写"
+    if type(partial) is not bool:
+        return method + " · 旧记录识别范围未知"
+    return method + (" · 仅部分识别" if partial else "")
+
+
+def coverage_location(location, kind, partial):
+    """Annotate old citations at read time without changing the indexed location."""
+    hint = coverage_hint(kind, partial)
+    if not hint:
+        return location
+    for state in (None, True, False):
+        prefix = coverage_hint(kind, state) + " · "
+        if location.startswith(prefix):
+            location = location[len(prefix):]
+            break
+    return f"{hint} · {location}"
+
+
 def summary(row):
     data = view(row)
     result = {k: data[k] for k in ("id", "title", "version", "sha256", "created_at", "status")}
+    if hint := coverage_hint(data.get("source_type"), data.get("partial")):
+        result["coverage"] = hint
     return {**result, "space": data.get("space", "life")}
 
 
@@ -86,14 +118,21 @@ def catalog(s, space="life"):
         text("""
         SELECT id, created_at, status, payload::jsonb->>'title' AS title,
                CAST(payload::jsonb->>'version' AS int) AS version,
-               payload::jsonb->>'sha256' AS sha256
+               payload::jsonb->>'sha256' AS sha256,
+               payload::jsonb->>'source_type' AS source_type, payload::jsonb->'partial' AS partial
         FROM records WHERE scope='owner' AND kind='home_knowledge' AND status='active'
           AND COALESCE(payload::jsonb->>'space', 'life') = :space
         ORDER BY created_at DESC, id DESC LIMIT 100
     """),
         {"space": space},
     ).mappings()
-    return [dict(r, space=space) for r in rows]
+    items = []
+    for row in rows:
+        item = dict(row, space=space)
+        if hint := coverage_hint(item.pop("source_type"), item.pop("partial")):
+            item["coverage"] = hint
+        items.append(item)
+    return items
 
 
 def revoke(s, row):
@@ -141,6 +180,14 @@ def revoke(s, row):
 
     retained = json.loads(row.payload)
     dirty(s, retained.get("space", "life"))
+    # Older records hashed the URL as typed. Retain only the request fingerprint
+    # once the spelling itself is erased, so future aliases see this tombstone.
+    url = retained.get("url")
+    if url and retained.get("source_key") == web_key(url):
+        try:
+            retained["source_key"] = web_key(request_url(url))
+        except ValueError:
+            pass  # A malformed historical URL must never prevent withdrawal.
     row.payload = json.dumps(
         {key: retained[key] for key in ("source_key", "version", "sha256", "space") if key in retained}
     )
@@ -155,6 +202,83 @@ def revoke(s, row):
     )
 
 
+def _latest_source(space, source_key):
+    # Include tombstones, even for an explicit re-import. Version order survives
+    # identical timestamps and clock changes between requests.
+    return (
+        select(Record)
+        .where(
+            Record.kind == "home_knowledge",
+            Record.scope == "owner",
+            text("COALESCE(payload::jsonb->>'space', 'life') = :space").bindparams(space=space),
+            text("payload::jsonb->>'source_key' = :key").bindparams(key=source_key),
+        )
+        .order_by(
+            text("CAST(payload::jsonb->>'version' AS integer) DESC"),
+            Record.created_at.desc(),
+            Record.id.desc(),
+        )
+        .limit(1)
+    )
+
+
+def source_revision(s, space, source_key):
+    """Capture identity and withdrawal state without loading the previous document."""
+    return s.execute(
+        _latest_source(space, source_key).with_only_columns(
+            Record.id, Record.revision, Record.status
+        )
+    ).one_or_none()
+
+
+def web_key(url):
+    return "web:" + hashlib.sha256(url.encode()).hexdigest()
+
+
+class ArticleRevision(NamedTuple):
+    highest_version: int
+    revisions: tuple[tuple[str, int, str], ...]
+
+    @property
+    def status(self):
+        return self.revisions[0][2] if self.revisions else None
+
+
+def article_revision(s, space, url):
+    """Track all active aliases, including pre-upgrade keys without loading their text."""
+    canonical = request_url(url)
+    key = web_key(canonical)
+    raw = web_key(url)
+    rows = s.execute(
+        text("""
+        SELECT id, revision, status,
+               payload::jsonb->>'url' AS url, (payload::jsonb->>'version')::integer AS version
+        FROM records
+        WHERE scope='owner' AND kind='home_knowledge'
+          AND COALESCE(payload::jsonb->>'space','life')=:space
+          AND ((status='revoked' AND payload::jsonb->>'source_key' IN (:key, :raw))
+               OR (status='active' AND payload::jsonb->>'source_type'='article'
+                   AND payload::jsonb->>'source_key' LIKE 'web:%'))
+        ORDER BY (status='active') DESC, version DESC, created_at DESC, id DESC
+        """),
+        {"space": space, "key": key, "raw": raw},
+    )
+    highest = 0
+    revisions = []
+    for row in rows:
+        if row.status == "active":
+            # Collectors may use a coarser key. Only the actual request can
+            # establish that two live articles belong to the same version chain.
+            try:
+                if not row.url or request_url(row.url) != canonical:
+                    continue
+            except ValueError:
+                continue
+        highest = max(highest, row.version)
+        revisions.append((row.id, row.revision, row.status))
+    return ArticleRevision(highest, tuple(revisions))
+
+
 def put(
     db,
     s,
@@ -162,8 +286,10 @@ def put(
     content,
     *,
     source_key="",
+    previous_article: ArticleRevision | None = None,
     segments=None,
     kind="note",
+    partial=None,
     restore=False,
     url=None,
     space="life",
@@ -175,27 +301,35 @@ def put(
         fail(422, "invalid_knowledge")
     identity = source_key or "note:" + unicodedata.normalize("NFKC", title).casefold()
     sha = hashlib.sha256(content.encode()).hexdigest()
-    previous = s.scalar(
-        select(Record)
-        .where(
-            Record.kind == "home_knowledge",
-            Record.scope == "owner",
-        )
-        .where(text("COALESCE(payload::jsonb->>'space', 'life') = :space").bindparams(space=space))
-        .where(text("payload::jsonb ->> 'source_key' = :source_key").bindparams(source_key=identity))
-        .order_by(Record.created_at.desc())
-        .limit(1)
-    )
+    coverage = coverage_hint(kind, partial)
+    # The article import route rechecks aliases in this same owner transaction.
+    if previous_article is None:
+        previous = s.scalar(_latest_source(space, identity))
+    else:
+        # The first row is the preferred live version (or the latest tombstone).
+        # Retire every other live spelling even when the content is unchanged.
+        previous = None
+        for rid, _, status in previous_article.revisions:
+            if previous is None:
+                previous = s.get(Record, rid)
+            elif status == "active":
+                revoke(s, s.get(Record, rid))
     version = 1
     if previous:
         last = view(previous)
         if previous.status == "active":
-            if last["sha256"] == sha:
+            # Equal words can describe a different time range or a different extraction.
+            same_evidence = not coverage or (
+                kind == last.get("source_type")
+                and partial == last.get("partial")
+                and (segments or []) == last.get("locations", [])
+            )
+            if last["sha256"] == sha and same_evidence:
                 return summary(previous)
             revoke(s, previous)
         elif not restore:
             fail(409, "source_revoked")
-        version = last["version"] + 1
+        version = (previous_article.highest_version if previous_article else last["version"]) + 1
     row = db.add(
         s,
         "owner",
@@ -206,10 +340,12 @@ def put(
             "source_key": identity,
             "version": version,
             "sha256": sha,
+            "copy_sha256": copy_sha256(content),
             "text": content,
             "source_type": kind,
             "url": url,
             "locations": segments or [],
+            **({"partial": partial} if coverage else {}),
         },
     )
     for index, (location, quote) in enumerate(passages(content, segments)):
@@ -220,7 +356,7 @@ def put(
             "home_passage",
             {
                 "source": row.id,
-                "location": location,
+                "location": f"{coverage} · {location}" if coverage else location,
                 "quote": quote,
                 "terms": keywords,
             },
@@ -251,17 +387,70 @@ def evidence_constraints(query):
     return required
 
 
-def search(s, query, limit=5, *, space="life", shared=()):
+_ATTRIBUTE_FORMS = (
+    ("领取上限", "领用上限", "限领", "最多领取", "最多领用"),
+    ("最高温度", "最高温", "峰值温度", "温度峰值"),
+    ("最低温度", "最低温", "温度谷值"),
+)
+
+
+def _attribute_variant(query):
+    """Expand only an explicit attribute, while retaining subject and modifier."""
+    match = re.fullmatch(
+        r"(?:请问|关于)?([^，,。！？?的]{2,30}?)(?:现行|当前|目前)?的"
+        r"([^，,。！？?的]{2,18}?)(?:是多少|是什么|有多少|为多少)?[？?。]*",
+        unicodedata.normalize("NFKC", query).strip(),
+    )
+    if match:
+        for forms in _ATTRIBUTE_FORMS:
+            for form in forms:
+                if match[2].endswith(form):
+                    return match[1], match[2][:-len(form)], forms
+    return None
+
+
+def covers_subject(subject, title, quote):
+    """A title may name the parent, but both halves must cover the entire subject."""
+    subject, title, quote = (
+        unicodedata.normalize("NFKC", value).casefold() for value in (subject, title, quote)
+    )
+    if subject in title or subject in quote:
+        return True
+    return any(
+        subject[:cut].removesuffix("的") in title and subject[cut:] in quote
+        for cut in range(2, len(subject) - 1)
+    )
+
+
+def _supports_variant(variant, title, quote):
+    subject, modifier, forms = variant
+    for sentence in re.split(r"(?<=[。！？!?；;])|\n", quote):
+        if non_assertion(sentence) or re.search(r"未通过|未获批|已否决|已作废", sentence):
+            continue
+        if not covers_subject(subject, title, sentence):
+            continue
+        if modifier and modifier not in sentence and modifier not in title:
+            continue
+        if any(form in sentence for form in forms):
+            return True
+    return False
+
+
+def search(s, query, limit=5, *, space="life", shared=(), indexed_locations=False):
     """Rank across all active sources, then return only short attributable quotations."""
     require_tool(s, space, "search")
     keys = list(dict.fromkeys(terms(query)))[:48]
     required = evidence_constraints(query)
     if required is None or not keys:
         return []
+    variant = _attribute_variant(query)
+    if variant:
+        keys = list(dict.fromkeys([*keys, *terms(" ".join(variant[2]))]))[:48]
     rows = (
         s.execute(
             text("""
         SELECT k.id, k.revision, k.payload::jsonb->>'title' AS title,
+               k.payload::jsonb->>'source_type' AS source_type, k.payload::jsonb->'partial' AS partial,
                k.payload::jsonb->>'version' AS version, p.payload::jsonb AS part
         FROM records p JOIN records k ON k.id=p.payload::jsonb->>'source'
         WHERE p.scope='owner' AND p.kind='home_passage' AND p.status='active'
@@ -281,14 +470,16 @@ def search(s, query, limit=5, *, space="life", shared=()):
         .mappings()
         .all()
     )
-    rows = [
-        r
-        for r in rows
-        if all(
-            len(group.intersection(r["part"]["terms"])) >= max(1, (len(group) + 1) // 2)
+
+    def supported(row):
+        if variant:
+            return _supports_variant(variant, row["title"], row["part"]["quote"])
+        return all(
+            len(group.intersection(row["part"]["terms"])) >= max(1, (len(group) + 1) // 2)
             for group in required
         )
-    ]
+
+    rows = [row for row in rows if supported(row)]
     freq = Counter(w for row in rows for w in row["part"]["terms"])
 
     def score(row):
@@ -310,7 +501,9 @@ def search(s, query, limit=5, *, space="life", shared=()):
                 "revision": r["revision"],
                 "title": r["title"],
                 "version": int(r["version"]),
-                "location": part["location"],
+                "location": part["location"] if indexed_locations else coverage_location(
+                    part["location"], r["source_type"], r["partial"]
+                ),
                 "quote": part["quote"],
             }
         )

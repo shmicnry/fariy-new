@@ -275,6 +275,7 @@ def _commit(home, rid, revision, key, kind, title, result, url, task):
             result["text"],
             source_key=key,
             segments=result["segments"],
+            partial=result.get("partial"),
             kind="article" if url else kind,
             url=url,
         )

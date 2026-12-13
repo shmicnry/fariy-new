@@ -67,12 +67,12 @@ def test_deleted_evidence_cascades(app, client):
     svc = app.state.service
     t = svc.start_turn("我喜欢喝茶", "t")
     svc.cancel(t["id"])
-    m = post(
+    post(
         client,
         "memories",
         {"text": "我喜欢喝茶", "source_ids": [t["evidence_id"]]},
         "m",
-    ).json()
+    ).raise_for_status()
     assert client.get("/v2/memories?q=喝茶").json()["results"]
     assert (
         post(

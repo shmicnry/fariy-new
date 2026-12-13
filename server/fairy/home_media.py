@@ -18,7 +18,7 @@ from . import home_library, home_methods
 from .home import PlaybackFocusError, PlaybackStage, check_enabled
 from .home_desktop import HomeDesktop, desktop_idle
 from .home_policy import resources
-from .home_spaces import policy, require_tool
+from .home_spaces import policy
 from .service import fail
 from .store import Record, view
 
@@ -47,7 +47,8 @@ def _library_state(s, keys):
         FROM records WHERE scope='owner' AND kind='home_knowledge'
           AND COALESCE(payload::jsonb->>'space', 'life')='life'
           AND payload::jsonb->>'source_key'=ANY(CAST(:keys AS text[]))
-        ORDER BY payload::jsonb->>'source_key', created_at DESC, id DESC
+        ORDER BY payload::jsonb->>'source_key', (payload::jsonb->>'version')::integer DESC,
+                 created_at DESC, id DESC
     """),
         {"keys": list(keys)},
     )
@@ -112,8 +113,12 @@ def _choose(home, request, history):
 
 def _read(home, source, key):
     with home.db.sessions() as s:
-        require_tool(s, "life", "import")
-        goal = policy(s, "life")["goal"]
+        space = policy(s, "life")
+        if "import" not in space["tools"]:
+            fail(403, "space_tool_disabled")
+        initial = home_library.source_revision(s, "life", key)
+        if initial and initial.status == "revoked":
+            fail(409, "source_revoked")
         previous = s.scalar(
             select(Record)
             .where(
@@ -143,12 +148,12 @@ def _read(home, source, key):
         if boundary != -1:
             end = boundary + 1
     # Persist only the offsets into the active version. An owner can withdraw the source.
-    sentence = home_methods.digest(content[start:end], goal)
+    sentence = home_methods.digest(content[start:end], space["goal"])
     offset = content.find(sentence, start, end)
     return {
         "source": key,
         "verification": "text_extracted",
-        "_book": (source, result),
+        "_book": (source, result, initial, space["revision"]),
         "media": {
             "state": "reading",
             "version": fingerprint,
@@ -327,11 +332,13 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
         live()
         return _snapshot(tree, bundle, path, title_unique)
 
-    def unverified():
+    input_receipt = "none"
+
+    def unverified(reason):
         return dict(
             receipt,
             verification="playback_unverified",
-            media={"state": "unverified"},
+            media={"state": "unverified", "reason": reason, "input_receipt": input_receipt},
             summary=f"{app} 已切到前台，未核实所选文件的播放进度。",
         )
 
@@ -341,7 +348,7 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
             sleep(0.8)
         before = observe(PlaybackStage.INITIAL_OBSERVE)
         if not before:
-            return unverified()
+            return unverified("snapshot_unavailable")
         state = before[1]
         # Never toggle a player which may already have started automatically.
         if state == "toggle":
@@ -353,23 +360,28 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
                 return _progress(receipt, before, after, monotonic() - began, unverified)
         if state == "paused":
             sleep(0.3)
-            if observe(PlaybackStage.PRE_PLAY_OBSERVE) != before:
-                return unverified()
+            after = observe(PlaybackStage.PRE_PLAY_OBSERVE)
+            if after != before:
+                return unverified("evidence_changed" if after else "snapshot_unavailable")
         if state in ("paused", "toggle"):
             live(before_input=True)
             if bundle == _QUICKTIME and native_play:
                 perform("play_file", PlaybackStage.PLAY_FILE, path=str(path), expected_pid=before[0])
+                input_receipt = "button_pressed"
             elif state == "toggle":
-                return unverified()
+                return unverified("control_unavailable")
             else:
                 desktop.perform(kind, "play_pause", application=app)
+                input_receipt = "input_posted_effect_unverified"
         began = monotonic()
         sleep(1.2)
         after = observe(PlaybackStage.POST_PLAY_OBSERVE)
         elapsed = monotonic() - began
     except HTTPException as exc:
+        if exc.detail == "player_path_control_unavailable":
+            return unverified("control_unavailable")
         if exc.detail in ("mac_ax_tree_failed", "mac_ax_tree_invalid_output"):
-            return unverified()
+            return unverified("snapshot_unavailable")
         raise
     return _progress(receipt, before, after, elapsed, unverified)
 
@@ -377,17 +389,17 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
 def _progress(receipt, before, after, elapsed, unverified):
     pid, state, start, duration = before
     expected = "toggle" if state == "toggle" else "playing"
-    if (
-        not after
-        or after[:2] != (pid, expected)
-        or start is None
-        or after[2] is None
-        or duration != after[3]
-    ):
-        return unverified()
+    if not after:
+        return unverified("snapshot_unavailable")
+    if after[:2] != (pid, expected) or duration != after[3]:
+        return unverified("evidence_changed")
+    if start is None or after[2] is None:
+        return unverified("clock_missing")
     end = after[2]
+    if end == start:
+        return unverified("clock_stalled")
     if not 0.1 <= end - start <= max(1.5, elapsed * 1.5 + 1):
-        return unverified()
+        return unverified("clock_jump")
     app = receipt["application"]
     return dict(
         receipt,
@@ -476,6 +488,16 @@ def _review(s, row, can_quote):
         "summary": activity["summary"],
         "at": row.created_at,
     }
+    if (
+        activity.get("verification") == "playback_unverified"
+        and media["state"] == "unverified"
+        and media.get("reason") in (
+            "snapshot_unavailable", "evidence_changed", "clock_missing",
+            "clock_stalled", "clock_jump", "control_unavailable",
+        )
+        and media.get("input_receipt") in ("none", "button_pressed", "input_posted_effect_unverified")
+    ):
+        item.update(reason=media["reason"], input_receipt=media["input_receipt"])
     if can_quote and media["state"] == "reading" and activity.get("source_ids"):
         source = home_library.require_source(s, activity["source_ids"][0], "life")
         data = view(source)

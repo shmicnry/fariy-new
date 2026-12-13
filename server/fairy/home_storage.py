@@ -67,6 +67,7 @@ VIEWS = {
     "home_study": ("设置", "研读方向", "space topic enabled collect last_at"),
     "home_recall": ("学习成果", "回忆练习", "space attempts correct streak due"),
     "home_life_goal": ("经历", "生活目标", "space activity target_days"),
+    "home_goal_decision": ("设置", "生活目标建议暂停至", "activity until"),
     "home_knowledge": ("知识", "本地学习", "space title source_type version text"),
     "home_learning": ("学习成果", "自主研读", "space title summary verified checks"),
     "home_recipe": ("技能", "已验证方法", "space title method checks uses"),
@@ -226,6 +227,8 @@ def _view_rows(session):
 
 
 def _views(db):
+    from .home_library import coverage_hint, limited_media
+
     output = {category: [] for category in CATEGORIES}
     profile = read_persona()
     if profile:
@@ -283,6 +286,24 @@ def _views(db):
             entry = {
                 key: _display(values[key]) for key in fields.split() if values.get(key) is not None
             }
+            if row.kind in ("home_knowledge", "home_learning", "home_recipe"):
+                original = values
+                if row.kind != "home_knowledge":
+                    # Use the same live source already loaded for withdrawal checks.
+                    refs = values.get("source_ids")
+                    if not refs or known[refs[0]].kind != "home_knowledge":
+                        continue
+                    original = json.loads(known[refs[0]].payload)
+                    if original.get("space", "life") != values.get("space", "life"):
+                        continue
+                kind, partial = original.get("source_type"), original.get("partial")
+                if hint := coverage_hint(kind, partial):
+                    entry["识别范围"] = hint
+                    if limited_media(kind, partial):
+                        if row.kind == "home_recipe":
+                            continue
+                        if row.kind == "home_learning":
+                            entry["verified"] = False
             interests = values.get("interests")
             if row.kind == "home_activity":
                 ids = values.get("post_ids")

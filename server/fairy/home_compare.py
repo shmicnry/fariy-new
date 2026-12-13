@@ -36,6 +36,11 @@ def copy_key(text):
     return _LAYOUT_SPACE.sub("", _normal(text))
 
 
+def copy_sha256(text):
+    """A layout-tolerant fingerprint for evidence grouping, distinct from file integrity."""
+    return hashlib.sha256(copy_key(text).encode()).hexdigest()
+
+
 def non_assertion(text):
     # Check before parsing 是/为. Otherwise 不是 turns into a field ending in 不.
     return bool(_NON_ASSERTION.search(text.replace(" ", "")))
@@ -151,7 +156,7 @@ def _compare(query, hits):
 def _verified(source, hits):
     """Check the indexed excerpt against its version and trim cut-off assertions."""
     body = source["text"]
-    fingerprint = hashlib.sha256(copy_key(body).encode()).digest()
+    fingerprint = copy_sha256(body)
     for hit in hits:
         if hit["version"] != source["version"]:
             continue

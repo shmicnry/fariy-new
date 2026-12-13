@@ -191,6 +191,10 @@ class HomeService(Service):
         with self.db.sessions() as s:
             config = check_enabled(s)
             hits = home_library.search(s, query, 12, space=space)
+        return self.rank_sources(query, hits, config.revision, limit, space=space)
+
+    def rank_sources(self, query, hits, revision, limit, *, space="life"):
+        """Reorder only the caller's eligible evidence, then check live revisions."""
         mode = "lexical"
         if self.semantic and len(hits) > 1:
 
@@ -213,7 +217,7 @@ class HomeService(Service):
                 )
                 hits = [item for _, item in ranking]
         with self.db.sessions() as s:
-            if config.revision != check_enabled(s).revision:
+            if revision != check_enabled(s).revision:
                 fail(409, "home_stopped")
             home_spaces.require_tool(s, space, "search")
             eligible = dict(
@@ -429,13 +433,21 @@ class HomeService(Service):
                 return view(row)
             prefs, host = preferences(s)
             activity = view(row)["activity"]
+            reading = details.pop("_book", None)
+            if reading:
+                # A manual import can win even if the file bytes changed back.
+                book, result, initial, policy_revision = reading
+                if (
+                    home_spaces.policy(s, "life")["revision"] != policy_revision
+                    or home_library.source_revision(s, "life", details["source"]) != initial
+                    or (view(row).get("autonomous") and has_direction(s))
+                ):
+                    code = "home_stopped"
             if (
                 not prefs.enabled
                 or prefs.revision != revision
                 or host != machine_id()
                 or code == "home_stopped"
-                # A life direction may have been enabled while extracting a book.
-                or ("_book" in details and view(row).get("autonomous") and has_direction(s))
             ):
                 _change(
                     row,
@@ -468,8 +480,7 @@ class HomeService(Service):
                     **diagnostic,
                 )
             else:
-                if "_book" in details:
-                    book, result = details.pop("_book")
+                if reading:
                     info = home_library.put(
                         self.db,
                         s,

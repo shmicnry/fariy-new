@@ -218,6 +218,7 @@ class HomeDesktop:
         control="",
         post_id="",
         expected_pid=None,
+        _transition_hint=None,
     ):
         config = self.bridge._config()
         if not config.get("mac_execute"):
@@ -258,6 +259,10 @@ class HomeDesktop:
         name, bundle, app_path = self._target(
             activity, application, media.get("path"), config.get("mac_allowed_apps", [])
         )
+        if player and app_path:
+            # V7 only accepts bundle-pinned play_file. Do not silently widen
+            # a path-specific grant or send a command the helper must reject.
+            fail(409, "player_path_control_unavailable")
         if action == "click" and (name != "Calculator" or control not in _CALCULATOR):
             fail(403, "mac_home_action_denied")
         target = {"activity": activity, "action": action, "bundle_id": bundle}
@@ -319,6 +324,10 @@ class HomeDesktop:
                 fail(409, "document_mismatch")
             if observed and action in ("open", "observe"):
                 feed["post_id"] = observed
+            # The bridge samples the same window just after the key. This is
+            # only a consistency check, never a verified post in a receipt.
+            if observed and action == "next" and post_id and _transition_hint is not None:
+                _transition_hint(observed)
         return {
             **target,
             **feed,

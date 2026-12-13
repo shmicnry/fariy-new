@@ -17,8 +17,11 @@ from fairy.maintenance import restore_database, run_backup, status_path, write_s
 from fairy.models import ModelError, ModelRouter, pinned_request, public_cloud_address
 from fairy.worker import tick
 from tests.db import postgres_database, postgres_url
-from tests.test_p1 import cloud, enable, factory, local, post  # noqa: F401
+from tests import test_p1
+from tests.test_p1 import cloud, enable, local, post
 from tests.test_reliability_learning import upload
+
+factory = test_p1.factory
 
 
 @pytest.fixture

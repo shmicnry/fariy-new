@@ -180,7 +180,7 @@ def index_sessions(db, query="", media=None, since=None, until=None, offset=0, l
             conditions.append(sql)
             options[key] = value
     if query:
-        conditions.append(f"""(strpos(lower(title),lower(:q)) > 0 OR EXISTS
+        conditions.append("""(strpos(lower(title),lower(:q)) > 0 OR EXISTS
             (SELECT FROM matches m WHERE m.session_id=t.id))""")
     where = " AND ".join(conditions) or "true"
     statement = f"""

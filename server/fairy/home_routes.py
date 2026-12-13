@@ -1,8 +1,8 @@
 """The home API never accepts filesystem paths, executable code or raw input events."""
 
-import hashlib
 import http.client
 import json
+import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -50,6 +50,28 @@ class Feedback(Strict):
 
 def private(response: Response):
     response.headers["Cache-Control"] = "private, no-store"
+
+
+def _import_revisions(s, space, source_key=None, *, expected=None, url=None):
+    """Check both grants and the original source, including absence or a tombstone."""
+    household = check_enabled(s)
+    policy = home_spaces.policy(s, space)
+    if "import" not in policy["tools"]:
+        fail(403, "space_tool_disabled")
+    source = home_library.source_revision(s, space, source_key) if source_key else None
+    if url is not None:
+        source = home_library.article_revision(s, space, url)
+    if expected is not None:
+        if household.revision != expected[0]:
+            fail(409, "home_stopped")
+        if policy["revision"] != expected[1]:
+            fail(409, "home_space_changed")
+        if source != expected[2]:
+            fail(
+                409,
+                "source_revoked" if source and source.status == "revoked" else "revision_conflict",
+            )
+    return household.revision, policy["revision"], source
 
 
 def home_routes(home: HomeService, owner, key):
@@ -151,15 +173,8 @@ def home_routes(home: HomeService, owner, key):
         request: Request,
         space: Space = "life",
     ):
-        def revisions(s):
-            household = check_enabled(s)
-            space_policy = home_spaces.policy(s, space)
-            if "import" not in space_policy["tools"]:
-                fail(403, "space_tool_disabled")
-            return household.revision, space_policy["revision"]
-
         with db.sessions() as s:
-            initial = revisions(s)
+            initial = _import_revisions(s, space)
         maximum = (8 if kind == "read" else 128) * 1024 * 1024
         buf = bytearray()
         async for chunk in request.stream():
@@ -168,21 +183,14 @@ def home_routes(home: HomeService, owner, key):
             buf.extend(chunk)
 
         def save():
-            def recheck(s):
-                household, policy = revisions(s)
-                if household != initial[0]:
-                    fail(409, "home_stopped")
-                if policy != initial[1]:
-                    fail(409, "home_space_changed")
-
             # Reject expired streams before touching disk, then fence the final link
             # against stop or policy updates that occurred during the slow write.
             with db.sessions() as s:
-                recheck(s)
+                _import_revisions(s, space, expected=initial)
             try:
                 with home.storage.stage_source(kind, filename, bytes(buf), space=space) as publish:
                     with db.tx() as s:
-                        recheck(s)
+                        _import_revisions(s, space, expected=initial)
                         item = publish()
             except ValueError as exc:
                 fail(
@@ -206,28 +214,28 @@ def home_routes(home: HomeService, owner, key):
         try:
             if link_fetch.validate_url(body.url).query:
                 fail(422, "remove_private_query_parameters")
+            source_key = home_library.web_key(link_fetch.request_url(body.url))
         except ValueError:
             fail(422, "public_https_url_required")
         # Same host restrictions and bounded fetcher as the course importer. Do not create a course.
         policy = KnowledgeService(db)
-        with db.sessions() as s:
-            initial = check_enabled(s)
-            require_tool(s, body.space, "import")
+        with db.tx() as s:
+            initial = _import_revisions(s, body.space, url=body.url)
             policy._require_source_allowed(s, body.url)
         try:
             content = link_fetch.fetch_text(body.url)
         except (OSError, ValueError, http.client.HTTPException):
             fail(422, "public_article_unavailable")
         with db.tx() as s:
-            if check_enabled(s).revision != initial.revision:
-                fail(409, "home_stopped")
+            _import_revisions(s, body.space, url=body.url, expected=initial)
             policy._require_source_allowed(s, body.url)
             info = home_library.put(
                 db,
                 s,
                 body.title,
                 content,
-                source_key="web:" + hashlib.sha256(body.url.encode()).hexdigest(),
+                source_key=source_key,
+                previous_article=initial[2],
                 kind="article",
                 url=body.url,
                 space=body.space,
@@ -238,17 +246,27 @@ def home_routes(home: HomeService, owner, key):
 
     @router.post("/knowledge/import/{source_id}")
     def ingest(source_id: str, space: Space = "life"):
-        with db.sessions() as s:
-            initial = check_enabled(s)
-            require_tool(s, space, "import")
+        from .home_explore import extract_local
+
+        if not re.fullmatch(r"[0-9a-f]{64}", source_id):
+            fail(404, "home_source_unavailable")
+        with db.tx() as s:
+            initial = _import_revisions(s, space, source_id)
+
+        def check_live():
+            with db.sessions() as s:
+                _import_revisions(s, space, source_id, expected=initial)
+
         source = home.source(source_id, space=space)
         try:
-            result = home_library.extract_source(home.storage, source)
-        except ValueError:
-            fail(422, "home_source_unavailable")
+            # Never hold the owner lock during OCR, transcription or the bounded file re-read.
+            result = extract_local(home, source, check_live)
+        except ValueError as exc:
+            if str(exc) == "home_source_too_large":
+                fail(422, "home_source_too_large")
+            fail(409, "home_source_unavailable")
         with db.tx() as s:
-            if initial.revision != check_enabled(s).revision:
-                fail(409, "home_stopped")
+            _import_revisions(s, space, source_id, expected=initial)
             info = home_library.put(
                 db,
                 s,
@@ -257,6 +275,7 @@ def home_routes(home: HomeService, owner, key):
                 source_key=source_id,
                 space=space,
                 segments=result.get("segments"),
+                partial=result.get("partial"),
                 kind=source["kind"],
                 restore=True,
             )

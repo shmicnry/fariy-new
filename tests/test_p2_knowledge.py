@@ -92,7 +92,7 @@ def test_source_dispute_blocks_recall_and_world_conflicts(env):
 
 def test_practice_review_required_before_mastery(env):
     app, c, svc = env
-    r = svc.link("https://example.com", "材料", "l", lambda _: "植物需要水分。")
+    svc.link("https://example.com", "材料", "l", lambda _: "植物需要水分。")
     while tick(app.state.db):
         pass
     course = svc.list("course")[0]
@@ -182,7 +182,7 @@ def test_web_source_refresh_versions_and_invalidates_derived_records(
     old_course = next(
         item for item in svc.list("course") if item["id"] == imported["course_id"]
     )
-    memory = app.state.service.memory(
+    app.state.service.memory(
         "植物需要水分。",
         [old_source["id"]],
         "memory",

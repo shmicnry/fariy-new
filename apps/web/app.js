@@ -93,7 +93,10 @@ const iconPaths = {
 };
 const $ = id => document.getElementById(id);
 let releaseVoicePreview;
-const disposeCharacters = () => {
+let viewLifetime;
+const disposeView = () => {
+    viewLifetime?.abort();
+    viewLifetime = null;
     $('content').querySelectorAll('[data-atlas]').forEach(atlas => atlas.dispose?.());
     releaseVoicePreview?.();
     releaseVoicePreview = null;
@@ -206,6 +209,7 @@ const button = (text, fn, variant) => {
     b.type = 'button';
     b.onclick = () => run(async () => {
         if (b.hasAttribute('aria-busy')) return;
+        const session = reminderSession;
         const hadFocus = document.activeElement === b;
         b.disabled = true;
         b.setAttribute('aria-busy', 'true');
@@ -214,7 +218,8 @@ const button = (text, fn, variant) => {
         }, 160);
         try {
             const result = await fn();
-            if (result !== false && !/(查看|检索|读取|检测|查询|刷新|打开|选择|停止|中断)/.test(text)) {
+            if (session === reminderSession && result !== false
+                && !/(查看|检索|读取|检测|查询|刷新|打开|选择|停止|中断)/.test(text)) {
                 showToast(text + '已完成');
             }
         } finally {
@@ -293,6 +298,7 @@ const validateFields = (...controls) => {
     return !firstInvalid;
 };
 const openDialog = (title, content, options = {}) => {
+    if (!connected) return;
     const dialog = $('detailDialog');
     const variant = options.variant || 'modal';
     dialog.dataset.variant = variant;
@@ -331,7 +337,7 @@ const confirmButton = (label, title, message, fn, variant = 'danger') => {
         cancel.type = 'button';
         const confirm = button(label, async () => {
             if (await fn() === false) return false;
-            $('detailDialog').close();
+            if (confirm.isConnected) closeDialog();
         }, variant);
         cancel.onclick = () => {
             if (!confirm.hasAttribute('aria-busy')) closeDialog();
@@ -630,7 +636,7 @@ async function render() {
     conversation?.dispose();
     conversation = null;
     clearTimeout(conversationRefresh);
-    disposeCharacters();
+    disposeView();
     const view = el('div', undefined, 'workspace-view');
     $('content').replaceChildren(view);
     document.querySelectorAll('#nav a, #systemNav a').forEach(a => {
@@ -643,6 +649,9 @@ async function render() {
         } else a.removeAttribute('aria-current');
     });
     if (!connected) return;
+    const session = reminderSession;
+    const currentSession = () => connected && session === reminderSession;
+    viewLifetime = new AbortController();
     const ui = {
         capabilities: serviceCapabilities,
         mindBrowsing,
@@ -651,16 +660,24 @@ async function render() {
         icon,
         el,
         view,
+        viewSignal: viewLifetime.signal,
         panel: (title, parent = view) => panel(title, parent),
         statusName,
         button,
         confirmButton,
         controlLabel,
         validateFields,
-        openDialog,
-        closeDialog,
-        refresh: renderPreservingScroll,
-        showToast
+        openDialog: (...args) => {
+            if (currentSession() && view.isConnected) openDialog(...args);
+        },
+        closeDialog: () => {
+            if (currentSession() && view.isConnected) closeDialog();
+        },
+        refresh: () => currentSession() && renderPreservingScroll(),
+        // A successful action may have refreshed its own view before reporting.
+        showToast: (...args) => {
+            if (currentSession()) showToast(...args);
+        }
     };
     view.setAttribute('aria-busy', 'true');
     beginRouteLoading(route);
@@ -1604,8 +1621,12 @@ async function returnToLogin(message = '') {
     clearTimeout(eventRefresh);
     clearTimeout(conversationRefresh);
     clearConversationDraft();
-    disposeCharacters();
+    disposeView();
     $('detailDialog').close();
+    $('dialogTitle').textContent = '';
+    $('dialogBody').replaceChildren();
+    $('toastRegion').replaceChildren();
+    $('error').textContent = '';
     $('content').replaceChildren();
     document.body.classList.remove('connected', 'offline');
     access.hidden = false;
@@ -1671,7 +1692,7 @@ window.addEventListener('beforeunload', () => {
     stopEvents?.();
     duplex?.dispose();
     conversation?.dispose();
-    disposeCharacters();
+    disposeView();
 });
 
 $('content').addEventListener('input', () => {

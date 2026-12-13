@@ -27,6 +27,15 @@ def validate_url(url):
     return u
 
 
+def request_url(url):
+    """Identity of the HTTPS request, preserving path case, escapes and trailing slash."""
+    u = validate_url(url)
+    host = u.hostname.encode("idna").decode("ascii").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    return "https://" + host + (u.path or "/") + ("?" + u.query if u.query else "")
+
+
 def public_addresses(host):
     addresses = sorted(
         {item[4][0] for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}

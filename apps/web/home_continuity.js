@@ -17,12 +17,39 @@ const safeStates = {
 const date = value => new Date(value).toLocaleString();
 
 export async function continuityPanel({ui, state, space, section, bar, note, select}) {
+    if (ui.viewSignal?.aborted) return;
     const {api, el, button, confirmButton} = ui;
     const area = section('跨设备接力与运行状态');
     const output = el('div');
     const notice = el('p', '', 'muted');
     notice.setAttribute('role', 'status');
-    let generation = 0, pending = false;
+    const doc = area.ownerDocument, view = doc?.defaultView;
+    const home = area.closest?.('.home-panel');
+    const observer = home && view?.MutationObserver ? new view.MutationObserver(visibility) : null;
+    let generation = 0, pending = false, stopped = false;
+    let timer, reading, page = 0, selectedId = '';
+    const visible = () => !stopped && area.open && area.isConnected && !doc?.hidden && !home?.hidden;
+    const interacting = () => doc && (doc.querySelector('dialog[open]') || output.contains(doc.activeElement));
+    const cancelRead = () => {
+        view?.clearTimeout(timer);
+        reading?.abort();
+        reading = null;
+    };
+    const stop = () => {
+        stopped = true;
+        cancelRead();
+        observer?.disconnect();
+        doc?.removeEventListener('visibilitychange', visibility);
+        view?.removeEventListener('hashchange', stop);
+        output.replaceChildren();
+    };
+    const schedule = () => {
+        view?.clearTimeout(timer);
+        if (!area.isConnected) return stop();
+        if (visible() && !pending && !reading) {
+            timer = view?.setTimeout(() => load(page, false, true), 30000);
+        }
+    };
     const title = task => {
         const source = state.knowledge?.find(row => (row.space || 'life') === space && row.id === task.knowledge_id);
         const name = task.kind === 'learn' ? (source ? '学习《' + source.title + '》' : '资料学习') :
@@ -30,7 +57,8 @@ export async function continuityPanel({ui, state, space, section, bar, note, sel
         return name + ' · ' + statusNames[task.status] + ' · ' + task.id.slice(0, 6);
     };
     const change = async (task, operation, version) => {
-        if (pending || version !== generation || area.isConnected === false) return false;
+        if (pending || version !== generation || !visible()) return false;
+        cancelRead();
         pending = true;
         ++generation;
         output.replaceChildren();
@@ -46,6 +74,7 @@ export async function continuityPanel({ui, state, space, section, bar, note, sel
             notice.textContent = '后台回执 · ' + statusNames[result.status];
         } catch (error) {
             const message = String(error.message);
+            if (/^(401|403) /.test(message)) stop();
             notice.textContent = message.includes('revision_conflict') ?
                 '另一台设备或后台已更新任务。请刷新接力状态，核对最新进度。' :
                 /^(401|403|404|410) /.test(message) ?
@@ -55,7 +84,7 @@ export async function continuityPanel({ui, state, space, section, bar, note, sel
         } finally {
             pending = false;
         }
-        if (updated) await load(0, true);
+        if (updated) await load(page, true);
         // confirmButton closes only on a successfully acknowledged cancellation.
         return operation === 'cancel' && updated;
     };
@@ -91,7 +120,12 @@ export async function continuityPanel({ui, state, space, section, bar, note, sel
             (worker.cycle ? ' · 已运行 ' + worker.cycle + ' 轮' : '')));
         if (worker.advice) body.append(note(worker.advice));
         const cycle = data.home_cycle;
-        if (cycle?.status === 'backoff' || cycle?.status === 'due') {
+        if (Number.isSafeInteger(worker.home_stalled_seconds) && worker.home_stalled_seconds > 0) {
+            const minutes = Math.floor(worker.home_stalled_seconds / 60);
+            const warning = el('strong', '家庭活动 · 本轮超时，已运行 ' + minutes + ' 分钟');
+            warning.setAttribute('role', 'alert');
+            body.append(warning, note('后台仍在等待本轮结束。请检查后端 Mac 上的应用和网络，刷新后核对回执，不要重复提交。'));
+        } else if (cycle?.status === 'backoff' || cycle?.status === 'due') {
             body.append(el('strong', '家庭活动 · 连续失败 ' + cycle.failures + ' 次'),
                 note('上次失败 ' + date(cycle.failed_at) + '。' + (cycle.status === 'backoff' ?
                     '下次检查最早在 ' + date(cycle.retry_at) + '。' : '等待后台下一轮检查。') +
@@ -115,10 +149,14 @@ export async function continuityPanel({ui, state, space, section, bar, note, sel
                 '': '有多项任务，请选择', ...Object.fromEntries(tasks.map(t => [t.id, title(t)]))
             });
             const chosen = el('div');
-            picker.addEventListener('change', () => {
+            const choose = () => {
                 const selected = tasks.find(t => t.id === picker.value);
+                selectedId = selected?.id || '';
                 chosen.replaceChildren(...(selected ? [detail(selected, version)] : []));
-            });
+            };
+            picker.addEventListener('change', choose);
+            picker.value = tasks.some(t => t.id === selectedId) ? selectedId : '';
+            choose();
             body.append(chosen);
         } else if (data.selection === 'none') body.append(note('当前空间没有待接力的任务。'));
         else body.append(note('任务列表已经变化，请刷新接力状态。'));
@@ -132,25 +170,70 @@ export async function continuityPanel({ui, state, space, section, bar, note, sel
         }
         output.replaceChildren(body);
     };
-    async function load(offset = 0, keepReceipt = false) {
-        if (pending) return false;
-        const version = ++generation;
-        output.replaceChildren();
-        if (!keepReceipt) notice.textContent = '正在核对接力状态…';
+    async function load(offset = page, keepReceipt = false, automatic = false) {
+        if (!area.isConnected) stop();
+        if (pending || !visible()) return false;
+        if (automatic && (reading || interacting())) {
+            schedule();
+            return false;
+        }
+        cancelRead();
+        const request = new AbortController();
+        reading = request;
+        if (!automatic) {
+            ++generation;
+            output.replaceChildren();
+            if (!keepReceipt) notice.textContent = '正在核对接力状态…';
+        }
         try {
-            const data = await api('home/continuity?space=' + encodeURIComponent(space) + '&offset=' + offset);
-            if (version !== generation) return false;
-            render(data, version, offset);
-            if (!keepReceipt) notice.textContent = '核对时间 ' + date(data.as_of);
-        } catch {
-            if (version === generation) {
-                notice.textContent = '无法读取最新任务。请检查连接和居家授权，再刷新接力状态。';
+            const path = 'home/continuity?space=' + encodeURIComponent(space) + '&offset=' + offset;
+            const data = await api(path, 'GET', undefined, request.signal);
+            if (reading !== request || !visible() || (automatic && interacting())) return false;
+            if (page !== offset || data.selection !== 'choose') selectedId = '';
+            render(data, ++generation, offset);
+            page = offset;
+            if (!keepReceipt) notice.textContent = '核对时间 ' + date(data.as_of) + ' · 每 30 秒自动刷新';
+        } catch (error) {
+            if (reading === request) {
+                ++generation;
+                output.replaceChildren();
+                if (/^(401|403) /.test(String(error.message))) {
+                    stop();
+                    notice.textContent = '登录或授权失效，已停止刷新。请重新登录并核对居家授权。';
+                } else {
+                    notice.textContent = '无法读取最新任务。请检查连接和居家授权，再刷新接力状态。';
+                }
+            }
+        } finally {
+            if (reading === request) {
+                reading = null;
+                schedule();
             }
         }
         return false;
     }
+    function visibility() {
+        if (!area.isConnected) return stop();
+        if (!visible()) cancelRead();
+        else void load(page, false, true);
+    }
     area.append(note('暂停交接后，另一台已登录同一主人账号的设备可以从已保存的检查点继续。恢复排队后仍由后端 Mac 执行。'),
         bar(button('刷新接力状态', () => load(), 'secondary')), notice, output);
-    area.addEventListener('toggle', () => { if (area.open) void load(); });
-    await load();
+    function toggle() {
+        if (stopped) return;
+        cancelRead();
+        if (!area.open) {
+            observer?.disconnect();
+            doc?.removeEventListener('visibilitychange', visibility);
+            view?.removeEventListener('hashchange', stop);
+            return;
+        }
+        observer?.observe(home, {attributes: true, attributeFilter: ['hidden']});
+        doc?.addEventListener('visibilitychange', visibility);
+        view?.addEventListener('hashchange', stop);
+        return load();
+    }
+    area.addEventListener('toggle', toggle);
+    ui.viewSignal?.addEventListener('abort', stop, {once: true});
+    if (area.open) await toggle();
 }

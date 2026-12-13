@@ -102,8 +102,12 @@ def command(home, words, turn_id):
             return "还没有完成研读的生活资料。", {}
         info = view(lesson)
         source = home_library.require_source(s, info["source_ids"][0], "life")
-        verdict = "方法通过了样例验证。" if info["verified"] else "目前只保留有出处的摘录。"
+        data = view(source)
+        kind, partial = data.get("source_type"), data.get("partial")
+        verified = info["verified"] and not home_library.limited_media(kind, partial)
+        location = home_library.coverage_location(info["location"], kind, partial)
+        verdict = "方法通过了样例验证。" if verified else "目前只保留有出处的摘录。"
         return (
             f"我读了《{info['title']}》第 {info['version']} 版。{verdict}\n"
-            f"{info['location']}\n{info['summary']}"
+            f"{location}\n{info['summary']}"
         ), {source.id: source.revision}

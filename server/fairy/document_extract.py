@@ -211,7 +211,8 @@ def extract(raw, suffix, *, question=""):
     payload = json.dumps(
         {"suffix": suffix, "question": question[:2000], "data": __import__("base64").b64encode(raw).decode()}
     ).encode()
-    import tempfile, time
+    import tempfile
+    import time
     import psutil
 
     with tempfile.TemporaryFile() as output:

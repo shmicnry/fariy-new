@@ -4,9 +4,10 @@ import re
 
 from fastapi import HTTPException
 
+from . import home_life
 from .home import _history, check_enabled
 from .home_commands import command
-from .home_policy import LABELS, STYLES, Action
+from .home_policy import STYLES, Action
 from .store import Record
 
 COMMANDS = {
@@ -19,21 +20,55 @@ COMMANDS = {
 }
 
 
+def _current_life(s):
+    prefs = check_enabled(s)
+    # Feedback is only used for activity preferences, never for chat.
+    life, _ = home_life._state(s, home_life._now(), {})
+    return prefs, life
+
+
 def expression(db):
     with db.sessions() as s:
         try:
-            prefs = check_enabled(s)
+            prefs, life = _current_life(s)
         except HTTPException:
             return {}
-        last = _history(s, 1)
-        state = {"style": STYLES[prefs.temperament], "location": "后端 Mac 是自己的家"}
-        if last:
-            state["latest"] = {
-                "activity": LABELS[last[0]["activity"]],
-                "status": last[0]["status"],
-                "verification": last[0].get("verification"),
-            }
-        return state
+    # Project only fixed categories. Never forward a receipt, goal or evidence row.
+    state = {"style": STYLES[prefs.temperament], "location": "后端 Mac 是自己的家"}
+    if life["mood"]["evidence"]:
+        state["mood_7d"] = life["mood"]["label"]
+    for trait in ("persistence", "variety"):
+        if life["personality"][trait]["days"]:
+            state[trait + "_28d"] = True
+    for goal in life["goals"]:
+        if goal["status"] == "completed":
+            state["goal_progress"] = "已达标"
+            break
+        if goal["status"] == "active" and goal["progress_days"]:
+            state["goal_progress"] = "有进展"
+    return state
+
+
+def _mood_reply(mood, explain):
+    evidence = mood["evidence"]
+    if not evidence:
+        return "近 7 天没有可用的居家活动记录，我还说不准最近的心情。"
+    feeling = {
+        "兴致高": "我这会儿兴致挺高的。",
+        "想歇歇": "我这会儿有点想歇歇。",
+        "平和": "我现在心情挺平和的。",
+    }[mood["label"]]
+    progress = sum(bool(day["verified"]) for day in evidence)
+    blocked = sum(bool(day["blocked"]) for day in evidence)
+    reasons = []
+    if progress:
+        reasons.append(f"有 {progress} 天取得了进展")
+    if blocked:
+        reasons.append(f"有 {blocked} 天受阻")
+    reply = feeling + "近 7 天里，我的居家活动" + "，".join(reasons) + "。"
+    if explain:
+        reply += "越近的事情越影响我的心情。同一项活动一天里遇到相同的情况，我只记一次。"
+    return reply
 
 
 def answer(home, text, turn_id):
@@ -54,6 +89,10 @@ def answer(home, text, turn_id):
         "为什么选这个活动",
     )
     try:
+        if words in ("你最近心情怎么样", "你现在心情怎么样", "你心情怎么样", "你为什么有这种心情"):
+            with home.db.sessions() as s:
+                _, life = _current_life(s)
+            return _mood_reply(life["mood"], words == "你为什么有这种心情"), {}
         if (
             not reuse
             and not skill
@@ -82,8 +121,10 @@ def answer(home, text, turn_id):
             from .home_research import research
 
             with home.db.sessions() as s:
-                check_enabled(s)
+                revision = check_enabled(s).revision
                 result = research(s, query[1])
+            if result.get("ambiguous"):
+                return result["gaps"][0], {}
             if result["mode"] != "rag":
                 hits = result["hits"]
                 label = "动态专题" if result["mode"] == "wiki" else "多轮核对"
@@ -94,7 +135,7 @@ def answer(home, text, turn_id):
                 )
                 lines.extend("缺少证据 · " + gap for gap in result["gaps"])
                 return "\n".join(lines), {r["id"]: r["revision"] for r in hits}
-            hits = home.lookup(query[1], 5)["results"]
+            hits = home.rank_sources(query[1], result["hits"], revision, 5)["results"]
             if not hits:
                 return "当前知识库里没找到足够的原文。可以补充文件名或关键词。", {}
             lines = [

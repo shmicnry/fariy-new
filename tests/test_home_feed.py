@@ -100,6 +100,14 @@ def test_automatic_feed_stops_when_owner_takes_over(browser, monkeypatch):
     assert not any(step == "next" for step, _ in calls)
 
 
+def test_owner_takeover_during_destination_verification_stops_observing(browser, monkeypatch):
+    app, _, calls, _ = browser
+    monkeypatch.setattr(home, "desktop_idle", lambda: len(calls) < 5)
+    result = app.state.home.tick(NOON)
+    assert result["status"] == "cancelled" and "post_ids" not in result
+    assert [step for step, _ in calls] == ["open", "observe", "observe", "next", "observe"]
+
+
 def test_automatic_browse_is_bounded_and_validates(browser):
     app, client, calls, _ = browser
     for args in (

@@ -43,7 +43,10 @@ def test_claim_preview_choose_apply_revoke_and_retry(owner):
     selection = {"session_id":"legacy", "cutoff":topic["cutoff"]}
     page = c.get(BASE+"/sessions/legacy/messages", params={"cutoff":topic["cutoff"]}).json()
     assert {r["turn_id"] for r in page} == {t1,t2}
-    apply = lambda claim, sel: c.post(BASE+"/apply", json={"claim":claim, "selections":[sel]})
+
+    def apply(claim, sel):
+        return c.post(BASE + "/apply", json={"claim": claim, "selections": [sel]})
+
     assert apply(True, {**selection, "turn_ids":[t1]}).json() == {"changed":1}
     assert apply(True, {**selection, "turn_ids":[t1]}).json() == {"changed":0}
     with db.sessions() as s:

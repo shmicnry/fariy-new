@@ -1007,14 +1007,14 @@ def test_evolution_contrasts_compose_and_release(factory):
     ).status_code == 200
     assert c.post(f"/v2/evolution/experiments/{eid}/release").status_code == 200
     lessons = c.get("/v2/evolution/lessons").json()
-    adoption = [l for l in lessons if l["kind"] == "adoption"]
+    adoption = [item for item in lessons if item["kind"] == "adoption"]
     assert len(adoption) == 1
     assert adoption[0]["evidence"]["gained"] == ["案例甲"]
 
     assert c.post(f"/v2/evolution/experiments/{eid}/rollback").status_code == 200
     lessons = c.get("/v2/evolution/lessons").json()
     assert len(lessons) == 2
-    assert {l["kind"] for l in lessons} == {"adoption", "caution"}
+    assert {item["kind"] for item in lessons} == {"adoption", "caution"}
 
     again = _experiment_payload(
         "后续实验",

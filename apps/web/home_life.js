@@ -34,9 +34,9 @@ export async function lifePanel({ui, state, section, bar, note, input, select}) 
         }
         return false;
     };
-    const save = async (path, data) => {
+    const save = async (path, data, resource = 'goals') => {
         try {
-            await api('home/life/goals' + path, 'POST', data);
+            await api('home/life/' + resource + path, 'POST', data);
             await load();
         } catch (error) {
             const code = Object.keys(advice).find(key => String(error.message).includes(key));
@@ -67,7 +67,7 @@ export async function lifePanel({ui, state, section, bar, note, input, select}) 
         row.append(bar(...actions));
         return row;
     };
-    function render({today, mood, traits, personality, goals, review, plan}) {
+    function render({today, mood, traits, personality, goals, review, plan, suggestion}) {
         const evidence = el('details', undefined, 'record-disclosure');
         evidence.append(el('summary', '查看心情依据'));
         for (const day of mood.evidence) {
@@ -98,6 +98,15 @@ export async function lifePanel({ui, state, section, bar, note, input, select}) 
             '反馈只来自你的评价，撤回资料后重新计算。'), el('h3', '跨天目标'));
         for (const goal of goals) body.append(goalRow(goal));
         if (!goals.length) body.append(note('还没有生活目标。'));
+        if (suggestion && allowed(suggestion.activity)) {
+            const {activity, token, days, target_days: target} = suggestion;
+            const decide = action => () => save('/' + action, {token}, 'suggestions');
+            body.append(el('h4', 'Fairy 的提议 · ' + names[activity] + '累计 ' + target + ' 天'),
+                note('近 7 天里有 ' + days + ' 天完成了这项活动，也收到了你的正向反馈。' +
+                    '采纳后从现在开始累计，沿用原有活动权限和每日额度。'),
+                bar(button('采纳建议', decide('accept')),
+                    button('28 天内不再建议此项', decide('dismiss'), 'secondary')));
+        }
         body.append(note('每项活动每天最多累计一天。只计目标生效时开始的完整棋局、实际阅读片段、' +
             '有进度的播放或核对过作品编号的浏览。浏览无法证明观看时长。暂停期间不计进度。'));
         const available = Object.entries(names).filter(([name]) =>

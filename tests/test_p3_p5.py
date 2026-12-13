@@ -320,7 +320,7 @@ def test_mac_ax_tree_requires_helper_and_tcc(owner_app):
 
 def test_autonomy_candidates_require_budget_and_create_goal(owner_app):
     app, client = owner_app
-    material = app.state.service.material("课程", "植物需要水分。", "material")
+    app.state.service.material("课程", "植物需要水分。", "material")
     tick(app.state.db)
     course = app.state.service.list("course")[0]
     app.state.service.assess(course["id"], course["revision"], False, "需要继续练习")
@@ -472,10 +472,10 @@ def test_autonomy_goal_ledger_measures_actual_time(owner_app):
 def test_worker_pauses_goal_at_reserved_budget(owner_app):
     app, client = owner_app
     goal = prepared_autonomy_goal(app, client)
-    started = client.post(
+    client.post(
         "/v2/autonomy/goals/" + goal["id"] + "/start",
         json={"revision": goal["revision"]},
-    ).json()
+    ).raise_for_status()
     with app.state.db.tx() as session:
         row = app.state.service.get(session, goal["id"], "goal")
         payload = json.loads(row.payload)

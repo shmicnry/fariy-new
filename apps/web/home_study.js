@@ -44,6 +44,15 @@ export async function studyPanel({ui, state, space, section, bar, note, input, s
     if (state.tools.includes('import')) modes.shelf = '也收录本空间书房中标题包含全部关键词的文档';
     const mode = select(area, '资料范围', modes);
     mode.value = plan?.collect && modes.shelf ? 'shelf' : 'existing';
+    // Scoped to this render. A suggestion can fill only a pristine form, never save it.
+    if (!plan && state.studyDraft) state.studyDraft.fill = value => {
+        if (!area.isConnected || state.space !== space || topic.value || mode.value !== 'existing') return false;
+        topic.value = value;
+        topic.dispatchEvent(new Event('input'));
+        area.open = true;
+        topic.focus();
+        return true;
+    };
     if (!modes.shelf) area.append(note('自动收录还需在此空间允许导入。'));
     const save = async () => {
         if (!validateFields(topic)) return false;

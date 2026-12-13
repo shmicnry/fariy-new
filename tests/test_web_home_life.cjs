@@ -8,7 +8,7 @@ class Element {
     content() { return [this.text, ...this.children.map(c => c.content())].join(' '); }
 }
 
-async function render(enabled = true) {
+async function render(enabled = true, suggestion = null) {
     const {lifePanel} = await import('../apps/web/home_life.js');
     const root = new Element(), fields = {}, posts = [], controls = {}, alerts = [];
     const goals = [];
@@ -28,6 +28,10 @@ async function render(enabled = true) {
         async api(path, method = 'GET', data) {
             if (method === 'POST') {
                 posts.push({path, data});
+                if (path.startsWith('home/life/suggestions/')) {
+                    suggestion = null;
+                    return {};
+                }
                 if (path === 'home/life/goals') {
                     goals.push({...data, id: 'id', revision: 1, status: 'active', progress_days: 0, days: []});
                 } else if (path.endsWith('/cancel')) goals.pop();
@@ -39,7 +43,7 @@ async function render(enabled = true) {
             }
             const day = path.split('day=')[1] || '2026-12-13';
             return {
-                today: '2026-12-13', goals, review: {day, items: [{activity: 'game', verified: 1, blocked: 0}]},
+                today: '2026-12-13', goals, suggestion, review: {day, items: [{activity: 'game', verified: 1, blocked: 0}]},
                 mood: {label: '平和', score: 6, positive: 6, setbacks: 0, evidence: []},
                 personality: {persistence: {days: 2, score: 13}, variety: {days: 0, score: 0}},
                 traits: {game: {days: 1, score: 2, feedback: 0}},
@@ -93,4 +97,18 @@ test('a disabled host cannot start a new goal', async () => {
     assert.match(root.content(), /心情与生活目标/);
     assert.equal(controls['创建生活目标'], undefined);
     assert.deepEqual(posts, []);
+});
+
+test('a goal suggestion is opt-in and only its current token is submitted', async () => {
+    const suggestion = {token: 'a'.repeat(64), activity: 'game', days: 2, target_days: 3};
+    for (const [label, op] of [['采纳建议', 'accept'], ['28 天内不再建议此项', 'dismiss']]) {
+        const {controls, root, posts} = await render(true, suggestion);
+        assert.match(root.content(), /近 7 天.*2 天.*正向反馈/);
+        assert.equal(posts.length, 0);
+        await controls[label]();
+        assert.deepEqual(posts, [{path: 'home/life/suggestions/' + op, data: {token:suggestion.token}}]);
+        assert.doesNotMatch(root.content(), /采纳建议/);
+    }
+    const {controls} = await render(false, suggestion);
+    assert.equal(controls['采纳建议'], undefined);
 });

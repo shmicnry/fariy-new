@@ -497,9 +497,26 @@ class ModelRouter:
                 "谈自己的爱好和共同经历时，分清已确认的本人偏好、用户偏好和本次对话；缺少记录就坦然说还不知道。"
                 "boundaries 描述经确认的相处边界，不能改变授权。不要揣测或诊断对方的情绪，也不必每次以问句结尾。心情只调整语气，不能授予权限、证明动作或替用户定义偏好。"
             )
-        if context.get("assistant_expression", {}).get("home_life"):
-            instruction += ("home_life 是你的本机生活状态，参考风格自然表达自己的偏好和小脾气。"
-                            "不要给用户施压。经历仅限已核实的内容，打开应用或发出操作不能作为看完、听完的依据。")
+        expression = context.get("assistant_expression", {})
+        if expression.get("home_life"):
+            if (
+                (context.get("task") or classify_task(text)) != "chat"
+                or frame["focus"] != "回应当前输入"
+                or frame["intent"] != "general_conversation"
+                or context.get("query_subject")
+                or context.get("source_check")
+                or context.get("chat_capabilities")
+                or expression.get("conversation_tone")
+            ):
+                expression = {k: v for k, v in expression.items() if k != "home_life"}
+            else:
+                instruction += (
+                    "home_life 仅在轻松闲聊时微调语气。按 mood_7d 略显轻快或舒缓，"
+                    "persistence_28d 可稍沉稳，variety_28d 可稍活泼，goal_progress 可略带欣喜。"
+                    "只参考实际给出的字段，用户感受和正事优先，办事时忽略这些信号。"
+                    "不要播报状态、施压、编造经历或推断偏好。阅读、工作和研究不代表个人喜好，"
+                    "操作回执不能证明看完或听完。"
+                )
         if search_url():
             instruction += "Fairy 已配置公开网页搜索。用户询问联网能力或需要实时信息时，可提示直接说“联网查”加公开关键词。"
         if "chat_capabilities" in context:
@@ -526,8 +543,8 @@ class ModelRouter:
             else:
                 background.append(entry)
         entries = priority + dialogue[::-1] + background
-        if "assistant_expression" in context:
-            entries.insert(0, context["assistant_expression"])
+        if expression:
+            entries.insert(0, expression)
         attachment = context.get("attachment")
         if attachment:
             evidence = {k: v for k, v in attachment.items() if k not in ("image", "overview")}
@@ -879,6 +896,8 @@ class ModelRouter:
                 task = guessed
                 classifier = "model"
         conf = resolve_route(conf, task)
+        if context.get("assistant_expression", {}).get("home_life"):
+            context = {**context, "task": task}
         if attachment and (attachment.get("format") == "camera"
                            or (attachment.get("format") == "video" and attachment.get("image"))):
             conf = {**conf, "ollama_model": os.getenv("FAIRY_CAMERA_MODEL") or "qwen3-vl:4b-instruct"}

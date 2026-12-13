@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, get_args
@@ -16,6 +17,7 @@ from .home import (
     _automatic_history,
     _change,
     _feedback,
+    _ratings,
     _rows,
     check_enabled,
     host_active,
@@ -47,6 +49,11 @@ class Goal(BaseModel):
 class Change(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: int = Field(ge=1, strict=True)
+
+
+class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 # Use the activity start instant for both the Shanghai calendar day and consent
@@ -308,6 +315,56 @@ def _plan(s, current, data, feedback):
     return plan
 
 
+def _cooldown(db, s, name, current):
+    """Only retain the time limit and activity, never the goal or source material."""
+    last = s.scalar(_rows("home_goal_decision", "active").where(
+        DATA["activity"].astext == name
+    ).limit(1))
+    limits = dict(until=(current + timedelta(days=28)).isoformat(),
+                  day=current.astimezone(ZONE).date().isoformat())
+    if last:
+        _change(last, "active", **limits)
+    else:
+        db.add(s, "owner", "home_goal_decision", {"activity": name, **limits})
+
+
+def _suggestion(s, current, data):
+    """Offer at most one candidate. Always recompute under the owner lock on action."""
+    if not data["plan"]["automatic"]:
+        return None
+    opened = {goal["activity"] for goal in data["goals"]}
+    for row in s.scalars(_rows("home_goal_decision", "active").limit(len(ACTIVITIES))):
+        decision = view(row)
+        if decision.get("day") == data["today"]:
+            return None
+        if current < datetime.fromisoformat(decision["until"]):
+            opened.add(decision["activity"])
+    history = data["mood"]["evidence"]
+    for item in data["plan"]["items"]:
+        name = item["activity"]
+        if name in opened or data["traits"][name]["feedback"] <= 0:
+            continue
+        days = [e["day"] for e in history if name in e["verified"]]
+        setbacks = sum(name in e["blocked"] for e in history)
+        if len(days) < 2 or setbacks >= len(days):
+            continue
+        rating = s.scalar(_ratings().where(
+            DATA["activity"].astext == name
+        ).limit(1))
+        if not rating or view(rating)["score"] <= 0:
+            continue
+        target = 3 if len(days) < 4 else 7
+        # No content or receipt identifiers are exposed. The digest is for freshness,
+        # never authentication. Existing owner-only routes handle access control.
+        basis = [data["today"], name, days, setbacks, target, preferences(s)[0].revision,
+                 rating.id, rating.revision]
+        return {
+            "token": hashlib.sha256(json.dumps(basis).encode()).hexdigest(),
+            "activity": name, "days": len(days), "target_days": target,
+        }
+    return None
+
+
 def _allow(s, activity):
     prefs = check_enabled(s)
     if activity not in prefs.activities or (
@@ -344,26 +401,46 @@ def life_routes(home, owner):
             ]
             data["review"] = {"day": day.isoformat(), "items": items}
             data["plan"] = _plan(s, current, data, feedback)
+            data["suggestion"] = _suggestion(s, current, data)
             return data
+
+    def add_goal(s, body, current):
+        _allow(s, body.activity)
+        if s.scalar(_open_goals().where(DATA["activity"].astext == body.activity).limit(1)):
+            fail(409, "life_goal_exists")
+        payload = body.model_dump()
+        payload["title"] = body.title or LABELS[body.activity]
+        payload["windows"] = [[current.isoformat(), None]]
+        row = db.add(s, "owner", KIND, payload)
+        row.created_at = current.isoformat()
+        db.emit(s, "owner", "home.life_goal_changed", {"id": row.id})
+        return _goals(s, [row], current)[0]
+
+    @router.post("/suggestions/{op}")
+    def decide(op: Literal["accept", "dismiss"], body: Decision):
+        with db.tx() as s:
+            check_enabled(s)
+            current = _now()
+            feedback = _feedback(s)
+            data, _ = _state(s, current, feedback)
+            data["plan"] = _plan(s, current, data, feedback)
+            proposal = _suggestion(s, current, data)
+            if not proposal or proposal["token"] != body.token:
+                fail(409, "revision_conflict")
+            name = proposal["activity"]
+            _cooldown(db, s, name, current)
+            if op == "dismiss":
+                return {"dismissed": True}
+            goal = Goal(activity=name, target_days=proposal["target_days"])
+            # The receipt which led to this offer cannot also count towards the goal.
+            return add_goal(s, goal, current + timedelta(microseconds=1))
 
     @router.post("/goals")
     def create(body: Goal):
         if not body.title.isprintable() or SENSITIVE.search(body.title):
             fail(422, "life_title_invalid")
         with db.tx() as s:
-            _allow(s, body.activity)
-            if s.scalar(
-                _open_goals().where(DATA["activity"].astext == body.activity).limit(1)
-            ):
-                fail(409, "life_goal_exists")
-            current = _now()
-            payload = body.model_dump()
-            payload["title"] = body.title or LABELS[body.activity]
-            payload["windows"] = [[current.isoformat(), None]]
-            row = db.add(s, "owner", KIND, payload)
-            row.created_at = current.isoformat()
-            db.emit(s, "owner", "home.life_goal_changed", {"id": row.id})
-            return _goals(s, [row], current)[0]
+            return add_goal(s, body, _now())
 
     @router.post("/goals/{rid}/{op}")
     def change(rid: UUID, op: Literal["pause", "resume", "cancel"], body: Change):
@@ -378,6 +455,7 @@ def life_routes(home, owner):
                 fail(409, "life_goal_closed")
             current = _now()
             if op == "cancel":
+                _cooldown(db, s, data["activity"], current)
                 _change(row, "cancelled", title="", windows=[])
             else:
                 windows = data["windows"]

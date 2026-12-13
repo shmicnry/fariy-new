@@ -661,6 +661,7 @@ def test_recovery_marks_expired_dispatch_unknown_without_retry(factory):
     )
     assert restarted.state.service.list("model_invocation")[0]["status"] == "unknown"
     replay = svc.start_turn("崩溃前请求", "crashed")
+    assert replay["_replayed"] and replay["id"] == turn["id"]
     current = next(t for t in svc.list("turn") if t["id"] == turn["id"])
     assert (
         current["status"] == "failed"
@@ -826,12 +827,12 @@ def test_reviewed_subject_and_subject_correction_are_preserved(factory):
     p = post(
         c, "memory/proposals", {"text": "我喜欢喝温水。", "source_id": source["id"]}
     ).json()
-    r = post(
+    post(
         c,
         "memory/proposals/" + p["id"] + "/review",
         {"revision": p["revision"], "decision": "approve", "subject": "other"},
         "review-other",
-    ).json()
+    ).raise_for_status()
     m = c.get("/v2/memories").json()[0]
     assert m["subject"] == "other"
     result = post(c, "turns", {"text": "我喜欢喝什么？"}, "question").json()

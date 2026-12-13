@@ -235,7 +235,7 @@ def test_worker_health_is_fresh_minimal_and_actionable(lab, monkeypatch, raw, ex
             **raw,
         }
     )
-    monkeypatch.setattr(continuity, "read_status", lambda _: fake)
+    monkeypatch.setattr(continuity, "read_status", lambda _, **kwargs: fake)
     data = board(web)
     assert data["worker"]["status"] == expected
     assert "not-for-display" not in str(data) and "pid" not in data["worker"]
@@ -539,3 +539,132 @@ def test_temporary_storage_failure_never_forgets_delay_or_leaves_recovery_stale(
         clock[0] += timedelta(minutes=1)
     assert worker.read_home_status(tmp_path)["status"] == "recovered"
     assert attempts == [1, 2, 0, 0]
+
+
+@pytest.mark.parametrize("once", [False, True])
+def test_slow_home_check_warns_once_then_clears_without_replaying(
+    lab, tmp_path, monkeypatch, caplog, once
+):
+    """Drive the real supervisor with an unfinished Future and a wall-clock rollback."""
+    import json
+    import signal
+    import sys
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fairy import worker
+
+    service, web, _ = lab
+    future = Future()
+    pool = Mock()
+    pool.submit.return_value = future
+    monkeypatch.setattr(worker, "ThreadPoolExecutor", lambda **_: nullcontext(pool))
+    monkeypatch.setattr(worker, "Store", lambda _: service.db)
+    monkeypatch.setenv("FAIRY_DATABASE_URL", "isolated")
+    args = ["worker", "--state-dir", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", args + (["--once"] if once else []))
+    handlers = {}
+    monkeypatch.setattr(worker.signal, "signal", handlers.__setitem__)
+    reminders = Mock(return_value=["private reminder"])
+    monkeypatch.setattr(worker, "dispatch_due_reminders", reminders)
+    monkeypatch.setattr("fairy.initiative.publish_due", lambda *_: None)
+    monkeypatch.setattr("fairy.initiative.reflect_idle", lambda *_: 0)
+    monkeypatch.setattr("fairy.initiative_push.deliver_pending", lambda *_: None)
+    start = datetime.now(UTC)
+    elapsed = 0
+
+    def wall():
+        return start + timedelta(seconds=elapsed % 180)
+
+    monkeypatch.setattr(continuity, "_now", wall)
+    monkeypatch.setattr(worker, "now", lambda: wall().isoformat())
+    snapshots = []
+
+    def advance(_delay):
+        nonlocal elapsed
+        elapsed += 60
+        if elapsed == 420:
+            future.set_result(True)
+        assert elapsed <= 480
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance))
+
+    def wait_for_home(futures, timeout):
+        from concurrent.futures import wait
+
+        assert 0 < timeout <= 60 and list(futures) == [future]
+        advance(timeout)
+        return wait(futures, timeout=0)
+
+    monkeypatch.setattr(worker, "wait", wait_for_home, raising=False)
+    # Fail promptly on the old blocking --once implementation.
+    result = future.result
+
+    def completed_result(*a, **kw):
+        assert future.done()
+        return result(*a, **kw)
+
+    monkeypatch.setattr(future, "result", completed_result)
+    write = worker.write_status
+
+    def observe(directory, payload):
+        write(directory, payload)
+        assert "private reminder" not in json.dumps(payload)
+        # The generic worker endpoint is also visible to paired devices.
+        assert "home_stalled_seconds" not in worker.read_status(directory)
+        snapshots.append(board(web)["worker"])
+        if elapsed == 420:
+            handlers[signal.SIGTERM](None, None)
+
+    monkeypatch.setattr(worker, "write_status", observe)
+    assert worker.main() == 0
+    assert pool.submit.call_count == 1
+    assert reminders.call_count == (1 if once else 8)
+    assert all(item["status"] == "running" for item in snapshots)
+    assert [item.get("home_stalled_seconds") for item in snapshots] == [
+        None, None, None, None, None, 300, 360, None,
+    ]
+    assert caplog.text.count("Home cycle stalled") == 1
+    assert "private reminder" not in caplog.text
+    assert not (tmp_path / "home-cycle.json").exists()
+
+
+def test_stalled_signal_is_bound_to_a_fresh_live_worker(lab, tmp_path):
+    import os
+
+    from fairy import worker
+    from fairy.autonomy import AutonomyService
+
+    service, web, _ = lab
+    heartbeat = {
+        "pid": os.getpid(),
+        "heartbeat_at": store.now(),
+        "status": "degraded",
+        "home_stalled_seconds": 330,
+    }
+    worker.write_status(tmp_path, heartbeat)
+    assert board(web)["worker"]["home_stalled_seconds"] == 330
+    # Even a rollback past startup cannot hide a live monotonic timeout.
+    future_start = (datetime.now(UTC) + timedelta(days=3)).isoformat()
+    worker.write_status(tmp_path, {**heartbeat, "started_at": future_start})
+    state = board(web)["worker"]
+    assert state["status"] == "invalid" and state["home_stalled_seconds"] == 330
+    for patch in [
+        {"heartbeat_at": (datetime.now(UTC) - timedelta(minutes=10)).isoformat()},
+        {"heartbeat_at": future_start},
+        {"pid": None},
+        {"pid": True},
+        {"home_stalled_seconds": True},
+        {"home_stalled_seconds": "private task"},
+        {"home_stalled_seconds": 299},
+    ]:
+        worker.write_status(tmp_path, {**heartbeat, **patch})
+        state = board(web)["worker"]
+        assert "home_stalled_seconds" not in state and "private task" not in str(state)
+    # A new process writes its own heartbeat, never inheriting a stuck Future.
+    worker.write_status(tmp_path, heartbeat)
+    assert worker.run_cycle(
+        service.db, AutonomyService(service.db), tmp_path, store.now(), 1, check_initiative=False
+    )
+    assert "home_stalled_seconds" not in board(web)["worker"]

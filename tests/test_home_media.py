@@ -161,6 +161,21 @@ def test_quicktime_actual_toggle_and_elapsed_clock(media):
     assert play["path"] == media.controls[0]["path"] and play["expected_pid"] == 12
 
 
+@pytest.mark.parametrize("native", [True, False])
+def test_path_only_quicktime_grant_never_sends_incompatible_control(media, native):
+    app = "/System/Applications/QuickTime Player.app"
+    media.config["mac_allowed_apps"] = [app]
+    media.native_play = native
+    media.trees = [qt_toggle(), qt_toggle(), qt_toggle("00:01")]
+    result = run(media)
+    assert posted(media) == ["open"]
+    assert all(item.get("app_path") == app for item in media.controls)
+    assert result["verification"] == "playback_unverified"
+    assert result["media"] == {
+        "state": "unverified", "input_receipt": "none", "reason": "control_unavailable",
+    }
+
+
 def test_old_quicktime_toggle_cannot_fall_back_to_sending_space(media):
     media.trees = [qt_toggle(), qt_toggle()]
     assert run(media)["verification"] == "playback_unverified"
@@ -228,6 +243,48 @@ def test_posted_input_alone_is_not_playback(media):
     assert posted(media) == ["open", "play_pause"]
     assert result["verification"] == "playback_unverified"
     assert "未核实" in result["summary"]
+
+
+@pytest.mark.parametrize(
+    "frames, native, reason, receipt",
+    [
+        ([tree("其他私有窗口.mov")], True, "snapshot_unavailable", "none"),
+        ([tree(), tree(pid=42)], True, "evidence_changed", "none"),
+        ([tree(button="暂停", clock="")] * 2, True, "clock_missing", "none"),
+        ([qt_toggle()] * 2, False, "control_unavailable", "none"),
+        ([qt_toggle()] * 3, True, "clock_stalled", "button_pressed"),
+        ([qt_toggle(), qt_toggle(), qt_toggle("00:17")], True, "clock_jump", "button_pressed"),
+        ([qt_toggle(), qt_toggle(), tree(pid=42)], True, "evidence_changed", "button_pressed"),
+        ([qt_toggle(), qt_toggle(), tree("其他私有窗口.mov")], True, "snapshot_unavailable", "button_pressed"),
+        ([tree(), tree(), tree(button="暂停")], False, "clock_stalled", "input_posted_effect_unverified"),
+    ],
+)
+def test_unverified_media_reports_only_the_observed_failure_and_input_receipt(
+    media, frames, native, reason, receipt
+):
+    media.native_play = native
+    media.trees = list(frames)
+    result = run(media)
+    assert result["verification"] == "playback_unverified"
+    assert result["media"] == {"state": "unverified", "reason": reason, "input_receipt": receipt}
+    assert not media.trees
+    inputs = {"none": [], "button_pressed": ["play_file"], "input_posted_effect_unverified": ["play_pause"]}
+    assert posted(media) == ["open", *inputs[receipt]]
+    recent, = media.client.get("/home/media").raise_for_status().json()["recent"]
+    assert recent["reason"] == reason and recent["input_receipt"] == receipt
+    for sensitive in ["私密标签", "其他私有窗口", "敏感内容", "pid", media.controls[0]["path"]]:
+        assert sensitive not in str(result) + str(recent)
+
+
+def test_video_press_receipt_with_a_stationary_clock_is_not_retried(media):
+    media.native_play = True
+    media.trees = [tree("雾.mov"), tree("雾.mov"), tree("雾.mov", "暂停")]
+    result = run(media, "video")
+    assert result["verification"] == "playback_unverified"
+    assert result["media"] == {
+        "state": "unverified", "reason": "clock_stalled", "input_receipt": "button_pressed",
+    }
+    assert posted(media) == ["open", "play_file"] and len(media.probes) == 3
 
 
 def test_open_only_and_explicit_target_are_respected(media):

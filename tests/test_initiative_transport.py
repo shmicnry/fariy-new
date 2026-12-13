@@ -64,5 +64,10 @@ def test_apns_uses_matching_environment_and_distinguishes_rejected_devices(monke
         return SimpleNamespace(returncode=0, stdout=next(responses))
 
     monkeypatch.setattr(initiative_push.subprocess, "run", run)
-    send = lambda: initiative_push._send("cert", "key", {"environment":"sandbox", "token":"ab"*32}, {"aps":{}}, "sample")
+
+    def send():
+        return initiative_push._send(
+            "cert", "key", {"environment": "sandbox", "token": "ab" * 32}, {"aps": {}}, "sample"
+        )
+
     assert [send(), send(), send()] == ["sent", "invalid", "retry"]

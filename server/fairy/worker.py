@@ -1,7 +1,7 @@
 """Durable extractive study worker with heartbeat, locking, and crash backoff."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import logging
 import fcntl
 import json
@@ -20,6 +20,8 @@ from .autonomy import AutonomyService
 from .knowledge import KnowledgeService
 from .link_fetch import fetch_text
 from .models import recover_stale_invocations
+
+HOME_STALL_SECONDS = 300
 
 
 def status_path(state_dir):
@@ -44,14 +46,16 @@ def write_status(state_dir, payload):
             temporary.unlink(missing_ok=True)
 
 
-def read_status(state_dir):
+def read_status(state_dir, *, include_home=False):
     target = status_path(state_dir)
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
+    # Paired devices also use the generic status endpoint.
+    stalled = data.pop("home_stalled_seconds", None)
     pid = data.get("pid")
-    if not isinstance(pid, int):
+    if type(pid) is not int or pid <= 0:
         data["alive"] = False
         return data
     try:
@@ -61,6 +65,8 @@ def read_status(state_dir):
         data["alive"] = False
     except PermissionError:
         data["alive"] = True
+    if include_home and data["alive"] and type(stalled) is int and stalled >= HOME_STALL_SECONDS:
+        data["home_stalled_seconds"] = stalled
     return data
 
 
@@ -363,7 +369,9 @@ def tick(db):
     return False
 
 
-def run_cycle(db, autonomy, state_dir, started_at, cycle, *, check_initiative=True):
+def run_cycle(
+    db, autonomy, state_dir, started_at, cycle, *, check_initiative=True, heartbeat=None
+):
     error = None
     summary = {
         "model_invocations_recovered": 0,
@@ -411,7 +419,8 @@ def run_cycle(db, autonomy, state_dir, started_at, cycle, *, check_initiative=Tr
         except Exception as exc:
             # A push transport outage must not roll back the in-app message.
             summary["initiative_push_error"] = type(exc).__name__
-    write_status(
+    publish = heartbeat or write_status
+    publish(
         state_dir,
         {
             "pid": os.getpid(),
@@ -526,6 +535,45 @@ def home_cycle(db, state_dir, *, once=False, marker=None):
     return not changes["failures"]
 
 
+class _HomeWatch:
+    """Only the supervisor observes the Future and publishes the atomic heartbeat."""
+
+    def __init__(self):
+        self.pending = None
+        self.warned = False
+        self.latest = {}
+
+    @property
+    def busy(self):
+        return self.pending is not None and not self.pending.done()
+
+    def track(self, pending):
+        self.pending = pending
+        self.started = time.monotonic()
+        self.warned = False
+
+    def heartbeat(self, directory, payload):
+        self.latest = payload
+        if self.busy:
+            elapsed = int(time.monotonic() - self.started)
+            if elapsed >= HOME_STALL_SECONDS:
+                if not self.warned:
+                    logging.getLogger(__name__).warning("Home cycle stalled")
+                    self.warned = True
+                payload = {**payload, "home_stalled_seconds": elapsed}
+        write_status(directory, payload)
+
+    def finish_once(self, directory):
+        # Keep reporting a slow --once without repeating reminders or any work.
+        if self.pending is None:
+            return 0
+        while wait((self.pending,), timeout=60).not_done:
+            self.heartbeat(directory, {**self.latest, "heartbeat_at": now()})
+        if self.warned:
+            self.heartbeat(directory, {**self.latest, "heartbeat_at": now()})
+        return 0 if self.pending.result() else 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -535,7 +583,7 @@ def main():
     args = parser.parse_args()
     state_dir = args.state_dir or os.getenv("FAIRY_STATE_DIR", "var")
     if args.status:
-        status = read_status(state_dir)
+        status = read_status(state_dir, include_home=True)
         if status is None:
             print(json.dumps({"status": "missing", "alive": False}))
             return 1
@@ -560,7 +608,7 @@ def main():
     signal.signal(signal.SIGINT, stop)
 
     with WorkerLock(state_dir), ThreadPoolExecutor(max_workers=1, thread_name_prefix="fairy-home") as pool:
-        pending = None
+        watch = _HomeWatch()
         home_marker = _home_marker(state_dir)
         cycle = 0
         failures = 0
@@ -570,12 +618,23 @@ def main():
             due = time.monotonic() >= next_initiative
             if due:
                 next_initiative = time.monotonic() + 60
-            healthy = run_cycle(db, autonomy, state_dir, started_at, cycle, check_initiative=due)
+            healthy = run_cycle(
+                db,
+                autonomy,
+                state_dir,
+                started_at,
+                cycle,
+                check_initiative=due,
+                heartbeat=watch.heartbeat,
+            )
             # A slow reader or native app must not delay reminders and the worker heartbeat.
-            if due and not stopping and (pending is None or pending.done()):
-                pending = pool.submit(home_cycle, db, state_dir, once=args.once, marker=home_marker)
+            if due and not stopping and not watch.busy:
+                pending = pool.submit(
+                    home_cycle, db, state_dir, once=args.once, marker=home_marker
+                )
+                watch.track(pending)
             if args.once:
-                return 1 if pending is not None and not pending.result() else 0
+                return watch.finish_once(state_dir)
             failures = 0 if healthy else min(failures + 1, 5)
             delay = min(args.interval * (2**failures), 60)
             deadline = time.monotonic() + delay

@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 
 from .home import check_enabled
-from .home_library import terms
+from .home_library import coverage_location, terms
 from .home_spaces import require_tool
 from .service import fail
 from .store import Record
@@ -49,6 +49,8 @@ def _draft(session, topic_id, notes):
         WITH hits AS (
             SELECT p.id AS passage_id, k.id AS source_id, k.created_at,
                    k.payload::jsonb->>'title' AS title,
+                   k.payload::jsonb->>'source_type' AS source_type,
+                   k.payload::jsonb->'partial' AS partial,
                    CAST(k.payload::jsonb->>'version' AS int) AS version,
                    p.payload::jsonb->>'location' AS location, p.payload::jsonb->>'quote' AS quote,
                    (p.payload::jsonb->>'quote') ~ :pattern AS body_match
@@ -63,7 +65,7 @@ def _draft(session, topic_id, notes):
             ) AS rank
             FROM hits WHERE body_match OR title ~ :pattern
         )
-        SELECT source_id, title, version, passage_id, location, quote
+        SELECT source_id, title, version, passage_id, location, quote, source_type, partial
         FROM ranked WHERE rank <= 3
         ORDER BY rank, created_at DESC, source_id, passage_id LIMIT 24
         """),
@@ -72,6 +74,9 @@ def _draft(session, topic_id, notes):
     draft = [dict(row) for row in rows]
     changes = {}
     for item in draft:
+        item["location"] = coverage_location(
+            item["location"], item.pop("source_type"), item.pop("partial")
+        )
         version = item["version"]
         # Revocation removes earlier text. Only report version transitions and
         # current citation locations, never infer a passage-level textual diff.

@@ -64,7 +64,7 @@ def _instant(value):
 
 def _worker(directory, now):
     try:
-        raw = read_status(directory)
+        raw = read_status(directory, include_home=True)
     except (OSError, ValueError, OverflowError, AttributeError, TypeError):
         raw = {}
     item = raw if isinstance(raw, dict) else {}
@@ -89,7 +89,7 @@ def _worker(directory, now):
     else:
         state = "invalid"
     cycle = item.get("cycle")
-    return {
+    result = {
         "status": state,
         "advice": _HEALTH[state],
         "heartbeat_at": pulse.isoformat() if pulse else None,
@@ -97,6 +97,17 @@ def _worker(directory, now):
         "started_at": started.isoformat() if started else None,
         "cycle": cycle if type(cycle) is int and cycle >= 0 else None,
     }
+    # A rollback past startup invalidates wall-clock uptime but not a monotonic
+    # timeout. Only trust it while the same heartbeat is fresh and live.
+    if (
+        item.get("alive") is True
+        and item.get("status") in ("running", "degraded")
+        and age is not None
+        and -5 <= age <= 120
+        and "home_stalled_seconds" in item
+    ):
+        result["home_stalled_seconds"] = item["home_stalled_seconds"]
+    return result
 
 
 def _counts(s, space, now):

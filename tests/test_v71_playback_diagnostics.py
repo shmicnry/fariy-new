@@ -91,7 +91,12 @@ def test_slider_motion_alone_cannot_verify_progress(playback):
         assert home_media._snapshot(tree, QT, CLIP, title_unique=True) == (42, "toggle", 4, 60)
     result = play(*frames)
     assert result["verification"] == "playback_unverified"
-    assert result["media"] == {"state": "unverified"}
+    assert type(result["media"]) is dict
+    assert result["media"] == {
+        "state": "unverified",
+        "reason": "clock_stalled",
+        "input_receipt": "button_pressed",
+    }
     assert events == PROBES + ["play_file", "observe", "ax_tree"]
 
 

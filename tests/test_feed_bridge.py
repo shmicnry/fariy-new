@@ -194,7 +194,59 @@ def test_drift_while_dwelling_stops_before_any_keypress(bridge):
     assert [call["action"] for call in bridge.calls] == ["open", "observe", "observe"]
 
 
-def test_private_bridge_fields_are_not_persisted_or_visible_to_a_paired_device(owner_app, bridge):
+@pytest.mark.parametrize(
+    "hint, samples, confirmed",
+    [
+        ("111", ["111", "111"], True),
+        (TARGET, [TARGET, "111", "111"], True),
+        ("", ["", "111", "111"], True),
+        ("", [TARGET, TARGET, "111"], False),
+        ("111", [TARGET], False),
+        ("111", ["111", TARGET], False),
+        ("111", ["111", "222"], False),
+        ("111", ["111", ""], False),
+        (TARGET, ["111", "222"], False),
+    ],
+)
+def test_only_consistent_post_transition_samples_count(bridge, hint, samples, confirmed):
+    bridge.replies = [{"post_id": TARGET}] * 3 + [{"post_id": hint}]
+    bridge.replies.extend({"post_id": sample} for sample in samples)
+    request = Action(activity="douyin", action="browse", post_id=TARGET, count=2)
+    result = home_feed.browse(bridge.desktop, request, lambda: None, autonomous=False)
+    assert [call["action"] for call in bridge.calls] == [
+        "open", "observe", "observe", "next", *(["observe"] * len(samples)),
+    ]
+    assert bridge.calls[3] == {
+        "activity": "douyin", "action": "next", "bundle_id": "com.apple.Safari", "post_id": TARGET
+    }
+    assert result["verification"] == ("feed_verified" if confirmed else "feed_unverified")
+    assert result["post_ids"] == ([TARGET, "111"] if confirmed else [TARGET])
+    assert "hint" not in str(result) and SECRET not in str(result) and not bridge.replies
+
+
+def test_login_during_confirmation_aborts_without_a_second_key(bridge):
+    bridge.replies = [{"post_id": TARGET}] * 3 + [{"post_id": "111"}] * 2 + ["login_required"]
+    request = Action(activity="douyin", action="browse", post_id=TARGET, count=2)
+    with pytest.raises(HTTPException, match="login_required"):
+        home_feed.browse(bridge.desktop, request, lambda: None, autonomous=False)
+    assert [call["action"] for call in bridge.calls] == [
+        "open", "observe", "observe", "next", "observe", "observe",
+    ]
+
+
+def test_invalid_transition_sample_is_never_consumed(bridge):
+    bridge.replies = [{"post_id": TARGET}] * 3 + [{"post_id": PAGE}]
+    request = Action(activity="douyin", action="browse", post_id=TARGET, count=2)
+    with pytest.raises(HTTPException, match="mac_home_invalid_output") as caught:
+        home_feed.browse(bridge.desktop, request, lambda: None, autonomous=False)
+    assert SECRET not in str(caught.value)
+    assert [call["action"] for call in bridge.calls] == ["open", "observe", "observe", "next"]
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_private_bridge_fields_are_not_persisted_or_visible_to_a_paired_device(
+    owner_app, bridge, conflict
+):
     app, client = owner_app
     setup(client, activities=["douyin"], desktop_enabled=True)
     device = (
@@ -206,11 +258,18 @@ def test_private_bridge_fields_are_not_persisted_or_visible_to_a_paired_device(o
     )
     headers = {"Authorization": "Bearer " + device["token"]}
     cursor = client.get("/v2/events/head", headers=headers).json()["seq"]
-    bridge.replies = [{"post_id": TARGET}] * 3 + [{"post_id": "111"}, {"post_id": "222"}]
+    transition = ["111", "222"] if conflict else [TARGET, "222", "222"]
+    bridge.replies = [{"post_id": TARGET}] * 3 + [{"post_id": value} for value in transition]
     args = {"activity": "douyin", "action": "browse", "post_id": TARGET, "count": 2}
     result = action(client, **args).raise_for_status().json()
-    assert result["post_ids"] == [TARGET, "222"] and result["verification"] == "feed_verified"
-    assert SECRET not in str(result) + client.get("/v2/home/status").text
+    # The same-window sample (111) and the later observation (222) conflict.
+    # Neither can now be recorded as the verified destination.
+    if conflict:
+        assert result["post_ids"] == [TARGET] and result["verification"] == "feed_unverified"
+    else:
+        assert result["post_ids"] == [TARGET, "222"] and result["verification"] == "feed_verified"
+    responses = json.dumps(result) + client.get("/v2/home/status").text
+    assert "transition_hint" not in responses and '"111"' not in responses and SECRET not in responses
     assert "111" not in result["post_ids"] and not bridge.replies
     headers["Idempotency-Key"] = "device-attempt"
     assert client.get("/v2/home/status", headers=headers).status_code == 403
@@ -218,4 +277,4 @@ def test_private_bridge_fields_are_not_persisted_or_visible_to_a_paired_device(o
     for endpoint in [f"/v2/events?after={cursor}", "/v2/cognition/snapshot"]:
         data = client.get(endpoint, headers=headers).raise_for_status().text
         assert TARGET not in data and result["id"] not in data and SECRET not in data
-    assert len(bridge.calls) == 5
+    assert len(bridge.calls) == (5 if conflict else 6)

@@ -4,7 +4,10 @@ import asyncio
 import json
 
 from fairy.store import Record, Request
-from tests.test_p1 import factory, post  # noqa: F401
+from tests import test_p1
+from tests.test_p1 import post
+
+factory = test_p1.factory
 
 
 def test_pair_token_shown_once_and_replay(factory):

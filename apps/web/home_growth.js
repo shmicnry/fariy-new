@@ -20,7 +20,7 @@ export async function growthPanel(context) {
     for (const lesson of data.lessons) {
         const row = el('article', undefined, 'memory-row');
         row.append(el('h4', lesson.title + ' · 第 ' + lesson.version + ' 版'),
-            note(lesson.location + (lesson.partial ? ' · 仅读取前 32,000 字' : '')),
+            note(lesson.location + ((lesson.sample_truncated ?? lesson.partial) ? ' · 仅读取前 32,000 字' : '')),
             el('p', lesson.summary), note((lesson.verified ? '方法通过样例验证' : '只保留原文摘录') +
                 ' · 检查 ' + lesson.checks + ' 次 · 复习 ' + lesson.reviews + ' 次'));
         area.append(row);
@@ -35,6 +35,7 @@ export async function growthPanel(context) {
         const endpoint = path + '/skills/' + skill.id;
         row.append(el('h4', skill.title + ' · ' + skill.method),
             note(skill.example + ' · 检验 ' + skill.checks + ' 次 · 使用 ' + skill.uses + ' 次'));
+        if (skill.coverage) row.append(note('依据 · ' + skill.coverage));
         const actions = bar();
         const output = el('div');
         output.setAttribute('aria-live', 'polite');

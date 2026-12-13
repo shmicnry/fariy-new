@@ -5,7 +5,10 @@ from fairy import home_desktop
 from fairy.home_policy import help_text
 from fastapi import HTTPException
 
-from tests.test_home_media import media, qt_toggle, run, tree  # noqa: F401
+from tests import test_home_media
+from tests.test_home_media import qt_toggle, run, tree
+
+media = test_home_media.media
 
 
 def reject(media, monkeypatch, step, code="unsafe_focus", *, cancel=False):

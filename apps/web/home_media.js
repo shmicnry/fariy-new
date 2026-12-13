@@ -1,9 +1,33 @@
 const types = {read: '书籍', music: '音乐', video: '视频'};
 const labels = {reading: '阅读进度', progress: '播放进度已核实', unverified: '播放未核实', opened: '仅打开应用'};
 
+const checks = {
+    snapshot_unavailable: '无法核对文件、窗口或播放控件',
+    evidence_changed: '播放器、文件时长或控件状态与预期不符',
+    clock_missing: '没有读到播放时钟',
+    clock_stalled: '播放时钟没有前进',
+    clock_jump: '播放进度变化过小或出现跳变',
+    control_unavailable: '无法安全操作播放控件'
+};
+const receipts = {
+    none: 'Fairy 未按键，',
+    button_pressed: '已收到播放按钮回执，但',
+    input_posted_effect_unverified: '已发出播放控制按键，但'
+};
+
+function playbackNotice(media) {
+    if (media?.state !== 'unverified' ||
+        typeof media.reason !== 'string' || !Object.hasOwn(checks, media.reason) ||
+        typeof media.input_receipt !== 'string' || !Object.hasOwn(receipts, media.input_receipt)) return;
+    return receipts[media.input_receipt] + checks[media.reason] + '。请先核对播放器的画面和进度，避免重复按键。';
+}
+
 export function activitySummary(item) {
-    if ((item?.activity === 'music' || item?.activity === 'video') && item.action === 'start' &&
-        item.status === 'blocked' && item.verification === 'unsafe_focus') {
+    if ((item?.activity !== 'music' && item?.activity !== 'video') || item.action !== 'start') return item?.summary;
+    if (item.status === 'completed' && item.verification === 'playback_unverified') {
+        return playbackNotice(item.media) || item.summary;
+    }
+    if (item.status === 'blocked' && item.verification === 'unsafe_focus') {
         switch (item.playback_stage) {
             case 'initial_observe':
                 return '首次观察时发现当前窗口不适合操作，Fairy 未按下播放键。';
@@ -88,7 +112,7 @@ export async function mediaPanel({ui, state, space, bar, note, section, select, 
         if (!item) continue;
         const row = el('article', undefined, 'memory-row');
         row.append(el('h4', item.title + ' · ' + labels[entry.state]),
-            note(new Date(entry.at).toLocaleString('zh-CN')), el('p', entry.summary));
+            note(new Date(entry.at).toLocaleString('zh-CN')), el('p', playbackNotice(entry) || entry.summary));
         if (entry.quote) row.append(note(entry.location), el('blockquote', entry.quote));
         area.append(row);
     }

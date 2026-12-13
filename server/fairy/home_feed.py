@@ -1,4 +1,4 @@
-"""Bounded Douyin browsing. Only a change in the observed public ID counts."""
+"""Bounded Douyin browsing. Each transition needs two matching observations."""
 
 from time import sleep
 
@@ -23,30 +23,55 @@ def browse(desktop, request, check, *, autonomous):
             return ""
         return result.get("post_id", "")
 
-    for index in range(limit):
-        if index:
-            # Check for intervention after the dwell, then bind the expected ID
-            # in the same native process that will post exactly one key event.
-            sleep(3.0 if autonomous else 1.0)
-            if observe() != seen[-1]:
-                break
-            check()
-            desktop.perform("douyin", "next", application=application, post_id=seen[-1])
-
+    def samples():
         for attempt in range(3):
             if attempt:
                 sleep(0.35)
-            current = observe()
-            if current and (not seen or current != seen[-1]):
-                break
-        if not index and request.post_id and current != request.post_id:
-            fail(409, "document_mismatch")
-        if not current or current in seen:
+            yield observe()
+
+    def destination(previous):
+        # The same-window sample can veto a transition, but cannot prove it.
+        # Never put this transient ID in the activity or return it to a client.
+        hints = []
+        check()
+        desktop.perform(
+            "douyin", "next", application=application, post_id=previous,
+            _transition_hint=hints.append,
+        )
+        expected = hints[0] if hints and hints[0] != previous else ""
+        if expected in seen:
+            return ""
+        candidate = ""
+        for current in samples():
+            if expected and current != expected:
+                return ""
+            if candidate:
+                return candidate if current == candidate else ""
+            # The old page can still be visible while navigation settles.
+            if current and current != previous:
+                if current in seen:
+                    return ""
+                candidate = current
+        return ""
+
+    current = next((value for value in samples() if value), "")
+    if request.post_id and current != request.post_id:
+        fail(409, "document_mismatch")
+    if current:
+        seen.append(current)
+    while seen and len(seen) < limit:
+        # Check for intervention after the dwell, then bind the expected ID
+        # in the same native process that will post exactly one key event.
+        sleep(3.0 if autonomous else 1.0)
+        if observe() != seen[-1]:
+            break
+        current = destination(seen[-1])
+        if not current:
             break
         seen.append(current)
 
     confirmed = len(seen) == limit
-    reason = "" if confirmed else "作品编号缺失、重复或页面已变化，已停止切换。"
+    reason = "" if confirmed else "作品编号缺失、重复或未稳定，已停止切换。"
     return {
         "verification": "feed_verified" if confirmed else "feed_unverified",
         "application": application,

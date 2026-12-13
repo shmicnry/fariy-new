@@ -134,9 +134,11 @@ def _cloze(topic, quote):
     return None
 
 
-def _hits(s, info):
+def _hits(s, info, *, indexed_locations=False):
     topic = info["topic"]
-    for hit in home_library.search(s, topic, 60, space=info["space"]):
+    for hit in home_library.search(
+        s, topic, 60, space=info["space"], indexed_locations=indexed_locations
+    ):
         if _matches(topic, hit["title"], hit["quote"]):
             yield hit
 
@@ -166,7 +168,9 @@ def _live_question(s, item):
         "version": source["version"],
         "title": source["title"],
         "quote": part["quote"],
-        "location": part["location"],
+        "location": home_library.coverage_location(
+            part["location"], source.get("source_type"), source.get("partial")
+        ),
     }
     return plan, pair, citation
 
@@ -468,7 +472,8 @@ def _used(s, topic, cards):
 def _candidate(s, info, cards):
     seen = {card["source_ids"][0] for card in cards}
     used = _used(s, info["topic"], cards)
-    for hit in _hits(s, info):
+    # Match the stored passage, including legacy media with no display prefix.
+    for hit in _hits(s, info, indexed_locations=True):
         if hit["id"] in seen or _question_key(info["topic"], hit["quote"]) in used:
             continue
         passage_id = s.scalar(

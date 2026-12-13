@@ -290,3 +290,189 @@ def test_linked_lookup_cannot_reveal_a_withdrawn_parent(library, monkeypatch):
     assert result["gaps"] and not result["hits"]
     assert "北楼" not in json.dumps(result, ensure_ascii=False)
     assert "钟晓岚" not in json.dumps(result, ensure_ascii=False)
+
+
+_BUDGET = "海棠项目的预算为三万元。"
+_VERIFY = "交叉验证海棠项目的预算"
+
+
+def _evidence(session, count, *, shared=()):
+    for question, mode in [(_VERIFY, "sag2"), ("海棠项目", "wiki")]:
+        result = research(session, question, mode=mode, space="research", shared=shared)
+        assert len(result["hits"]) == count
+        assert all(set(hit) == {"id", "revision", "title", "version", "location", "quote"}
+                   for hit in result["hits"])
+        if mode == "wiki":
+            assert len(result["wiki"]["sections"]) == count
+            for index, part in enumerate(result["wiki"]["sections"], 1):
+                assert part["citation"] == index
+                assert result["hits"][index - 1]["id"] == part["source_id"]
+        else:
+            assert bool(result["gaps"]) == (count < 2)
+            if count == 1:
+                assert "第二份" in result["gaps"][0]
+
+
+def test_same_minutes_under_two_titles_do_not_cross_verify(library):
+    db, session = library
+    with db.tx() as writer:
+        for title in ("纪要原稿", "同一份纪要"):
+            home_library.put(db, writer, title, _BUDGET, space="research")
+    _evidence(session, 1)
+    with db.tx() as writer:
+        independent = home_library.put(db, writer, "财务复核", "财务复核。" + _BUDGET,
+                                       space="research")
+    _evidence(session, 2)
+    with db.tx() as writer:
+        home_library.revoke(writer, writer.get(Record, independent["id"]))
+    _evidence(session, 1)
+
+
+def test_layout_copy_legacy_versions_and_title_are_not_identity(library):
+    db, session = library
+    with db.tx() as writer:
+        original = home_library.put(db, writer, "归档", _BUDGET, space="research")
+        old = writer.get(Record, original["id"])
+        payload = json.loads(old.payload)
+        payload.pop("copy_sha256", None)  # an imported store predating normalized fingerprints
+        old.payload = json.dumps(payload)
+        home_library.put(db, writer, "另存", "  海棠项目的预算为\n三万元。", space="research")
+    _evidence(session, 1)
+    with db.tx() as writer:
+        replacement = home_library.put(db, writer, "另存", "补充。" + _BUDGET, space="research")
+    _evidence(session, 2)
+    with db.tx() as writer:
+        home_library.revoke(writer, writer.get(Record, replacement["id"]))
+        home_library.put(db, writer, "归档", "独立的签收单。" + _BUDGET,
+                         source_key="shelf:second", space="research")
+    _evidence(session, 2)
+
+
+def test_url_alias_and_its_local_reprint_form_one_origin(library):
+    db, session = library
+    with db.tx() as writer:
+        for title, key, url, body in [
+            ("公告", "web:1", "https://EXAMPLE.test/report/", _BUDGET),
+            ("公告副本", "web:2", "https://example.test/report", "附录。" + _BUDGET),
+            ("本地转载", "shelf:3", None, "附录。  " + _BUDGET),
+        ]:
+            home_library.put(db, writer, title, body, space="research", source_key=key, url=url)
+    _evidence(session, 1)
+    with db.tx() as writer:
+        home_library.put(db, writer, "第三来源", "原始批文。" + _BUDGET, space="research",
+                         source_key="web:4", url="https://example.test/approval")
+    _evidence(session, 2)
+
+
+def test_explicitly_shared_copy_cannot_corroborate_local_source(library):
+    db, session = library
+    with db.tx() as writer:
+        home_library.put(db, writer, "当地纪要", _BUDGET, space="research")
+        shared = []
+        for title, body in [("共享纪要", _BUDGET), ("复核纪要", "另一份记录。" + _BUDGET)]:
+            row = home_library.put(db, writer, title, body, space="work")
+            shared.append(row["id"])
+            home_spaces.grant(db, writer, writer.get(Record, row["id"]), "work",
+                              home_spaces.Grant(target="research", allow=True))
+    _evidence(session, 1)
+    _evidence(session, 1, shared=shared[:1])
+    _evidence(session, 2, shared=shared)
+    with db.tx() as writer:
+        home_spaces.grant(db, writer, writer.get(Record, shared[-1]), "work",
+                          home_spaces.Grant(target="research", allow=False))
+    _evidence(session, 1, shared=shared)
+
+
+def test_each_cross_checked_field_must_have_two_origins_and_can_reuse_quotes(library):
+    db, session = library
+    both = _BUDGET + "海棠项目的地点为北楼。"
+    question = "交叉验证海棠项目的预算和地点"
+    with db.tx() as writer:
+        home_library.put(db, writer, "一", both, space="research")
+        home_library.put(db, writer, "另存一", both, space="research")
+        home_library.put(db, writer, "二", "财务说明。" + _BUDGET, space="research")
+    result = research(session, question, space="research")
+    assert len(result["gaps"]) == 1 and "地点" in result["gaps"][0]
+    with db.tx() as writer:
+        home_library.put(db, writer, "二", "财务说明。" + both, space="research")
+    result = research(session, question, space="research", limit=2)
+    assert not result["gaps"] and len(result["hits"]) == 2
+    assert "三万元" in result["answer"] and "北楼" in result["answer"]
+
+
+def test_copy_fingerprints_used_once_per_version_before_the_result_limit(library, monkeypatch):
+    from fairy import home_compare
+
+    db, session = library
+    with db.tx() as writer:
+        for index in range(20):
+            home_library.put(db, writer, f"海棠项目的预算副本{index}", _BUDGET, space="research")
+        other = home_library.put(db, writer, "独立审计", "审计结论。" + _BUDGET, space="research")
+        data = json.loads(writer.get(Record, other["id"]).payload)
+        assert data["copy_sha256"] == home_compare.copy_sha256(data["text"])
+    # More copies than the old top-12 passage cap. Neither the retrieval
+    # rounds nor a subscribed topic should rehash a current, indexed book.
+    monkeypatch.setattr(home_compare, "copy_sha256", lambda _: pytest.fail("rehashed indexed source"))
+    for mode, question in (("sag2", _VERIFY), ("wiki", "海棠项目")):
+        answer = research(session, question, space="research", mode=mode, limit=2)
+        assert not answer["gaps"] and len(answer["hits"]) == 2
+        assert other["id"] in {hit["id"] for hit in answer["hits"]}
+        # The full request may yield zero candidates before the targeted round.
+        assert max(step["count"] for step in answer["steps"]) == 2
+        assert answer["steps"][-1]["count"] == 2
+
+
+def test_shared_matching_titles_are_not_shared_identity_and_grant_rechecked(library, monkeypatch):
+    from fairy import home_research
+
+    db, session = library
+    with db.tx() as writer:
+        home_library.put(db, writer, "同名纪要", _BUDGET, space="research")
+        source = home_library.put(db, writer, "同名纪要", "外部审计。" + _BUDGET, space="work")
+        home_spaces.grant(db, writer, writer.get(Record, source["id"]), "work",
+                          home_spaces.Grant(target="research", allow=True))
+    shared = [source["id"]]
+    _evidence(session, 2, shared=shared)
+    original = home_research._source_keys
+
+    def withdraw_during_check(*args):
+        keys = original(*args)
+        assert len(keys) == 2
+        with db.tx() as writer:
+            home_spaces.grant(db, writer, writer.get(Record, source["id"]), "work",
+                              home_spaces.Grant(target="research", allow=False))
+        return keys
+
+    monkeypatch.setattr(home_research, "_source_keys", withdraw_during_check)
+    result = research(session, _VERIFY, space="research", shared=shared)
+    assert result["gaps"] and len(result["hits"]) == 1
+    assert "外部审计" not in str(result) and source["id"] not in str(result)
+    assert max(step["count"] for step in result["steps"]) == 1
+    assert result["steps"][-1]["count"] == 1
+
+
+def test_legacy_copy_hash_is_streamed_once_and_revision_rechecked(library, monkeypatch):
+    from fairy import home_compare
+
+    db, session = library
+    with db.tx() as writer:
+        home_library.put(db, writer, "原始纪要", _BUDGET, space="research")
+        source = home_library.put(db, writer, "待修订", "私下复查。" + _BUDGET, space="research")
+        row = writer.get(Record, source["id"])
+        data = json.loads(row.payload)
+        del data["copy_sha256"]
+        row.payload = json.dumps(data)
+    original = home_compare.copy_sha256
+    calls = []
+
+    def replace_during_check(body):
+        calls.append(body)
+        with db.tx() as writer:
+            writer.get(Record, source["id"]).revision += 1
+        return original(body)
+
+    monkeypatch.setattr(home_compare, "copy_sha256", replace_during_check)
+    answer = research(session, _VERIFY, space="research")
+    assert calls == [data["text"]]
+    assert answer["rounds"] >= 2 and answer["gaps"] and len(answer["hits"]) == 1
+    assert "私下复查" not in str(answer) and source["id"] not in str(answer)
