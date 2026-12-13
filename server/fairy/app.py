@@ -44,7 +44,7 @@ from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
 from . import chat_douyin, chat_reminder_list
-from .chat_reminders import finish_chat_reminder, reminder_input
+from .chat_reminders import finish_chat_reminder, reminder_input, unparsed_wake_request
 from . import chat_voice
 from .link_fetch import fetch_text, validate_url
 from .mac_bridge import MacBridge
@@ -125,7 +125,8 @@ class ReceiptMemory(Strict):
 
 
 class ReceiptExecution(Strict):
-    status: Literal["no_receipt", "reminder_created", "reminder_rescheduled", "reminder_cancelled"]
+    status: Literal["no_receipt", "reminder_created", "reminder_rescheduled", "reminder_cancelled",
+                    "todo_created", "todo_rescheduled", "todo_cancelled"]
 
 
 class TurnReceipt(Strict):
@@ -207,6 +208,12 @@ class Card(Text):
     remind_at: str | None = None
     template_id: str | None = Field(default=None, max_length=100)
     template_revision: int | None = Field(default=None, ge=1)
+
+
+class CardResponse(Strict):
+    revision: int = Field(ge=1, strict=True)
+    action: Literal["complete", "snooze", "cancel"]
+    minutes: int | None = Field(default=None, ge=1, le=1440, strict=True)
 
 
 class CardTemplate(Strict):
@@ -530,9 +537,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         route = finished.get("model_route") or {}
         if route.get("provider") == "home":
             return finished  # No extra audio copy of private quotes or activity receipts.
-        voice_note = owner_chat and metadata.get("media_type") == "audio"
-        if (not (question or voice_note) or "reply_media_ref" in route or "voice_error" in route
+        if ("reply_media_ref" in route or "voice_error" in route
                 or finished["status"] != "completed" or not finished.get("reply")):
+            return finished
+        if not question and not (
+            owner_chat and not metadata.get("call_only") and not finished.get("reminder")
+            and metadata.get("media_type", "text") in ("text", "audio")
+            and chat_voice.choose_voice(text, finished["reply"], route) and voice.status()["local_tts"]
+        ):
             return finished
         # Speak the committed answer, including any source validation or action receipt.
         _, route = await chat_voice.render_voice_answer(finished["reply"], r["id"], voice, file_root)
@@ -559,7 +571,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if live_audio and chat_capabilities.checks_call_audio(text):
                 return service.finish_turn(r["id"], text="听得见，我在。", focus="确认通话声音",
                                            metadata={"provider": "reflex", "cloud_used": False})
-            reminder_text = reminder_input(text) if conversational and owner_chat else text
+            reminder_text = reminder_input(text, spoken=media_type == "audio") if conversational and owner_chat else text
             feature = chat_capabilities.feature_inquiry(reminder_text) if conversational else None
             if feature == "initiative" and owner_chat:
                 return service.finish_turn(r["id"], text=contact_answer(),
@@ -604,6 +616,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 reminder = finish_chat_reminder(service, {**r, "text": reminder_text}, timezone_name=timezone_name)
                 if reminder is not None:
                     return reminder
+                if unparsed_wake_request(reminder_text):
+                    return service.finish_turn(
+                        r["id"], text="这次我没能确认叫醒时间，还没建卡。请把日期和时间再说一遍，比如「明天早上七点叫我起床」。",
+                        metadata={"provider": "reminders", "cloud_used": False},
+                    )
                 study_topic = initiative.requested_study(text)
                 if study_topic is not None:
                     return service.finish_turn(r["id"], metadata={"provider": "learning", "cloud_used": False},
@@ -699,6 +716,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if (owner_chat and conversational and attachment is None and not metadata.get("call_only")
                     and not requested and not verified and service.attach_initiative_reply(r, context, snapshot)):
                 routing = "local_only"
+            if owner_chat and conversational and not metadata.get("call_only") and not attachment and not requested:
+                context["choose_reply_mode"] = True
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)
@@ -1390,6 +1409,13 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @api.get("/cards")
     def cards():
         return service.list("card")
+
+    @api.post("/cards/{id}/respond")
+    def respond_card(id: str, body: CardResponse, principal=Depends(auth), k=Depends(key)):
+        owner_only(principal)
+        if (body.action == "snooze") != (body.minutes is not None):
+            fail(422, "snooze_minutes_required_only_for_snooze")
+        return service.respond_card(id, body.revision, body.action, body.minutes, k)
 
     @api.get("/card-templates")
     def templates():

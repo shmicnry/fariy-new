@@ -51,7 +51,7 @@ def _public_text(home, url, revision, rid, task):
     return read_public_post(url, authorize)
 
 
-def read_public_post(url, check_redirect):
+def read_public_post(url, check_redirect, *, distinguish_gate=False):
     """Allow one official short-link mapping, never forward the redirect verbatim."""
     if not PUBLIC_POST.fullmatch(url):
         fail(422, "public_https_url_required")
@@ -78,6 +78,8 @@ def read_public_post(url, check_redirect):
         fail(422, code)
     if _LOGIN.search(content):
         fail(422, "login_required")
+    if distinguish_gate and re.search(r"请完成验证|安全验证|验证码|滑块|操作频繁|访问受限|captcha", content, re.I):
+        fail(422, "verification_required")
     if _DYNAMIC.search(content):
         fail(422, "public_article_unavailable")
     # A title, navigation menu or short-link landing page alone is not post evidence.

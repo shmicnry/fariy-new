@@ -8,7 +8,7 @@ import stat
 import unicodedata
 
 
-def is_assistant_name(name: str) -> bool:
+def is_assistant_name(name: str, *, spoken=False) -> bool:
     """Match an explicit address without adding private aliases to the model context."""
     def normalized(value):
         return unicodedata.normalize("NFKC", value).strip().casefold()
@@ -21,11 +21,17 @@ def is_assistant_name(name: str) -> bool:
         return False
     if name == normalized(read_persona().get("name", "")):
         return True
+    return _matches_alias(root, name, "aliases.json") or (
+        spoken and _matches_alias(root, name, "voice-aliases.json")
+    )
+
+
+def _matches_alias(root, name, filename):
     # An optional, bounded JSON array stored alongside the owner's identity.
     try:
         directory = os.open(Path(root) / "identity", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fd = os.open("aliases.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         finally:
             os.close(directory)
         with os.fdopen(fd, "rb") as stream:
@@ -37,7 +43,7 @@ def is_assistant_name(name: str) -> bool:
         return False
     if not isinstance(aliases, list) or len(aliases) > 32 or not all(isinstance(a, str) for a in aliases):
         return False
-    return any(name == normalized(alias) for alias in aliases)
+    return any(name == unicodedata.normalize("NFKC", alias).strip().casefold() for alias in aliases)
 
 
 def _description(value):

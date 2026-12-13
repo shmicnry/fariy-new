@@ -234,6 +234,7 @@ def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, mo
         assert request.url.path == "/api/chat"
         requests.append(json.loads(request.content)["messages"][-1]["content"])
         return httpx.Response(200, json={"done": True, "message": {"content": json.dumps({
+            "reply_mode": "voice" if recorded else "text",
             "reply": answer, "outcome": "answered", "escalation_reason": "none", "memories": []
         })}})
     app = create_app(postgres_url(), token="test", transport=httpx.MockTransport(local_model))

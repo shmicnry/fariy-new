@@ -71,6 +71,7 @@ class LocalAnswer(BaseModel):
     outcome: Literal["answered", "needs_cloud", "clarification", "refused"]
     escalation_reason: Literal["none", "capability_limit", "knowledge_gap"]
     memories: list[Candidate] = Field(default_factory=list, max_length=6)
+    reply_mode: Literal["text", "voice"] | None = None
 
     @model_validator(mode="after")
     def consistent(self):
@@ -478,6 +479,11 @@ class ModelRouter:
             "提议不等于保存，需要用户审阅。有提案时只说等待确认，绝不能说“我记住了”“已记住”或“已保存”。只输出符合此 JSON schema 的对象："
             + json.dumps(schema, ensure_ascii=False)
         )
+        if context.get("choose_reply_mode"):
+            instruction += (
+                "本轮由你自主选择 reply_mode，不用照搬对方的消息形式。通常用 text，特别是时间、清单和需要核对的细节。"
+                "当你觉得语气比文字更能传达安慰、亲近或轻松心情，且答复简短时可以选择 voice。遵从对方明确的形式要求。"
+            )
         if "turn_attention" in context:
             instruction += ("根据本轮焦点与表达选择回应。prior_owner_statement 是用户在另一段对话的有日期原话，"
                             "分清发言者与被描述的人：原话中提到别人的喜好或经历，回答时保留原话中的人物。"
@@ -949,6 +955,8 @@ class ModelRouter:
                     turn["id"], text, context, conf, snapshot, **({"preview": preview} if can_preview else {})
                 )
             result.reply = answer.reply
+            if context.get("choose_reply_mode") and answer.reply_mode and not grounded:
+                result.route["reply_mode"] = answer.reply_mode
             if attachment and attachment.get("format") in ("document", "video", "audio") and attachment["name"] not in result.reply:
                 result.reply += f"\n\n参考附件：《{attachment['name']}》"
             result.route.update(

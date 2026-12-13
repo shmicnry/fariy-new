@@ -115,12 +115,32 @@ TURN_DETAILS = """
     r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
     CASE WHEN page.role='user' THEN r.payload::jsonb->>'client_request_hash' END AS client_request_hash,
     CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{model_route,voice_error}' END AS voice_error,
+    CASE WHEN page.role='assistant' AND page.type='audio'
+              AND r.payload::jsonb#>>'{model_route,reply_voice_seconds}' ~ '^[1-9][0-9]{0,8}$'
+         THEN (r.payload::jsonb#>>'{model_route,reply_voice_seconds}')::int END AS voice_seconds,
     r.payload::jsonb->'reminder'->>'state' AS reminder_state,
+    CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,card_id}' IS NOT NULL
+              AND coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
+         THEN (
+            SELECT jsonb_build_object(
+                'state', CASE WHEN c.status<>'active' THEN c.status
+                              WHEN c.revision>1 THEN 'rescheduled' ELSE 'created' END,
+                'card_id', c.id, 'card_revision', c.revision, 'subtype', c.payload::jsonb->>'subtype',
+                'title', c.payload::jsonb->>'title', 'remind_at', c.payload::jsonb->>'remind_at',
+                'reminded_at', c.payload::jsonb->>'reminded_at', 'wake_up', c.payload::jsonb->'wake_up')
+            FROM records c WHERE c.id = r.payload::jsonb#>>'{reminder,card_id}'
+              AND c.scope='owner' AND c.kind='card' AND c.status IN ('active','completed','cancelled')
+              AND coalesce(c.payload::jsonb->>'chat_revision', c.revision::text)
+                  = coalesce(r.payload::jsonb#>>'{reminder,card_revision}', '1')
+         ) END AS card_reminder,
     CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,wake_up}' = 'true'
+              AND coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
               AND r.payload::jsonb#>>'{reminder,state}' IN ('created','rescheduled')
               AND EXISTS (SELECT 1 FROM records alarm
                           WHERE alarm.id = r.payload::jsonb#>>'{reminder,card_id}'
                             AND alarm.scope='owner' AND alarm.kind='card' AND alarm.status='active'
+                            AND coalesce(alarm.payload::jsonb->>'chat_revision', alarm.revision::text)
+                                = coalesce(r.payload::jsonb#>>'{reminder,card_revision}', '1')
                             AND alarm.payload::jsonb->>'remind_at' = r.payload::jsonb#>>'{reminder,remind_at}')
          THEN jsonb_build_object('state', r.payload::jsonb#>>'{reminder,state}',
              'card_id', r.payload::jsonb#>>'{reminder,card_id}',
@@ -430,7 +450,9 @@ class ConversationMessage(BaseModel):
     turn_status: str
     turn_error: str | None
     voice_error: str | None
+    voice_seconds: int | None = Field(None, ge=1)
     reminder_state: str | None
+    card_reminder: dict | None = None
     wake_reminder: dict | None
     reminder_options: list[str] | None
     retryable: bool | None

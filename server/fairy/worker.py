@@ -259,7 +259,7 @@ def refresh_due_source(db, autonomy, collector=fetch_text):
 
 
 def dispatch_due_reminders(db):
-    """Fire reminder/anniversary cards once at their due time, independent of study budget."""
+    """Notify once per schedule. Only the owner can mark a to-do completed."""
     service = Service(db)
     current = datetime.now(timezone.utc)
     fired = []
@@ -268,7 +268,8 @@ def dispatch_due_reminders(db):
             if row.status != "active":
                 continue
             data = json.loads(row.payload)
-            if data.get("subtype") not in ("reminder", "anniversary"):
+            timed_todo = data.get("subtype") == "todo" and data.get("todo_reminder") is True
+            if not timed_todo and data.get("subtype") not in ("reminder", "anniversary"):
                 continue
             remind_at = data.get("remind_at")
             if not remind_at or data.get("reminded_at"):

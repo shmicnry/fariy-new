@@ -172,3 +172,107 @@ def test_late_redirect_cannot_start_another_request(chat, monkeypatch):
     turn = send(client, f"{SHORT} 帮我看一下")
     assert turn["model_route"]["douyin_status"] == "unavailable"
     assert calls == [SHORT]
+
+
+def desktop(client, allowed=True):
+    setup(client, activities=["douyin", "desktop"], desktop_enabled=True)
+    client.put("/v2/config", json={"revision": 0, "mac_execute": True,
+                                   "mac_allowed_apps": ["Google Chrome" if allowed else "Safari"]}).raise_for_status()
+
+
+@pytest.mark.parametrize("kind", ["frame", "cover"])
+def test_visual_preview_is_local_only_after_official_mapping(chat, monkeypatch, kind):
+    from fairy import douyin_vision
+    _, client, fetched, summaries = chat
+    desktop(client)
+    viewed = []
+
+    def capture(url):
+        viewed.append(url)
+        return kind, "encoded_image"
+
+    async def local(router, url, timeout, body):
+        assert url.startswith("http://127.0.0.1:") or url.startswith("http://localhost:")
+        assert body["messages"][-1]["images"] == ["encoded_image"]
+        assert "某位作者" not in str(body) and SHORT not in str(body) and PAGE not in str(body)
+        return {"message": {"content": "蓝色背景中有一颗金色星星，颜色对比很鲜明。"}}
+
+    monkeypatch.setattr(douyin_vision, "capture", capture)
+    monkeypatch.setattr(ModelRouter, "_json", local)
+    first = send(client, SHARE, "a1", stream=True)
+    route = first["model_route"]
+    assert route["browser_status"] == kind and route["cloud_used"] is False
+    assert "金色星星" in first["reply"] and ("封面" if kind == "cover" else "一帧") in first["reply"]
+    assert "encoded_image" not in str(first)
+    assert send(client, SHARE, "a1")["id"] == first["id"] and viewed == [PAGE] and not summaries
+    assert fetched == [SHORT, PAGE]
+
+
+def test_browser_respects_policy_passive_shares_and_login(chat, monkeypatch):
+    from fairy import douyin_vision
+    _, client, fetched, _ = chat
+    desktop(client, allowed=False)
+    monkeypatch.setattr(douyin_vision, "capture", lambda *_: pytest.fail("browser disabled"))
+    send(client, SHARE)
+    assert not fetched
+    assert "文字" in send(client, SHARE + QUESTION)["reply"]
+    client.put("/v2/config", json={"revision": 1, "mac_execute": True,
+                                   "mac_allowed_apps": ["Google Chrome"]}).raise_for_status()
+    for words in ("不要打开 " + SHORT, "不要看，" + SHARE, "她说：" + SHARE):
+        send(client, words)
+    assert fetched == [SHORT, PAGE]
+    for message in ("登录后查看", "请完成安全验证"):
+        monkeypatch.setattr(link_fetch, "fetch_text", lambda url: message)
+        assert "星星" not in send(client, PAGE)["reply"]
+
+
+def test_browser_uses_dynamic_page_but_stops_at_verification(chat, monkeypatch):
+    from fairy import douyin_vision
+    _, client, _, _ = chat
+    desktop(client)
+    def fetch(url):
+        if url == SHORT:
+            raise link_fetch.RedirectDenied(302, PAGE)
+        raise ValueError("invalid_link_text")
+    monkeypatch.setattr(link_fetch, "fetch_text", fetch)
+    monkeypatch.setattr(douyin_vision, "capture", lambda target: ("verification", None))
+    first = send(client, SHARE + QUESTION)
+    assert first["model_route"]["browser_status"] == "verification"
+    assert "验证" in first["reply"] and "文案" in first["reply"] and "看到了" not in first["reply"]
+
+
+def test_visual_revocation_prevents_inference(chat, monkeypatch):
+    from fairy import douyin_vision
+    _, client, _, _ = chat
+    desktop(client)
+    def revoke(target):
+        setup(client, activities=["douyin"], desktop_enabled=False)
+        return "frame", "encoded_image"
+    monkeypatch.setattr(douyin_vision, "capture", revoke)
+    monkeypatch.setattr(ModelRouter, "_json", lambda *_: pytest.fail("vision after revoke"))
+    assert send(client, "你看这个 " + SHORT)["model_route"]["douyin_status"] == "not_allowed"
+
+
+def test_browser_rejects_unsafe_or_invalid_images_and_unsupported_claims(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from fairy import douyin_vision
+    from fairy.chat_douyin import request
+
+    assert request(SHARE + "这个抖音总结下")[0] == SHORT
+    assert douyin_vision.capture("https://example.org/video/123") == ("mismatch", None)
+    with pytest.raises(ValueError):
+        douyin_vision._unpack(json.dumps({"status": "frame", "image": "a" * 3000}))
+    assert douyin_vision._unpack('{"status":"login","image":"not used"}') == ("login", None)
+    cfg = {"ollama_base_url": "https://example.org"}
+    calls = []
+    async def wrong(*args):
+        calls.append(True)
+        return {"message": {"content": "我听到了歌声。"}}
+
+    router = SimpleNamespace(settings=SimpleNamespace(runtime=lambda: cfg), _json=wrong)
+    assert asyncio.run(douyin_vision.describe(router, "img", False)) is None
+    assert not calls
+    cfg["ollama_base_url"] = "http://127.0.0.1:11434"
+    assert asyncio.run(douyin_vision.describe(router, "img", True)) is None
+    assert len(calls) == 1

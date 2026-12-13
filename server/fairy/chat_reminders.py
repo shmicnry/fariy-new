@@ -167,24 +167,89 @@ def _request_parts(phrase):
     return task, ""
 
 
-def reminder_input(text):
+TODO_PREFIX = re.compile(
+    r"(?:(?:请|麻烦)?(?:你)?(?:帮我|给我)?(?:添加|加|记下|记|创建|新建|新增|设置)"
+    r"(?:一?[个条张项份])?待办(?:事项|卡片)?[，,：:\s]*|待办(?:事项|卡片)?[，,：:\s]+)"
+)
+TODO_SUFFIX = re.compile(r"(?:请|麻烦)?(?:你)?(?:帮我|给我)?把(.+?)(?:加入|添加到|加到)待办(?:事项|列表)?")
+NO_TODO_ALERT = re.compile(r"(?:请)?(?:不要|不用|不需要|别|无需|不必)(?:再|给我|定时|设置?)?提醒(?:我)?(?:了)?")
+
+
+def todo_parts(phrase):
+    """Require an explicit to-do marker. None for the time means no schedule was requested."""
+    if phrase.endswith(("吗", "么", "？", "?", "是什么意思", "怎么翻译", "怎么说", "这句话")):
+        return None
+    prefix = TODO_PREFIX.match(phrase)
+    if prefix:
+        body = phrase[prefix.end():].strip()
+    else:
+        suffix = TODO_SUFFIX.fullmatch(phrase)
+        if not suffix:
+            return None
+        body = suffix[1].strip()
+    if body.startswith(("怎么", "如何", "是什么", "有哪些", "有什么")):
+        return None
+    # A date in the task can be a deadline without authorizing an alert.
+    if NO_TODO_ALERT.search(body):
+        title = NO_TODO_ALERT.sub("", body).strip(",，、 ")
+        timing = expand_day(title)
+        if WHEN.fullmatch(timing) or RELATIVE.fullmatch(timing) or PART.fullmatch(timing):
+            return "", None
+        return title, None
+    # "记个待办，交材料，明天三点提醒我" and "待办：买菜，明早八点".
+    if "," in body:
+        title, tail = body.rsplit(",", 1)
+        tail = expand_day(tail.strip().removesuffix("提醒我").strip())
+        if (WHEN.fullmatch(tail) or RELATIVE.fullmatch(tail) or PART.fullmatch(tail)) and title.strip():
+            return title.strip(), tail
+    timed = request_parts(body)
+    if timed:
+        return timed
+    body = expand_day(body)
+    timing = RELATIVE.match(body) or WHEN.match(body) or PART.match(body)
+    if timing and timing[0]:
+        return TAIL.sub("", body[timing.end():]), timing[0]
+    return body, None
+
+
+def reminder_input(text, *, spoken=False):
     """Only strip an explicit address for local reminder handling, never for history."""
-    if not re.search("提醒|闹钟|叫醒|喊醒|起床|叫我|喊我|把我[叫喊]醒", text):
+    if not re.search("提醒|待办|闹钟|叫醒|喊醒|起床|叫我|喊我|把我[叫喊]醒", text):
         return text
-    address = re.match(r"^\s*([\w-]{1,32}?)(?:[ \t]*[,，、:：]\s*|[ \t]+|(?=今天|明天|后天|明早|今早))", text)
-    if address and is_assistant_name(address[1]):
+    address = re.match(r"^\s*([\w-]{1,32}?)(?:[ \t]*[,，、:：。]\s*|[ \t]+|"
+                       r"(?=今天|明天|后天|明早|今早|请|帮我|给我|记个待办|你[有会能可]))", text)
+    if address and is_assistant_name(address[1], spoken=spoken):
         return text[address.end():]
     return text
 
 
+WAKE_ACTION = r"(?:[叫喊]醒我|[叫喊]我(?:起床|起来)|把我[叫喊]醒|提醒我起床)"
+WAKE_END = r"(?:一下)?[,，]?(?:吧|吗|么|啊|呀|好吗|好不好|行吗|可以吗|谢谢你?)?[?？]?"
+WAKE_POLITE = r"(?:能不能|可不可以|能否|可以|能|记得)"
+
+
+def unparsed_wake_request(text):
+    """An incomplete or misheard wake request is never an execution receipt."""
+    words = unicodedata.normalize("NFKC", text).strip().rstrip("!。?")
+    check = re.sub(r"能不能|可不可以|好不好", "", words)
+    if re.search(r"别|不|禁止|取消|翻译|说|问|解释|为什么|[「」“”‘’]", check):
+        return False
+    return bool(re.fullmatch(
+        r".{0,24}(?:[今明后]天|明早|明晚|点|时|分钟后|\d:\d\d).{0,18}"
+        rf"{WAKE_ACTION}{WAKE_END}", words,
+    ))
+
+
 def wake_expression(phrase):
-    polite = r"(?:请问|麻烦|请)?(?:你)?(?:能不能|可以|能|记得)?(?:帮我)?(?:在)?"
-    action = r"(?:[叫喊]醒我|[叫喊]我起床|把我[叫喊]醒)"
-    end = r"(?:一下|吧|吗|么)?[?？]?"
+    polite = rf"(?:请问|麻烦|请)?(?:你)?{WAKE_POLITE}?(?:帮我)?(?:在)?"
     phrase = re.sub(r"(?<!\d) | (?!\d)", "", re.sub(r"[ \t]+", " ", phrase))
-    match = re.fullmatch(rf"{polite}(.*?)(?:的时候|(?<=[点分半刻])时)?[,，]?(?:请|记得)?{action}{end}", phrase)
+    match = re.fullmatch(
+        rf"{polite}(.*?)(?:的时候|(?<=[点分半刻])时)?[,，]?(?:请|你?{WAKE_POLITE})?{WAKE_ACTION}{WAKE_END}", phrase,
+    )
     if not match:
-        match = re.fullmatch(rf"{polite}{action}[,，]?(?:在)?(.*?){end}", phrase)
+        match = re.fullmatch(rf"{polite}{WAKE_ACTION}[,，]?(?:在)?(.*?){WAKE_END}", phrase)
+    if not match:
+        match = re.fullmatch(rf"{polite}提醒我(?:在)?(.*?)起床{WAKE_END}", phrase)
     if match:
         expression = expand_day(match[1].strip().removesuffix("钟"))
         if (PART.fullmatch(expression) or WHEN.fullmatch(expression) or RELATIVE.fullmatch(expression)):
@@ -207,6 +272,7 @@ def resolve_wake_time(expression, now):
 
 
 CANCEL = {"算了", "取消", "不用了", "取消提醒", "取消这个提醒", "把提醒取消", "不用提醒我了", "算了,不用提醒我了"}
+TODO_CANCEL = {"取消待办", "取消这个待办", "取消这条待办", "把待办取消"}
 REFERENCE = {"", "这个", "这件事", "那个", "那件事", "这件事情", "做这件事", "做那件事", "一下", "我一下"}
 CONFIRM = {"对", "对的", "是", "是的", "好", "好的", "确认", "没错"}
 MOVE = re.compile(r"(?:那就|那|请|帮我)?(?:把(?:这个|这条)?提醒)?改(?:到|成|为)(.+?)(?:吧)?$")
@@ -252,15 +318,20 @@ def apply_edit(service, session, reminder, reply):
     payload = json.loads(card.payload)
     if payload.get("reminded_at"):
         return None, "这条提醒已经到点并已送达提醒中心。需要再提醒一次，可以告诉我新的时间。"
-    if (payload.get("subtype") != "reminder" or payload.get("remind_at") != previous.get("remind_at")
+    if (payload.get("subtype") != previous.get("subtype", "reminder")
+            or payload.get("remind_at") != previous.get("remind_at")
             or card.revision != previous.get("card_revision", 1)):
         return None, changed
     if result["state"] == "pending":
         result["edit_target"] = source_id
         return result, reply
     payload["remind_at"] = result.get("remind_at")
+    payload.pop("chat_revision", None)
+    if payload["subtype"] == "todo":
+        payload["todo_reminder"] = bool(payload["remind_at"])
     if result["state"] == "cancelled":
         card.status = "cancelled"
+        payload["cancelled_at"] = datetime.now(timezone.utc).isoformat()
     card.payload = json.dumps(payload, ensure_ascii=False)
     card.revision += 1
     service.db.emit(session, "owner", "card.updated", {"id": card.id, "revision": card.revision})
@@ -284,11 +355,11 @@ def clarify_time(expression, phrase):
     return day + period + (timing[0][timing.start("h"):] if timing else "")
 
 
-def ask_for_title(service, turn, prior, expression, zone, due):
+def ask_for_title(service, turn, prior, expression, zone, due, subtype):
     candidate = re.fullmatch(r"我(?:要|需要|得|打算)([^，,。！？!?；;、\n]{2,80})[。！!]?", (prior or {}).get("text", ""))
     task = candidate[1] if candidate and not re.search("然后|还要|还得|或者|并且", candidate[1]) else ""
     snapshot = {prior["id"]: prior["revision"]} if task else None
-    reminder = {"state": "pending", "title": task, "expression": expression, "timezone": zone.key,
+    reminder = {"state": "pending", "title": task, "subtype": subtype, "expression": expression, "timezone": zone.key,
                 "awaiting_title": True}
     if due:
         reminder["fixed_time"] = due.isoformat()
@@ -296,23 +367,35 @@ def ask_for_title(service, turn, prior, expression, zone, due):
         reminder["suggested_source"] = snapshot
     when = due.strftime("%m月%d日 %H:%M") if due else ""
     reply = f"你想让我{when}提醒你“{task}”，对吗？" if task else f"{when}要提醒你做什么？"
+    if subtype == "todo" and expression is None:
+        reply = f"要把「{task}」记为待办吗？" if task else "要在待办里记下什么？"
     return service.finish_turn(turn["id"], text=reply, reminder=reminder, snapshot=snapshot)
 
 
 def finish_chat_reminder(service, turn, timezone_name=None):
     phrase = unicodedata.normalize("NFKC", turn["text"]).strip().strip("。!！").strip()
     wake = wake_expression(phrase)
-    parts = ("起床", wake) if wake is not None else request_parts(phrase)
+    todo = todo_parts(phrase)
+    parts = ("起床", wake) if wake is not None else todo or request_parts(phrase)
     draft_id = edit = snapshot = None
     prior = previous_turn(service, turn) if parts is None or parts[0] in REFERENCE else None
     previous = (prior or {}).get("reminder") or {}
-    wake_up = parts[0] == "起床" if parts is not None else previous.get("wake_up") is True
+    subtype = "todo" if todo else "reminder"
+    if parts is None:
+        subtype = previous.get("subtype", "reminder")
+    wake_up = subtype == "reminder" and (parts[0] == "起床" if parts is not None else previous.get("wake_up") is True)
+    cancelling = phrase in CANCEL or (subtype == "todo" and phrase in TODO_CANCEL)
     if parts is not None:
         task, expression = parts
+        if (not todo and task in REFERENCE and expression and previous.get("subtype") == "todo"
+                and previous.get("state") == "created" and not previous.get("remind_at")):
+            # The very next "明早九点提醒我" schedules the undated card in place.
+            subtype, task, edit = "todo", previous["title"], prior["id"]
+            timezone_name = previous.get("timezone") or timezone_name
     elif previous.get("state") == "pending":
         draft_id = prior["id"]
         timezone_name = previous.get("timezone") or timezone_name
-        if phrase in CANCEL:
+        if cancelling:
             return service.finish_turn(turn["id"], text="好的，已取消这次提醒请求。",
                                        reminder={"state": "cancelled"}, reminder_draft_id=draft_id)
         task, expression = previous["title"], previous["expression"]
@@ -339,13 +422,18 @@ def finish_chat_reminder(service, turn, timezone_name=None):
         task = previous["title"]
         edit = prior["id"]
         timezone_name = previous.get("timezone") or timezone_name
-        if phrase in CANCEL:
-            return service.finish_turn(turn["id"], text=f"好，已取消“{task}”的提醒。",
-                                       reminder={"state": "cancelled", "title": task, "edit": edit, "wake_up": wake_up})
+        if cancelling:
+            label = "待办" if subtype == "todo" else "提醒"
+            return service.finish_turn(turn["id"], text=f"好，已取消“{task}”的{label}。",
+                                       reminder={"state": "cancelled", "title": task, "edit": edit,
+                                                 "subtype": subtype, "wake_up": wake_up})
         move = MOVE.fullmatch(phrase)
-        if not move:
+        if subtype == "todo" and not previous.get("remind_at"):
+            expression = clarify_time("", move[1] if move else phrase)
+        elif not move:
             return None
-        expression = edit_expression(expand_day(move[1]), datetime.fromisoformat(previous["remind_at"]))
+        else:
+            expression = edit_expression(expand_day(move[1]), datetime.fromisoformat(previous["remind_at"]))
         if not expression:
             return None
     else:
@@ -355,16 +443,18 @@ def finish_chat_reminder(service, turn, timezone_name=None):
         return service.finish_turn(turn["id"], text="未能识别设备或服务器的时区，请检查时区设置后重新发送。")
     instant = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
     fixed_time = previous.get("fixed_time") if draft_id else None
-    if fixed_time:
+    if subtype == "todo" and expression is None:
+        due, question = None, None
+    elif fixed_time:
         due = datetime.fromisoformat(fixed_time)
         question = "这个时间已经过去了。想换到什么时候？" if due <= instant else None
     else:
         due, question = (resolve_wake_time if wake_up else resolve_time)(expression, instant)
-    if parts is not None and task in REFERENCE:
-        return ask_for_title(service, turn, prior, expression, zone, due)
+    if parts is not None and task in REFERENCE and not edit:
+        return ask_for_title(service, turn, prior, expression, zone, due, subtype)
     if not task or len(task) > 2000:
         return service.finish_turn(turn["id"], text="请把提醒内容和时间一起告诉我，例如“明天下午三点提醒我喝水”。")
-    reminder = {"title": task, "timezone": zone.key}
+    reminder = {"title": task, "timezone": zone.key, "subtype": subtype}
     zone_label = "北京时间" if zone.key == "Asia/Shanghai" else zone.key
     if wake_up:
         reminder["wake_up"] = True
@@ -375,10 +465,15 @@ def finish_chat_reminder(service, turn, timezone_name=None):
             reminder["suggested_source"] = snapshot
         reminder.update(state="pending", expression=expression, options=clarification_options(expression, instant))
         reply = f"关于“{task}”，{question}（{zone_label}）"
+    elif due is None:
+        reminder.update(state="created", remind_at=None)
+        reply = f"已记为待办「{task}」，还没定提醒时间。可以接着告诉我几点提醒你。"
     else:
         reminder.update(state="rescheduled" if edit else "created", remind_at=due.isoformat())
         reply = (f"好，“{task}”改到 {due:%Y-%m-%d %H:%M}（{zone_label}）提醒你。" if edit else
                  f"已创建“{task}”提醒，时间是 {due:%Y-%m-%d %H:%M}（{zone_label}）。")
-        if wake_up:
+        if subtype == "todo":
+            reply = f"待办「{task}」定在 {due:%m月%d日 %H:%M}（{zone_label}）提醒你。做完后点卡片确认。"
+        elif wake_up:
             reply = f"好，起床提醒定在 {due:%m月%d日 %H:%M}（{zone_label}）。请看手机上的闹钟或通知状态。"
     return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id, snapshot=snapshot)

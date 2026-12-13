@@ -2,6 +2,43 @@ import {linkSection} from './workspace.js';
 
 export const cardTypes = {note: '便笺', todo: '待办', reminder: '提醒', anniversary: '纪念日', approval: '事项确认'};
 
+export function isScheduledCard(card) {
+    return card.status === 'active' && !card.reminded_at && Number.isFinite(Date.parse(card.remind_at))
+        && (['reminder', 'anniversary'].includes(card.subtype)
+            || (card.subtype === 'todo' && card.todo_reminder === true));
+}
+
+export function renderCardActions(ui, card, preview, onUpdate) {
+    if (card.status !== 'active' || !['todo', 'reminder'].includes(card.subtype)) return;
+    const actions = ui.el('div', undefined, 'action-strip');
+    const respond = async fields => {
+        if (actions.inert || ui.viewSignal?.aborted) return false;
+        actions.inert = true;
+        try {
+            const updated = await ui.api('cards/' + encodeURIComponent(card.id) + '/respond', 'POST',
+                {revision: card.revision, ...fields});
+            if (ui.viewSignal?.aborted) return false;
+            onUpdate(updated);
+            ui.showToast?.(fields.action === 'complete' ? '已标记完成' : '已设置 10 分钟后提醒');
+            return false;
+        } catch (error) {
+            if (!ui.viewSignal?.aborted && error.message.includes('revision_conflict')) {
+                const latest = await ui.api('cards').catch(() => null);
+                const current = latest?.find(item => item.id === card.id);
+                if (current && !ui.viewSignal?.aborted) onUpdate(current);
+            }
+            throw error;
+        } finally {
+            actions.inert = false;
+        }
+    };
+    actions.append(
+        ui.button('确认完成', () => respond({action: 'complete'})),
+        ui.button('10 分钟后提醒我', () => respond({action: 'snooze', minutes: 10}), 'secondary'),
+    );
+    preview.append(actions);
+}
+
 export function renderCardPreview(ui, card, target, bodyText) {
     const {el} = ui;
     const badge = el('span', cardTypes[card.subtype] || '卡片', 'workspace-badge');

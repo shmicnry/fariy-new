@@ -1,6 +1,6 @@
 import {character, takeMindDestination, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
 import {renderCognitionGraph} from './explorers.js';
-import {renderCardTemplates} from './cards.js';
+import {isScheduledCard, renderCardActions, renderCardTemplates} from './cards.js';
 import {
     renderAssessments
 } from './assessments.js';
@@ -499,9 +499,9 @@ function scheduleReminders(cards, session = reminderSession) {
     if (!connected || session !== reminderSession) return;
     const active = new Set();
     for (const card of cards) {
-        if (!card.remind_at) continue;
+        if (!isScheduledCard(card)) continue;
         const at = Date.parse(card.remind_at);
-        if (!Number.isFinite(at) || at <= Date.now()) continue;
+        if (at <= Date.now()) continue;
         const key = `${card.id}:${card.remind_at}`;
         active.add(key);
         if (reminderTimers.has(key)) continue;
@@ -513,9 +513,12 @@ function scheduleReminders(cards, session = reminderSession) {
                 return;
             }
             reminderTimers.delete(key);
-            const current = await sessionStatus().catch(() => null);
-            if (!current?.authenticated || !connected || session !== reminderSession) return;
-            const meta = {text: `提醒：${card.title}`, routes: ['cards'], notify: true};
+            // A phone may have completed or moved this item while the tab was asleep.
+            const latest = await api('cards', 'GET', undefined, AbortSignal.timeout(10000)).catch(() => null);
+            if (!connected || session !== reminderSession || !latest) return;
+            const current = latest.find(item => item.id === card.id);
+            if (!current || !isScheduledCard(current) || current.remind_at !== card.remind_at) return;
+            const meta = {text: `提醒：${current.title}`, routes: ['cards'], notify: true};
             addNotification(
                 {id: `reminder:${key}`, type: 'card.reminder_due', created_at: new Date().toISOString()},
                 meta
@@ -1037,10 +1040,21 @@ async function renderRoute(route, ui) {
                 preview.append(el('p', '这个分类暂无卡片。', 'workspace-empty'));
                 return;
             }
+            const timing = card.status !== 'active' ? statusName(card.status)
+                : card.reminded_at ? (card.subtype === 'anniversary' ? '已提醒' : '已提醒，待确认')
+                : isScheduledCard(card) ? new Date(card.remind_at).toLocaleString('zh-CN') : '没有提醒时间';
             preview.append(el('span', types[card.subtype] || '自建卡片', 'workspace-badge'),
                 el('strong', card.title), el('p', card.text || ''),
-                el('small', card.remind_at ? new Date(card.remind_at).toLocaleString() : '没有提醒时间'));
+                el('small', timing));
             if (card.template) preview.append(el('small', '模板 ' + card.template.title + ' · v' + card.template.revision));
+            renderCardActions(ui, card, preview, updated => {
+                const index = cards.findIndex(item => item.id === updated.id);
+                if (index < 0 || updated.revision < cards[index].revision) return;
+                cards[index] = updated;
+                if (selectedCard?.id === updated.id) selectedCard = updated;
+                scheduleReminders(cards, session);
+                drawCards();
+            });
         };
         const drawCards = () => {
             const keyword = term.value.trim().toLocaleLowerCase();
@@ -1055,6 +1069,7 @@ async function renderRoute(route, ui) {
                 row.type = 'button';
                 row.title = card.title;
                 row.append(el('span', card.title));
+                if (card.status !== 'active') row.append(el('small', statusName(card.status)));
                 row.addEventListener('click', () => {
                     for (const entry of list.querySelectorAll('button')) entry.setAttribute('aria-pressed', String(entry === row));
                     select(card);
@@ -1086,7 +1101,7 @@ async function renderRoute(route, ui) {
         });
         controlLabel('卡片类别', subtype, p);
         controlLabel('卡片正文', text, p, {rows: 4, maxChars: 16000, required: true});
-        controlLabel('提醒时间（可选）', remindAt, p, '到点时，正在运行的网页或 PWA 会显示站内通知。');
+        controlLabel('提醒时间（可选）', remindAt, p, '待办、提醒和纪念日到点后会显示站内通知。');
         p.append(button('创建卡片', async () => {
             if (!validateFields(title, text, remindAt)) return false;
             await api('cards', 'POST', {
@@ -1521,6 +1536,8 @@ async function startSession() {
         savePreference(eventCursorKey, String(event.seq || initialCursor));
         if (event.type === 'card.reminder_due' && event.payload?.id) {
             event.id = `reminder:${event.payload.id}:${event.payload.remind_at}`;
+        } else if (event.type === 'card.created' || event.type === 'card.updated') {
+            api('cards').then(cards => scheduleReminders(cards, session)).catch(() => {});
         }
         const meta = eventMeta(event);
         if (meta?.notify) addNotification(event, meta);

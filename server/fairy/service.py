@@ -111,6 +111,7 @@ class Service:
                         "revision": record.revision,
                     }
                 if record and record.kind in (
+                    "card",
                     "memory",
                     "memory_proposal",
                     "link_import",
@@ -675,11 +676,10 @@ class Service:
                     data["reminder"] = dict(reminder)
                     if reminder["state"] == "created":
                         payload = self.card_payload(reminder["title"][:160], reminder["title"],
-                                                    "reminder", reminder["remind_at"])
+                                                    reminder.get("subtype", "reminder"), reminder["remind_at"])
                         if reminder.get("wake_up"):
                             payload["wake_up"] = True
-                        card = self.db.add(s, "owner", "card", payload)
-                        self.db.emit(s, "owner", "card.created", {"id": card.id})
+                        card = self._add_card(s, payload)
                         data["reminder"]["card_id"] = card.id
                         data["reminder"]["card_revision"] = card.revision
                 if data.get("owner_chat") and data.get("cognition"):
@@ -786,21 +786,66 @@ class Service:
             "action_authority": False,
         }
 
+    def _add_card(self, session, payload):
+        # A past date on an older to-do is not a new request to notify.
+        if payload["subtype"] == "todo" and payload["remind_at"]:
+            payload["todo_reminder"] = datetime.fromisoformat(payload["remind_at"]) > datetime.now(timezone.utc)
+        card = self.db.add(session, "owner", "card", payload)
+        self.db.emit(session, "owner", "card.created", {"id": card.id})
+        return card
+
     def custom_card(self, title, text, subtype, remind_at, key, template_id=None, template_revision=None):
         payload = self.card_payload(title, text, subtype, remind_at)
-        if template_id is None:
-            if template_revision is not None:
-                fail(422, "card_template_id_required")
-            return self.create("card", payload, key)
+        if template_id is None and template_revision is not None:
+            fail(422, "card_template_id_required")
         with self.db.tx() as s:
-            body = {"kind": "card", **payload, "template_id": template_id, "template_revision": template_revision}
+            body = {"kind": "card", **payload}
+            if template_id is not None:
+                body.update(template_id=template_id, template_revision=template_revision)
             cached = self.replay(s, key, body)
             if cached is not None:
                 return cached
-            payload["template"] = self.card_template_snapshot(s, template_id, template_revision, subtype)
-            record = self.db.add(s, "owner", "card", payload)
-            self.db.emit(s, "owner", "card.created", {"id": record.id})
-            result = view(record)
+            if template_id is not None:
+                payload["template"] = self.card_template_snapshot(s, template_id, template_revision, subtype)
+            result = view(self._add_card(s, payload))
+            self.remember_result(s, key, body, result)
+            return result
+
+    def respond_card(self, id, revision, action, minutes, key):
+        """Apply exactly one decision to a specific card under the owner writer lock."""
+        if action == "snooze":
+            if type(minutes) is not int or not 1 <= minutes <= 1440:
+                fail(422, "invalid_snooze_minutes")
+        elif action not in ("complete", "cancel") or minutes is not None:
+            fail(422, "invalid_card_response")
+        body = {"kind": "card_response", "id": id, "revision": revision, "action": action, "minutes": minutes}
+        with self.db.tx() as s:
+            cached = self.replay(s, key, body)
+            if cached is not None:
+                return cached
+            card = self.get(s, id, "card")
+            if card.status != "active" or card.revision != revision:
+                fail(409, "revision_conflict")
+            payload = json.loads(card.payload)
+            if payload.get("subtype") not in ("todo", "reminder"):
+                fail(422, "card_not_actionable")
+            # The last chat receipt remains valid across button actions. A new
+            # chat edit instead moves the receipt to the new assistant bubble.
+            payload.setdefault("chat_revision", card.revision)
+            if action == "snooze":
+                payload["remind_at"] = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+                payload.pop("reminded_at", None)
+                if payload["subtype"] == "todo":
+                    payload["todo_reminder"] = True
+            else:
+                card.status = "completed" if action == "complete" else "cancelled"
+                payload[card.status + "_at"] = now()
+                # Older mobile and Web clients use the timestamp as the active flag.
+                payload["remind_at"] = None
+            card.revision += 1
+            card.payload = json.dumps(payload, ensure_ascii=False)
+            self.db.emit(s, "owner", "card.updated", {"id": card.id, "revision": card.revision, "action": action})
+            result = view(card)
             self.remember_result(s, key, body, result)
             return result
 

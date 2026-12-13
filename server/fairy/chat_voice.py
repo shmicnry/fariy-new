@@ -70,6 +70,25 @@ def voice_reply_text(text):
     return words or None
 
 
+_PREFER_TEXT = re.compile(
+    r"(?:请勿|别|不(?:用|要|方便|能|想|愿意|需要)|禁止).{0,10}(?:语音|声音|听|朗读|读出来|念出来|说话)"
+    r"|(?:用|只|发|回|回复|想看|请|改成|换成)(?:我|条|个|纯)?(?:文字|文本)"
+    r"|(?:文字|文本)(?:回复|回我|回答|就(?:好|行|可以)|消息)|打字|静音"
+)
+
+
+def choose_voice(text, answer, route):
+    """Only spontaneous, short local dialogue can become an unsolicited voice note."""
+    if (route.get("provider") != "ollama" or route.get("cloud_used") or route.get("local_outcome") != "answered"
+            or route.get("answer_basis") or route.get("contact_status") or route.get("attachment_source_turn_id")):
+        return False
+    if _PREFER_TEXT.search(text):
+        return False
+    if len(answer) > 100 or re.search(r"https?://|\n|`|\d{4}|验证码|密码|账号|银行卡|提醒|待办|闹钟", answer):
+        return False
+    return route.get("reply_mode") == "voice"
+
+
 def compact_voice(audio):
     if len(audio) > 8_000_000:
         raise ValueError("oversized_voice")
@@ -92,6 +111,13 @@ def compact_voice(audio):
         except (OSError, subprocess.SubprocessError):
             pass
     return ".wav", audio
+
+
+def _voice_note(audio):
+    extension, compact = compact_voice(audio)
+    with wave.open(io.BytesIO(audio)) as wav:
+        seconds = max(1, round(wav.getnframes() / wav.getframerate()))
+    return extension, compact, seconds
 
 
 def _publish(file_root, name, audio):
@@ -124,9 +150,9 @@ async def render_voice_answer(answer, turn_id, voice, file_root, *, verbatim=Fal
     try:
         async with asyncio.timeout(VOICE_TIMEOUT_SECONDS):
             if words == _GREETING:
-                extension, audio = await asyncio.to_thread(voice.chat_greeting, words, compact_voice)
+                extension, audio, seconds = await asyncio.to_thread(voice.chat_greeting, words, _voice_note)
             else:
-                extension, audio = await asyncio.to_thread(lambda: compact_voice(voice.speak(words)))
+                extension, audio, seconds = await asyncio.to_thread(lambda: _voice_note(voice.speak(words)))
         name = f"Fairy-语音-{UUID(turn_id)}{extension}"
         # A late result after timeout or cancellation must never publish a file.
         _publish(file_root, name, audio)
@@ -134,7 +160,7 @@ async def render_voice_answer(answer, turn_id, voice, file_root, *, verbatim=Fal
         return answer, {"voice_error": "voice_timeout"}
     except (HTTPException, OSError, ValueError, wave.Error, EOFError):
         return answer, {"voice_error": "voice_unavailable"}
-    return answer, {"reply_type": "audio", "reply_media_ref": name}
+    return answer, {"reply_type": "audio", "reply_media_ref": name, "reply_voice_seconds": seconds}
 
 
 def attach_voice_receipt(service, finished, route):

@@ -3731,6 +3731,74 @@
         }
       }
     },
+    "/cards/{id}/respond": {
+      "post": {
+        "summary": "Respond Card",
+        "operationId": "respond_card_cards__id__respond_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardResponse"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/card-templates": {
       "get": {
         "summary": "Templates",
@@ -12401,6 +12469,44 @@
         ],
         "title": "Card"
       },
+      "CardResponse": {
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "snooze",
+              "cancel"
+            ],
+            "title": "Action"
+          },
+          "minutes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1440.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minutes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision",
+          "action"
+        ],
+        "title": "CardResponse"
+      },
       "CardTemplate": {
         "properties": {
           "title": {
@@ -13154,6 +13260,18 @@
             ],
             "title": "Voice Error"
           },
+          "voice_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice Seconds"
+          },
           "reminder_state": {
             "anyOf": [
               {
@@ -13164,6 +13282,18 @@
               }
             ],
             "title": "Reminder State"
+          },
+          "card_reminder": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Card Reminder"
           },
           "wake_reminder": {
             "anyOf": [
@@ -15434,7 +15564,10 @@
               "no_receipt",
               "reminder_created",
               "reminder_rescheduled",
-              "reminder_cancelled"
+              "reminder_cancelled",
+              "todo_created",
+              "todo_rescheduled",
+              "todo_cancelled"
             ],
             "title": "Status"
           }
