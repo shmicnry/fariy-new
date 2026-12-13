@@ -11,6 +11,64 @@ OVERVIEW = re.compile(
     r"|what can you do(?: for me)?", re.IGNORECASE
 )
 
+# Only whole questions take the local path. Commands, quotations and requests to
+# contact other people must keep their original routing.
+_CONTACT_CHARS = str.maketrans("妳會來嗎動聯繫發對話給開關", "你会来吗动联系发对话给开关")
+_CHAT = r"(?:聊聊天|聊两句|聊天|说话|聊聊)"
+_CONTACT = (
+    rf"(?:主动(?:一点)?|自己(?:主动)?|先)(?:来)?(?:找我{_CHAT}?|联系我|(?:跟|和)我{_CHAT}|"
+    r"(?:给我|向我)?发(?:一?[个条])?消息|发起(?:对话|聊天)|开口|聊天)"
+    rf"|来找我{_CHAT}?|主动联系"
+)
+_CONTACT_QUESTION = re.compile(
+    r"(?:fairy[,、\s]*)?(?:请问)?(?:"
+    r"(?:(?:为什么|怎么)你?|你(?:为什么|怎么)?)?(?:就|难道|现在|一直|都|从来都?)?"
+    r"(?:会不会|能不能|可不可以|可以|会|能|不会|不能|不可以|不|有没有|没有|支持|是不是不会|是不是不能)"
+    rf"(?:{_CONTACT})(?:的能力|这个功能)?"
+    r"|(?:你)?(?:是不是|难道)?只能等我(?:来)?(?:找你|联系你|先开口)"
+    r"|(?:你(?:的)?)?主动(?:联系|消息)(?:功能)?(?:开了|开启了|打开了|关了|关闭了|开着|启用了)"
+    r")(?:吗|嘛|么|呢|呀|啊|吧)?"
+)
+
+
+def _contact_phrase(text):
+    return unicodedata.normalize("NFKC", text).translate(_CONTACT_CHARS).strip().lower()
+
+
+def asks_about_contact(text):
+    words = _contact_phrase(text)
+    phrase = words.rstrip("。?!").strip()
+    if "不" in phrase and "?" not in words and not re.search(r"为什么|怎么|是不是|能不能|会不会|可不可以|[吗嘛么呢]$", phrase):
+        return False
+    return _CONTACT_QUESTION.fullmatch(phrase) is not None
+
+
+def mentions_contact(text):
+    words = _contact_phrase(text)
+    return bool(re.search(rf"你(?:现在|以后|怎么|为什么)?(?:能|会|可以|不会|不能|不)?(?:{_CONTACT})"
+                          r"|你(?:是不是)?只能等我|主动(?:联系|消息)(?:功能|设置|开关)", words))
+
+
+def contact_answer(prefs, pause, worker_ready):
+    if pause == "disabled":
+        return ("我可以在聊天里主动给你留言。现在主动联系已关闭，想开启的话，可以在网页版「Fairy 的家」"
+                "的「求助与安静时段」勾选「允许 Fairy 主动发消息」，再保存联系设置。")
+    limits = f"每天最多 {prefs['daily_limit']} 次，每周最多 {prefs['weekly_limit']} 次。"
+    start, end = prefs["quiet_start"], prefs["quiet_end"]
+    quiet = f"北京时间 {start} 到 {end} 是安静时段。" if start != end else ""
+    if pause == "snoozed":
+        return "主动联系已开启，今天已暂停。我会等暂停结束，再看有没有合适的事来找你。"
+    if pause == "quiet":
+        return f"主动联系已开启。现在是安静时段，北京时间 {end} 之前我会保持安静。"
+    if pause in ("daily", "weekly"):
+        period = "今天" if pause == "daily" else "本周"
+        return f"主动联系已开启，{period}已经达到发送上限了。{limits}"
+    if not worker_ready:
+        return f"主动联系已开启，但我现在无法确认后台正常运行，可能发不出新消息。{quiet}{limits}"
+    example = "跟进我们没聊完的事，或是" if prefs["reflection_enabled"] else ""
+    return (f"我可以主动来找你呀。比如{example}在纪念日给你留句话。"
+            f"主动联系已开启，有合适的事我才会在聊天里发消息。锁屏提醒还需要单独配置。{quiet}{limits}")
+
 
 def asking_for_overview(text):
     text = unicodedata.normalize("NFKC", text).strip().rstrip("。?!！").strip()
@@ -31,6 +89,8 @@ def describes_tools(text):
 
 
 def feature_inquiry(text):
+    if asks_about_contact(text):
+        return "initiative"
     phrase = unicodedata.normalize("NFKC", text).strip().lower().rstrip("。?!！").strip()
     if re.fullmatch(r"(?:fairy[,， ]*)?(?:请问)?(?:你)?(?:现在)?(?:会不会|能不能|可以|会|能)(?:唱歌|唱首歌|唱一首歌)(?:给我听)?(?:吗|嘛|么|呢|呀|啊)?|(?:请|给我)?唱(?:一)?首歌(?:给我听)?(?:吧|好吗)?", phrase):
         return "singing"

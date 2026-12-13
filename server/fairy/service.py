@@ -265,7 +265,7 @@ class Service:
             for turn in recent:
                 d = json.loads(turn.payload)
                 route = d.get("model_route") or {}
-                if route.get("provider") in ("iphone_location", "home"):
+                if route.get("provider") in ("iphone_location", "home") or route.get("contact_status"):
                     continue  # Private receipts and quotations never enter future model prompts.
                 origin = route.get("attachment_source_turn_id")
                 if not origin and d.get("media_type") in ("image", "file", "video"):

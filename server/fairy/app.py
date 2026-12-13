@@ -461,6 +461,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "retrieval_mode": "ollama_semantic_rerank_with_local_character_fallback",
             "semantic_available": True,
         }
+    def contact_answer():
+        prefs, pause = initiative.contact_status(db)
+        ready = worker_summary(app.state.worker_state_dir)["status"] == "running"
+        return chat_capabilities.contact_answer(prefs, pause, ready)
+
     def chat_actions(owner):
         speech = voice.status()
         calling = bool(speech.get("local_asr") and speech.get("local_tts"))
@@ -546,6 +551,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         snapshot = {}
         attachment_route = {}
         tone = None
+        includes_contact = False
         try:
             media_type = metadata.get("media_type", "text")
             conversational = media_type in ("text", "audio")
@@ -553,6 +559,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return service.finish_turn(r["id"], text="听得见，我在。", focus="确认通话声音",
                                            metadata={"provider": "reflex", "cloud_used": False})
             feature = chat_capabilities.feature_inquiry(text) if conversational else None
+            if feature == "initiative" and owner_chat:
+                return service.finish_turn(r["id"], text=contact_answer(),
+                                           metadata={"provider": "capabilities", "cloud_used": False,
+                                                     "contact_status": True})
             if feature and owner_chat:
                 actions = chat_actions(owner_chat)
                 reply = (chat_capabilities.singing_answer("voice" in actions) if feature == "singing" else
@@ -561,8 +571,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                                            metadata={"provider": "capabilities"})
             if conversational and chat_capabilities.asking_for_overview(text):
                 actions = chat_actions(owner_chat)
+                if owner_chat:
+                    actions["initiative"] = contact_answer()
                 reply = "你可以这样用我：\n\n" + "\n\n".join(actions.values())
-                return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities"})
+                return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities",
+                                                                         "contact_status": owner_chat})
             if conversational and owner_chat:
                 if media_type == "text" and not metadata.get("call_only") and not metadata.get("media_ref"):
                     local = await asyncio.to_thread(home_chat.answer, home, text, r["id"])
@@ -648,8 +661,13 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     context["assistant_expression"]["conversation_tone"] = {
                         "tone": tone["tone"], "strength": tone["strength"],
                     }
-            if attachment is None and chat_capabilities.describes_tools(text):
-                context["chat_capabilities"] = list(chat_actions(owner_chat).values())
+            if attachment is None:
+                actions = chat_actions(owner_chat) if chat_capabilities.describes_tools(text) else {}
+                if owner_chat and conversational and chat_capabilities.mentions_contact(text):
+                    includes_contact = True
+                    actions["initiative"] = "主动联系（当前设置）" + contact_answer()
+                if actions:
+                    context["chat_capabilities"] = list(actions.values())
             verified = any(entry.get("recall_mode") == "source_lookup" for entry in context["entries"])
             if requested or any(item["recall_mode"] == "source_lookup" for item in recalled):
                 context["source_check"] = "verified" if verified else "no_matching_original"
@@ -676,6 +694,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             return service.finish_turn(r["id"], error="model_failed", snapshot=snapshot)
         if tone and result.reply and result.route.get("provider") == "ollama" and not result.route.get("cloud_used"):
             result.route["conversation_tone"] = tone
+        if includes_contact:
+            result.route["contact_status"] = True
         return service.finish_turn(
             r["id"],
             text=result.reply,
@@ -1610,7 +1630,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     from .home_study import study_routes
     from .home_compare import compare_routes
     from .home_life import life_routes
-    from .home_continuity import continuity_routes
+    from .home_continuity import continuity_routes, worker_summary
 
     api.include_router(wechat_routes(home, file_owner, web_login))
     api.include_router(match_routes(home, file_owner, key))

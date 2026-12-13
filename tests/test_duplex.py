@@ -1117,6 +1117,20 @@ def test_private_video_requests_current_frame_and_routes_it_to_local_vision(fact
         assert image not in client.get("/v2/sessions/legacy/messages").text
 
 
+def test_camera_call_uses_local_contact_status_without_requesting_an_image(factory):
+    app, client = factory()
+    fake_voice(app, transcript="你不会自己来找我吗")
+    with client.websocket_connect("/v2/duplex/ws") as ws:
+        ws.send_json({"type": "auth", "token": "test", "topic_id": "legacy", "routing": "local_only"})
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"type": "camera_mode", "enabled": True})
+        ws.send_bytes(LOUD * 32)
+        ws.send_bytes(SILENT * 35)
+        event, _ = drain(ws, lambda m: m["type"] in ("request_frame", "error", "reply"))
+        assert event["type"] == "reply" and "已关闭" in event["text"]
+        assert event["route"]["provider"] == "capabilities"
+
+
 def test_video_http_fallback_uses_the_same_local_vision_path(factory):
     import base64
     import json

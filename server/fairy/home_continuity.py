@@ -62,7 +62,8 @@ def _instant(value):
     return None
 
 
-def _worker(directory, now):
+def worker_summary(directory, now=None):
+    now = now or _now()
     try:
         raw = read_status(directory, include_home=True)
     except (OSError, ValueError, OverflowError, AttributeError, TypeError):
@@ -325,7 +326,7 @@ def continuity_routes(home, owner, state_dir=None):
             board = _board(s, space, now, offset)
         return {
             **board,
-            "worker": _worker(directory, now),
+            "worker": worker_summary(directory, now),
             "home_cycle": read_home_status(directory),
         }
 

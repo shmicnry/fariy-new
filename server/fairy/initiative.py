@@ -208,16 +208,20 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
     return data
 
 
-def _locale_allowed(prefs, current):
+def _pause_reason(prefs, current):
     if not prefs["enabled"]:
-        return False
+        return "disabled"
     snooze = _instant(prefs.get("snoozed_until"))
     if snooze and current < snooze:
-        return False
+        return "snoozed"
     local = current.astimezone(ZONE).strftime("%H:%M")
     start, end = prefs["quiet_start"], prefs["quiet_end"]
     quiet = start <= local < end if start <= end else local >= start or local < end
-    return not quiet
+    return "quiet" if quiet else None
+
+
+def _locale_allowed(prefs, current):
+    return _pause_reason(prefs, current) is None
 
 
 def observe_completed_turn(db, s, turn, data):
@@ -440,15 +444,29 @@ def revoke_derived(db, s, ids):
             affected.add(row.id)
 
 
-def _budget(s, prefs, current, last_owner):
+def _limit_reason(s, prefs, current):
     today = current.astimezone(ZONE).date()
     monday = today - timedelta(days=today.weekday())
     start = datetime.combine(monday, time.min, ZONE).astimezone(timezone.utc)
     rows = s.scalars(_latest(_records("initiative_attempt", Record.created_at >= start.isoformat()))).all()
     if len(rows) >= prefs["weekly_limit"]:
-        return False
+        return "weekly"
     today_count = sum(_instant(row.created_at).astimezone(ZONE).date() == today for row in rows)
     if today_count >= prefs["daily_limit"]:
+        return "daily"
+    return None
+
+
+def contact_status(db):
+    """Report settings and current pauses without reserving a message or reading any chat."""
+    current = _clock()
+    with db.sessions() as s:
+        prefs = _prefs(s)
+        return prefs, _pause_reason(prefs, current) or _limit_reason(s, prefs, current)
+
+
+def _budget(s, prefs, current, last_owner):
+    if _limit_reason(s, prefs, current):
         return False
     last_reply = _instant(last_owner.created_at)
     unanswered = s.scalars(_latest(_records("initiative_attempt", Record.created_at > last_reply.isoformat())).limit(12)).all()

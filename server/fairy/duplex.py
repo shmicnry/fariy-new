@@ -28,7 +28,7 @@ from uuid import uuid4
 from fastapi import HTTPException, WebSocket
 from pydantic import ValidationError
 
-from . import initiative
+from . import chat_capabilities, initiative
 from .call_intents import call_fact, call_intent
 from .chat_voice import compact_voice
 from .device_location import DeviceLocation, location_answer
@@ -277,7 +277,8 @@ class DuplexSession:
                 self.heard_call_followup = None
             if self.call_only and initiative.pauses_call_followup(text):
                 self.call_followups_paused = True
-            if self.camera_enabled and intent is None:
+            if self.camera_enabled and intent is None and not (
+                    options.get("owner_chat") and chat_capabilities.asks_about_contact(text)):
                 request_id = uuid4().hex
                 frame = asyncio.get_running_loop().create_future()
                 self.frame_request = (request_id, frame)
