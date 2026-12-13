@@ -153,6 +153,31 @@ main:is([data-route="chat"],[data-route="duplex"]) .conversation .assistant-mess
     border: 0; padding: 4px 0; background: transparent; color: var(--ink);
 }
 .chat-timeline .conversation > small { display: block; color: var(--muted); font-size: 12px; }
+.workspace-view .task-card {
+    --accent: #245ace; --accent-hover: #1c47af; --accent-soft: #edf4ff;
+    display: grid; gap: 6px; width: min(100%, 24rem); min-width: 0;
+    padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--surface-raised); color: var(--ink); overflow-wrap: anywhere;
+}
+.task-card .task-time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.task-card > strong { font-size: 16px; font-weight: 600; line-height: 1.45; }
+.task-card > p { margin: 0; color: var(--ink-secondary); white-space: pre-wrap; }
+.task-card .task-actions { margin-top: 5px; }
+.task-card .task-actions > button { min-height: 40px; }
+.task-card .task-actions > .button-primary { color: #fff; }
+.task-card.task-due { border-color: #cadcfb; }
+.task-due .task-time { color: var(--accent); }
+.task-due .task-actions > button { flex: 1 1 7rem; }
+.task-scheduled .task-actions > button { min-height: 32px; padding: 0 9px; font-weight: 500; }
+.task-card:is(.task-completed,.task-cancelled) {
+    padding-block: 10px; border-color: transparent; background: var(--surface-muted); color: var(--muted);
+}
+.task-card:is(.task-completed,.task-cancelled) > strong { font-size: 14px; font-weight: 500; }
+@media (prefers-color-scheme: dark) {
+    .workspace-view .task-card { --accent-soft: #203b62; }
+    .task-card.task-due { border-color: #354e72; }
+    .task-due .task-time, .task-card button.button-secondary:hover:not(:disabled) { color: #abcaff; }
+}
 .chat-timeline .chat-composer > .field { margin: 8px 0; }
 .chat-timeline .chat-composer > .compose-progress { margin: 5px 0 0; font-size: 12px; }
 .duplex-room .duplex-capabilities { gap: 6px 12px; }

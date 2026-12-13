@@ -68,7 +68,10 @@ def test_timed_todo_due_once_then_snooze_and_complete(owner_app, monkeypatch):
     assert respond(client, card, "snooze", "later", minutes=10).json() == snoozed
     assert respond(client, card, "snooze", "later", minutes=11).status_code == 409
     assert respond(client, card, "complete").status_code == 409
-    updated = history(client)[-1]["card_reminder"]
+    messages = history(client)
+    assert not messages[-1]["card_reminder"] and messages[-1]["reminder_state"] == "due"
+    assert not snoozed.get("due_turn_id")
+    updated = messages[1]["card_reminder"]
     assert updated["state"] == "rescheduled" and updated["card_revision"] == snoozed["revision"]
     assert updated["remind_at"] == snoozed["remind_at"]
     assert dispatch_at(app, monkeypatch, datetime.fromisoformat(snoozed["remind_at"])) == [card["id"]]
@@ -77,7 +80,8 @@ def test_timed_todo_due_once_then_snooze_and_complete(owner_app, monkeypatch):
     assert respond(client, snoozed, "complete", "done").json() == done
     assert respond(client, done, "snooze", minutes=10).status_code == 409
     assert dispatch_at(app, monkeypatch, due + timedelta(days=5)) == []
-    assert history(client)[-1]["card_reminder"]["state"] == "completed"
+    latest, = [m for m in history(client) if m["card_reminder"]]
+    assert latest["card_reminder"]["state"] == "completed" and latest["turn_id"] == done["due_turn_id"]
     assert len(client.get("/v2/notifications").json()["items"]) == 2
 
 

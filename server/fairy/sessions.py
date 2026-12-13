@@ -120,18 +120,24 @@ TURN_DETAILS = """
          THEN (r.payload::jsonb#>>'{model_route,reply_voice_seconds}')::int END AS voice_seconds,
     r.payload::jsonb->'reminder'->>'state' AS reminder_state,
     CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,card_id}' IS NOT NULL
-              AND coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
+              AND (coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
+                   OR (r.payload::jsonb#>>'{model_route,provider}'='reminder_due'
+                       AND r.payload::jsonb->'hidden_roles'='["user"]'::jsonb))
          THEN (
             SELECT jsonb_build_object(
                 'state', CASE WHEN c.status<>'active' THEN c.status
                               WHEN c.revision>1 THEN 'rescheduled' ELSE 'created' END,
                 'card_id', c.id, 'card_revision', c.revision, 'subtype', c.payload::jsonb->>'subtype',
                 'title', c.payload::jsonb->>'title', 'remind_at', c.payload::jsonb->>'remind_at',
-                'reminded_at', c.payload::jsonb->>'reminded_at', 'wake_up', c.payload::jsonb->'wake_up')
+                'reminded_at', c.payload::jsonb->>'reminded_at', 'completed_at', c.payload::jsonb->>'completed_at',
+                'wake_up', c.payload::jsonb->'wake_up')
             FROM records c WHERE c.id = r.payload::jsonb#>>'{reminder,card_id}'
               AND c.scope='owner' AND c.kind='card' AND c.status IN ('active','completed','cancelled')
-              AND coalesce(c.payload::jsonb->>'chat_revision', c.revision::text)
-                  = coalesce(r.payload::jsonb#>>'{reminder,card_revision}', '1')
+              AND CASE WHEN c.payload::jsonb->>'due_turn_id' IS NOT NULL
+                       THEN c.payload::jsonb->>'due_turn_id'=r.id
+                       ELSE r.payload::jsonb#>>'{reminder,state}' <> 'due'
+                            AND coalesce(c.payload::jsonb->>'chat_revision', c.revision::text)
+                                = coalesce(r.payload::jsonb#>>'{reminder,card_revision}', '1') END
          ) END AS card_reminder,
     CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,wake_up}' = 'true'
               AND coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
@@ -139,6 +145,7 @@ TURN_DETAILS = """
               AND EXISTS (SELECT 1 FROM records alarm
                           WHERE alarm.id = r.payload::jsonb#>>'{reminder,card_id}'
                             AND alarm.scope='owner' AND alarm.kind='card' AND alarm.status='active'
+                            AND alarm.payload::jsonb->>'reminded_at' IS NULL
                             AND coalesce(alarm.payload::jsonb->>'chat_revision', alarm.revision::text)
                                 = coalesce(r.payload::jsonb#>>'{reminder,card_revision}', '1')
                             AND alarm.payload::jsonb->>'remind_at' = r.payload::jsonb#>>'{reminder,remind_at}')

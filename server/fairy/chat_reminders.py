@@ -108,6 +108,7 @@ def previous_turn(service, turn):
         row = session.scalar(select(Record).where(
             Record.scope == "owner", Record.kind == "turn",
             Record.status != "call_summary",
+            sql("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'"),
             tuple_(Record.created_at, Record.id) < (turn["created_at"], turn["id"]),
             sql("coalesce(payload::jsonb->>'session_id','legacy') = :topic").bindparams(topic=turn.get("session_id") or "legacy"),
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
@@ -327,6 +328,7 @@ def apply_edit(service, session, reminder, reply):
         return result, reply
     payload["remind_at"] = result.get("remind_at")
     payload.pop("chat_revision", None)
+    payload.pop("snoozed_turn_id", None)
     if payload["subtype"] == "todo":
         payload["todo_reminder"] = bool(payload["remind_at"])
     if result["state"] == "cancelled":
@@ -473,7 +475,7 @@ def finish_chat_reminder(service, turn, timezone_name=None):
         reply = (f"好，“{task}”改到 {due:%Y-%m-%d %H:%M}（{zone_label}）提醒你。" if edit else
                  f"已创建“{task}”提醒，时间是 {due:%Y-%m-%d %H:%M}（{zone_label}）。")
         if subtype == "todo":
-            reply = f"待办「{task}」定在 {due:%m月%d日 %H:%M}（{zone_label}）提醒你。做完后点卡片确认。"
+            reply = f"待办「{task}」记好了，{due:%m月%d日 %H:%M}（{zone_label}）我会发卡片提醒你。"
         elif wake_up:
-            reply = f"好，起床提醒定在 {due:%m月%d日 %H:%M}（{zone_label}）。请看手机上的闹钟或通知状态。"
+            reply = f"好，{due:%m月%d日 %H:%M}（{zone_label}）叫你起床。"
     return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id, snapshot=snapshot)

@@ -50,6 +50,7 @@ def previous_weather_request(db, session_id, turn_id):
         prior = session.execute(select(Record.payload, Record.status).where(
             Record.scope == "owner", Record.kind == "turn",
             Record.status != "call_summary",
+            sql("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'"),
             tuple_(Record.created_at, Record.id) < (current.created_at, current.id),
             sql("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic").bindparams(topic=session_id or "legacy"),
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1)).first()

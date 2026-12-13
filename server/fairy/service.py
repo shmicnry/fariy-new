@@ -265,6 +265,7 @@ class Service:
             s.execute(sql_text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             previous = s.scalar(select(Record).where(
                 Record.scope == "owner", Record.kind == "turn", Record.id != turn["id"],
+                sql_text("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'"),
                 sql_text("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic")
                 .bindparams(topic=turn.get("session_id") or "legacy"),
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
@@ -362,6 +363,7 @@ class Service:
             checking = {item["id"] for item in recalled if item.get("recall_mode") == "source_lookup"}
             recent = s.scalars(select(Record).where(
                 Record.scope == "owner", Record.kind == "turn", Record.status == "completed",
+                sql_text("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'"),
                 sql_text("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic")
                 .bindparams(topic=session_id or "legacy"),
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(6)).all()
@@ -660,6 +662,8 @@ class Service:
                 if not consume_draft(s, reminder_draft_id):
                     text = "这条待确认提醒已失效。请重新告诉我提醒内容和时间。"
                     reminder = None
+                elif reminder:
+                    data["source_ids"].append(reminder_draft_id)
             if reminder and reminder.get("edit") and not error:
                 from .chat_reminders import apply_edit
                 reminder, text = apply_edit(self, s, reminder, text)
@@ -832,9 +836,12 @@ class Service:
             # The last chat receipt remains valid across button actions. A new
             # chat edit instead moves the receipt to the new assistant bubble.
             payload.setdefault("chat_revision", card.revision)
+            payload.pop("snoozed_turn_id", None)
             if action == "snooze":
                 payload["remind_at"] = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
                 payload.pop("reminded_at", None)
+                if delivery_id := payload.pop("due_turn_id", None):
+                    payload["snoozed_turn_id"] = delivery_id
                 if payload["subtype"] == "todo":
                     payload["todo_reminder"] = True
             else:

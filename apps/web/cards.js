@@ -8,9 +8,41 @@ export function isScheduledCard(card) {
             || (card.subtype === 'todo' && card.todo_reminder === true));
 }
 
-export function renderCardActions(ui, card, preview, onUpdate) {
+function taskState(card, now) {
+    if (card.status !== 'active') return card.status;
+    if (card.reminded_at) return 'due';
+    if (!isScheduledCard(card)) return 'open';
+    return Date.parse(card.remind_at) <= now ? 'due' : 'scheduled';
+}
+
+export function isReminderDelivery(turn) {
+    return turn.model_route?.provider === 'reminder_due' || turn.reminder_state === 'due' || turn.reminder?.state === 'due';
+}
+
+// Creation and edit receipts stay plain text. Only a delivery can offer chat actions.
+export function conversationCards(turns, cards) {
+    const byId = new Map(cards.map(card => [card.id, card]));
+    const owners = new Map();
+    for (const turn of turns) {
+        if (!isReminderDelivery(turn) || turn.hidden_roles?.includes('assistant')) continue;
+        const receipt = turn.card_reminder ?? turn.reminder;
+        const card = byId.get(receipt?.card_id);
+        if (!card || !['todo', 'reminder'].includes(card.subtype)) continue;
+        if (card.due_turn_id) {
+            if (turn.id !== card.due_turn_id) continue;
+        } else {
+            // Snoozing clears due_turn_id. Leave a quiet result on the just-answered message.
+            if (card.status !== 'active' || !card.remind_at || receipt.card_revision + 1 !== card.revision) continue;
+        }
+        owners.set(card.id, turn.id);
+    }
+    return new Map(Array.from(owners, ([id, turn]) => [turn, byId.get(id)]));
+}
+
+export function renderCardActions(ui, card, preview, onUpdate, now = Date.now()) {
     if (card.status !== 'active' || !['todo', 'reminder'].includes(card.subtype)) return;
-    const actions = ui.el('div', undefined, 'action-strip');
+    const state = taskState(card, now);
+    const actions = ui.el('div', undefined, 'action-strip task-actions');
     const respond = async fields => {
         if (actions.inert || ui.viewSignal?.aborted) return false;
         actions.inert = true;
@@ -18,8 +50,9 @@ export function renderCardActions(ui, card, preview, onUpdate) {
             const updated = await ui.api('cards/' + encodeURIComponent(card.id) + '/respond', 'POST',
                 {revision: card.revision, ...fields});
             if (ui.viewSignal?.aborted) return false;
+            if (updated.id !== card.id || !(updated.revision > card.revision)) throw Error('revision_conflict');
             onUpdate(updated);
-            ui.showToast?.(fields.action === 'complete' ? '已标记完成' : '已设置 10 分钟后提醒');
+            if (fields.action === 'cancel') ui.closeDialog?.();
             return false;
         } catch (error) {
             if (!ui.viewSignal?.aborted && error.message.includes('revision_conflict')) {
@@ -32,11 +65,42 @@ export function renderCardActions(ui, card, preview, onUpdate) {
             actions.inert = false;
         }
     };
-    actions.append(
-        ui.button('确认完成', () => respond({action: 'complete'})),
-        ui.button('10 分钟后提醒我', () => respond({action: 'snooze', minutes: 10}), 'secondary'),
-    );
+    if (state === 'due' || (state === 'open' && card.subtype === 'todo')) {
+        actions.append(
+            ui.button(card.wake_up ? '我起了' : '完成', () => respond({action: 'complete'}), 'primary'),
+            ui.button(state === 'due' ? '10 分钟后' : '10 分钟后提醒', () => respond({action: 'snooze', minutes: 10}), 'secondary'),
+        );
+    }
+    if (state !== 'due' && ui.confirmButton) {
+        const cancel = card.subtype === 'todo' ? '取消待办' : '取消提醒';
+        actions.append(ui.confirmButton(cancel, cancel, '确定取消「' + card.title + '」吗？',
+            () => respond({action: 'cancel'}), 'secondary'));
+    }
     preview.append(actions);
+}
+
+export function renderTaskCard(ui, card, target, onUpdate, {inChat = false} = {}) {
+    const now = Date.now();
+    const state = taskState(card, now);
+    const type = card.wake_up ? '叫醒' : cardTypes[card.subtype];
+    const date = new Date(card.remind_at);
+    const time = card.remind_at && Number.isFinite(date.getTime())
+        ? date.toLocaleString('zh-CN', {
+            year: date.getFullYear() !== new Date(now).getFullYear() ? 'numeric' : undefined,
+            month:'long', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false,
+        }) : '';
+    const status = {
+        scheduled: (card.chat_revision != null && card.chat_revision < card.revision ? '已改至 ' : '') + time,
+        due: time || '时间到了', open: '未定时', cancelled: '已取消', completed: '已完成',
+    }[state] ?? '暂不可用';
+    target.className = 'task-card task-' + state;
+    target.setAttribute('aria-label', type);
+    const meta = ui.el('span', type + ' · ' + status, 'task-time');
+    const body = card.text?.trim();
+    const single = body?.startsWith(card.title);
+    target.replaceChildren(meta, ui.el('strong', single ? body : card.title));
+    if (body && !single) target.append(ui.el('p', body));
+    if (!inChat || (card.due_turn_id && state === 'due')) renderCardActions(ui, card, target, onUpdate, now);
 }
 
 export function renderCardPreview(ui, card, target, bodyText) {

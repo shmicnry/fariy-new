@@ -1,6 +1,6 @@
 import {character, takeMindDestination, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
 import {renderCognitionGraph} from './explorers.js';
-import {isScheduledCard, renderCardActions, renderCardTemplates} from './cards.js';
+import {isScheduledCard, renderTaskCard, renderCardTemplates} from './cards.js';
 import {
     renderAssessments
 } from './assessments.js';
@@ -44,6 +44,7 @@ let routeLoadingTimer = null;
 let renderedUnread = null;
 const reminderTimers = new Map();
 let reminderSession = 0;
+let updateCardPreview;
 let approvalDeadlineTimer;
 const names = {
     overview: '运行总览',
@@ -95,6 +96,7 @@ const $ = id => document.getElementById(id);
 let releaseVoicePreview;
 let viewLifetime;
 const disposeView = () => {
+    updateCardPreview = null;
     viewLifetime?.abort();
     viewLifetime = null;
     $('content').querySelectorAll('[data-atlas]').forEach(atlas => atlas.dispose?.());
@@ -384,6 +386,9 @@ function eventMeta(event) {
     if (event.type === 'card.reminder_due') {
         return {text: `提醒：${event.payload?.title || '卡片'}`, routes: ['cards'], notify: true};
     }
+    if (event.type === 'card.updated' && event.payload?.action) {
+        return {text: '卡片已更新', routes: ['cards'], notify: false};
+    }
     const match = notificationRoutes.find(([pattern]) => pattern.test(event.type || ''));
     if (!match) return null;
     return {text: match[1], routes: match[2], notify: match[3] !== false && Boolean(match[1])};
@@ -518,6 +523,7 @@ function scheduleReminders(cards, session = reminderSession) {
             if (!connected || session !== reminderSession || !latest) return;
             const current = latest.find(item => item.id === card.id);
             if (!current || !isScheduledCard(current) || current.remind_at !== card.remind_at) return;
+            updateCardPreview?.(current);
             const meta = {text: `提醒：${current.title}`, routes: ['cards'], notify: true};
             addNotification(
                 {id: `reminder:${key}`, type: 'card.reminder_due', created_at: new Date().toISOString()},
@@ -1033,28 +1039,35 @@ async function renderRoute(route, ui) {
         catalogTools.append(searchLabel, filterLabel);
         library.append(catalogTools, layout);
         let selectedCard;
+        const update = updated => {
+            const index = cards.findIndex(item => item.id === updated.id);
+            if (ui.viewSignal.aborted || index < 0 || updated.revision < cards[index].revision) return;
+            cards[index] = updated;
+            if (selectedCard?.id === updated.id) selectedCard = updated;
+            scheduleReminders(cards, session);
+            drawCards();
+        };
         const select = card => {
             selectedCard = card;
+            if (card && ['reminder', 'todo'].includes(card.subtype)) {
+                renderTaskCard(ui, card, preview, update);
+                if (card.template) preview.append(el('small', '模板 ' + card.template.title + ' · v' + card.template.revision));
+                return;
+            }
+            preview.className = 'card-preview';
+            preview.removeAttribute('aria-label');
             preview.replaceChildren(el('h3', '卡片预览'));
             if (!card) {
                 preview.append(el('p', '这个分类暂无卡片。', 'workspace-empty'));
                 return;
             }
             const timing = card.status !== 'active' ? statusName(card.status)
-                : card.reminded_at ? (card.subtype === 'anniversary' ? '已提醒' : '已提醒，待确认')
+                : card.reminded_at ? '已提醒'
                 : isScheduledCard(card) ? new Date(card.remind_at).toLocaleString('zh-CN') : '没有提醒时间';
             preview.append(el('span', types[card.subtype] || '自建卡片', 'workspace-badge'),
                 el('strong', card.title), el('p', card.text || ''),
                 el('small', timing));
             if (card.template) preview.append(el('small', '模板 ' + card.template.title + ' · v' + card.template.revision));
-            renderCardActions(ui, card, preview, updated => {
-                const index = cards.findIndex(item => item.id === updated.id);
-                if (index < 0 || updated.revision < cards[index].revision) return;
-                cards[index] = updated;
-                if (selectedCard?.id === updated.id) selectedCard = updated;
-                scheduleReminders(cards, session);
-                drawCards();
-            });
         };
         const drawCards = () => {
             const keyword = term.value.trim().toLocaleLowerCase();
@@ -1081,6 +1094,7 @@ async function renderRoute(route, ui) {
         };
         term.addEventListener('input', drawCards);
         filter.addEventListener('change', drawCards);
+        if (!ui.viewSignal.aborted) updateCardPreview = update;
         drawCards();
         const p = panel('创建卡片');
         const title = el('input');
@@ -1536,11 +1550,25 @@ async function startSession() {
         savePreference(eventCursorKey, String(event.seq || initialCursor));
         if (event.type === 'card.reminder_due' && event.payload?.id) {
             event.id = `reminder:${event.payload.id}:${event.payload.remind_at}`;
+        }
+        // Keep the selected card and filter in place when this tab or another device responds.
+        const update = ['card.updated', 'card.reminder_due'].includes(event.type) && updateCardPreview;
+        if (update && event.payload?.id) {
+            api('cards').then(cards => {
+                const card = cards.find(item => item.id === event.payload.id);
+                if (card) update(card);
+            }).catch(() => {});
         } else if (event.type === 'card.created' || event.type === 'card.updated') {
-            api('cards').then(cards => scheduleReminders(cards, session)).catch(() => {});
+            api('cards').then(cards => {
+                if (!connected || session !== reminderSession) return;
+                scheduleReminders(cards, session);
+                const updated = cards.find(card => card.id === event.payload?.id);
+                if (updated) conversation?.updateCard?.(updated);
+            }).catch(() => {});
         }
         const meta = eventMeta(event);
         if (meta?.notify) addNotification(event, meta);
+        if (update && event.payload?.id) return;
         if (conversation?.onEvent?.(event)) {
             const controller = conversation;
             clearTimeout(conversationRefresh);

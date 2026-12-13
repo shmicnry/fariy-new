@@ -43,19 +43,32 @@ async function consolePage() {
     const panels = [];
     const window = new EventTarget();
     const location = {hash: '#mac'};
+    let deliver;
     const fetch = async url => Response.json(url === '/auth/session' ? {authenticated: true}
         : url === '/v2/cards' ? [] : {});
     vm.runInNewContext(source, {
         fetch, AbortController, AbortSignal, Blob, document, window, location, navigator: {},
         setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame() {},
-        takeMindDestination() {}, clearConversationDraft() {}, watchEvents() {},
+        takeMindDestination() {}, clearConversationDraft() {}, watchEvents(callback) { deliver = callback; },
         resumeEventCursor: () => 0, renderMac: ui => panels.push(ui),
         explain: message => message,
     });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(panels.length, 1, element('accessError').textContent);
-    return {element, panels, window};
+    return {element, panels, window, deliver};
 }
+
+test('a due turn, event replay and confirmation yield only one reminder notification', async () => {
+    const {element, deliver} = await consolePage();
+    const payload = {id:'wake', title:'起床', remind_at:'2026-12-14T07:00:00+08:00'};
+    deliver({seq:1, type:'card.reminder_due', payload});
+    deliver({seq:2, type:'turn.completed', payload:{turn_id:'due'}});
+    deliver({seq:3, type:'card.reminder_due', payload});
+    deliver({seq:4, type:'card.updated', payload:{id:'wake', action:'complete'}});
+    assert.equal(element('notificationBadge').textContent, '1');
+    deliver({seq:5, type:'card.reminder_due', payload:{...payload, remind_at:'2026-12-14T07:10:00+08:00'}});
+    assert.equal(element('notificationBadge').textContent, '2');
+});
 
 test('logout removes private drawer content even if the drawer was already closed', async () => {
     const {element, panels: [ui]} = await consolePage();

@@ -163,6 +163,7 @@ def turn_attachment(db, root, question, turn, metadata, allow_attachment_history
                 SELECT id,revision,status,payload::jsonb AS data FROM records
                 WHERE scope='owner' AND kind='turn' AND id<>:current AND created_at<=:time
                   AND status<>'call_summary'
+                  AND payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'
                   AND coalesce(payload::jsonb->>'session_id','legacy')=:session
                 ORDER BY created_at DESC,id DESC LIMIT 1
             """), options).mappings().first()

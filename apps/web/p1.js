@@ -1,4 +1,4 @@
-import {mountCardComposer} from './cards.js';
+import {conversationCards, isReminderDelivery, mountCardComposer, renderTaskCard} from './cards.js';
 import {evidenceDrawer, linkSection, sectionNav, foldPanel, panelPair} from './workspace.js';
 
 // Model settings, reviewed memory and conversation use the same authenticated API.
@@ -703,6 +703,8 @@ export async function renderConversation(ui) {
     let speechTicket = 0;
     let inFlight = false;
     let latestTurns = [];
+    let latestCards = [];
+    const visibleTasks = new Map();
     let pendingPreview = null;
     let readSequence = 0;
 
@@ -1039,11 +1041,27 @@ export async function renderConversation(ui) {
     };
     async function refresh() {
         const request = ++readSequence;
-        const turns = await ui.api('turns');
+        const turns = (await ui.api('turns')).filter(t => !isReminderDelivery(t) || t.reply);
+        if (disposed || request !== readSequence) return;
+        const cards = turns.some(isReminderDelivery)
+            ? await ui.api('cards').catch(() => []) : [];
         if (disposed || request !== readSequence) return;
         latestTurns = turns;
+        // A response to a button can overtake a list request. Never restore retired buttons.
+        const known = new Map(latestCards.map(card => [card.id, card]));
+        latestCards = cards.map(card => known.get(card.id)?.revision > card.revision ? known.get(card.id) : card);
         syncInteraction();
         drawTurns();
+    }
+    function updateCard(updated) {
+        const index = latestCards.findIndex(card => card.id === updated.id);
+        if (disposed || index < 0 || latestCards[index].revision >= updated.revision) return;
+        latestCards[index] = updated;
+        const current = visibleTasks.get(updated.id);
+        if (!current) return;
+        if (conversationCards([current.turn], [updated]).has(current.turn.id)) {
+            renderTaskCard(ui, updated, current.target, updateCard, {inChat:true});
+        } else drawTurns();
     }
     function drawTurns(prepending = false) {
         if (!output.isConnected) return;
@@ -1056,12 +1074,27 @@ export async function renderConversation(ui) {
         const hadFocus = output.contains(document.activeElement);
         output.replaceChildren();
         if (!latestTurns.length && !pendingPreview) output.append(ui.el('p', '从一条消息开始。', 'muted'));
+        visibleTasks.clear();
+        const cards = conversationCards(latestTurns, latestCards);
         for (const t of latestTurns.slice(-turnLimit)) {
             const article = ui.el('article', undefined, 'conversation');
             article.dataset.workId = t.id;
-            article.append(ui.el('p', t.text, 'user-message'));
+            if (t.text) article.append(ui.el('p', t.text, 'user-message'));
+            const card = cards.get(t.id);
+            if (card) {
+                const target = ui.el('section');
+                visibleTasks.set(card.id, {turn:t, target});
+                renderTaskCard(ui, card, target, updateCard, {inChat:true});
+                article.append(target);
+                output.append(article);
+                continue;
+            }
             article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
             const r = t.model_route;
+            if (isReminderDelivery(t) || t.reminder?.card_id) {
+                output.append(article);
+                continue;
+            }
             if (r) {
                 article.append(ui.el('small', (r.provider === 'memory' ? '来源记忆校验' : r.cloud_used ? '云副模型' : '本地主模型') + ' · ' + r.model + (taskLabels[r.task] ? ' · ' + taskLabels[r.task] + '任务' : '') + (r.local_profile && r.local_profile !== '默认' ? ' · ' + r.local_profile : '') + (r.cloud_used && r.cloud_profile && r.cloud_profile !== '默认' ? ' · ' + r.cloud_profile : '')));
                 if (r.cloud_skip_reason) article.append(ui.el('p', explain(r.cloud_skip_reason), 'route-note'));
@@ -1105,6 +1138,7 @@ export async function renderConversation(ui) {
     await Promise.all([refresh(), mountCardComposer(ui, tools, text, progress)]);
     return {
         refresh,
+        updateCard,
         dispose() {
             disposed = true;
             recognition?.abort();
@@ -1116,7 +1150,7 @@ export async function renderConversation(ui) {
             stopAudio();
         },
         onEvent: event => {
-            if (!/^(input\.received|model\.|turn\.)/.test(event.type)) return false;
+            if (!/^(input\.received|model\.|turn\.|card\.reminder_due$)/.test(event.type)) return false;
             if (event.type === 'model.dispatched' && inFlight) {
                 progress.textContent = event.payload?.phase === 'cloud' ? '云副模型正在协助……' : '本地主模型正在处理……';
             }

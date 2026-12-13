@@ -288,6 +288,7 @@ def _chat_turns(sid=None):
 
 def _occupied(s, current):
     latest = s.scalar(_latest(_records("turn", Record.status.in_(("pending", "completed")),
+                            DATA["model_route"]["provider"].astext.is_distinct_from("reminder_due"),
                             DATA["model_route"]["provider"].astext.is_distinct_from("initiative"))).limit(1))
     if not latest:
         return False
@@ -435,7 +436,8 @@ def revoke_topic(db, s, sid):
     rows = s.scalars(_records("chat_reflection", DATA["session_id"].astext == sid,
                              Record.status.in_(("active", "pending")))).all()
     outgoing = s.scalars(_records("turn", DATA["session_id"].astext == sid,
-                          DATA["model_route"]["provider"].astext == "initiative", Record.status == "completed")).all()
+                          DATA["model_route"]["provider"].astext.in_(("initiative", "reminder_due")),
+                          Record.status == "completed")).all()
     calls = s.scalars(_records("call_followup", DATA["session_id"].astext == sid,
                              Record.status.not_in(("invalidated", "deleted")))).all()
     for row in [*rows, *outgoing, *calls]:
@@ -454,7 +456,7 @@ def revoke_derived(db, s, ids):
         affected = set()
         for row in rows:
             data = json.loads(row.payload)
-            if row.kind == "turn" and (data.get("model_route") or {}).get("provider") != "initiative":
+            if row.kind == "turn" and (data.get("model_route") or {}).get("provider") not in ("initiative", "reminder_due"):
                 continue
             if row.kind == "autonomy_candidate" and data.get("origin") != "chat_reflection":
                 continue

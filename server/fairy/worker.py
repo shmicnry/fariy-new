@@ -260,9 +260,11 @@ def refresh_due_source(db, autonomy, collector=fetch_text):
 
 def dispatch_due_reminders(db):
     """Notify once per schedule. Only the owner can mark a to-do completed."""
+    from .reminder_delivery import deliver_chat_reminders
+
     service = Service(db)
     current = datetime.now(timezone.utc)
-    fired = []
+    schedules = []
     with db.tx() as session:
         for row in service.rows(session, "card"):
             if row.status != "active":
@@ -280,7 +282,11 @@ def dispatch_due_reminders(db):
                 continue
             if due.tzinfo is None or due > current:
                 continue
+            data.pop("snoozed_turn_id", None)
             data["reminded_at"] = current.isoformat()
+            schedules.append((row, data))
+        deliver_chat_reminders(service, session, schedules, current.isoformat())
+        for row, data in schedules:
             row.payload = json.dumps(data, ensure_ascii=False)
             db.emit(
                 session,
@@ -289,11 +295,10 @@ def dispatch_due_reminders(db):
                 {
                     "id": row.id,
                     "title": data.get("title", ""),
-                    "remind_at": remind_at,
+                    "remind_at": data["remind_at"],
                 },
             )
-            fired.append(row.id)
-    return fired
+    return [row.id for row, _ in schedules]
 
 
 def tick(db):

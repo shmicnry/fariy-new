@@ -76,7 +76,8 @@ def view(r):
     result.update(json.loads(r.payload))
     if r.kind == "turn":
         hidden = result.get("hidden_roles", [])
-        if hidden:
+        delivery = (result.get("model_route") or {}).get("provider") == "reminder_due"
+        if hidden and not (delivery and hidden == ["user"]):
             result.pop("reminder", None)
         if "user" in hidden:
             result["text"] = ""
