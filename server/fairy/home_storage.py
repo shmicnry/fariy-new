@@ -49,7 +49,7 @@ VIEWS = {
     "initiative_preferences": (
         "设置",
         "主动联系",
-        "enabled reflection_enabled share_experiences quiet_start quiet_end daily_limit weekly_limit",
+        "enabled reflection_enabled share_experiences contact_mode quiet_start quiet_end daily_limit weekly_limit",
     ),
     "home_preferences": (
         "设置",

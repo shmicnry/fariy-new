@@ -1,13 +1,16 @@
 """Only exact owner messages may start an action. Never execute a model or document reply."""
 
+import json
 import re
 
 from fastapi import HTTPException
+from sqlalchemy import func
 
 from . import home_life, initiative
 from .home import _history, check_enabled
 from .home_commands import command
 from .home_policy import STYLES, Action
+from .service import Service
 from .store import Record
 
 COMMANDS = {
@@ -71,18 +74,41 @@ def _mood_reply(mood, explain):
     return reply
 
 
+def _contact_reason(db, turn_id):
+    """Explain only the immediately preceding message in this same chat."""
+    with db.sessions() as s:
+        turn = s.get(Record, turn_id)
+        sid = json.loads(turn.payload).get("session_id") or "legacy"
+        previous = s.scalar(initiative._latest(initiative._records(
+            "turn", Record.id != turn_id,
+            func.coalesce(initiative.DATA["session_id"].astext, "legacy") == sid,
+        )).limit(1))
+        if previous and previous.status == "completed":
+            live = Service(db)._live_contact(s, previous, json.loads(previous.payload))
+            if live:
+                item, sources = live
+                return item["reason"], {r.id: r.revision for r in [previous, *sources]}
+        return "这段对话里，上一条没有我能核实的主动留言。", {}
+
+
 def answer(home, text, turn_id):
     words = text.strip().rstrip("。！？?!")
+    if re.fullmatch(r"你?(?:刚才|刚刚|这次)你?(?:为什么|怎么|为啥)(?:会)?(?:主动)?(?:来找我|联系我|给我发消息)(?:的|呢|呀)?", words):
+        return _contact_reason(home.db, turn_id)
     if re.fullmatch(r"(?:你今天|今天你?)(?:有没有)?主动(?:来)?(?:找|联系)过?我(?:吗|呢)?", words):
         return initiative.today_summary(home.db), {}
     if re.fullmatch(r"你?(?:今天|最近|现在)?你?有(?:没有)?什么想(?:和我|跟我)?分享的(?:事|发现)?(?:吗|呢)?", words):
         from .home_sharing import suggest
 
         with home.db.sessions() as s:
-            if not initiative._prefs(s)["share_experiences"]:
+            prefs = initiative._prefs(s)
+            if not prefs["share_experiences"]:
                 return "生活分享已关闭。你仍可以在「Fairy 的家」查看活动记录。", {}
-            item = suggest(s, initiative._clock(), initiative._suppressed(s))
+            item = suggest(s, initiative._clock(), initiative._suppressed(s),
+                           adaptive=prefs["contact_mode"] == "adaptive")
             if not item:
+                if prefs["contact_mode"] == "adaptive":
+                    return "这会儿还没有特别想分享的新发现，等有意思的事再聊吧。", {}
                 return "过去一天里，我还没有能核实又没分享过的新发现。", {}
             return item["reply"], {rid: s.get(Record, rid).revision for rid in item["refs"]}
     if words in ("停止居家活动", "暂停居家活动", "Fairy，停止居家活动"):

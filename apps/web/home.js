@@ -32,6 +32,15 @@ const evidence = {
 };
 const receipt = item => evidence[item.verification] || states[item.status];
 
+function contactFrequencyHint(mode, {daily_limit: daily, weekly_limit: weekly}) {
+    if (mode === 'adaptive') {
+        return 'Fairy 会根据近期互动调整联系间隔，不设固定的每日、每周次数。上条主动消息未回复时，普通话题不会连发。同一条分享不会重复发。';
+    }
+    const limits = Number.isInteger(daily) && Number.isInteger(weekly)
+        ? `每天最多 ${daily} 次，每周最多 ${weekly} 次。` : '按已设的每日和每周上限联系。';
+    return limits + '自主活动分享每天最多一次，计入联系上限。上条主动消息未回复时，先不分享。';
+}
+
 export async function homePanel(ui, config) {
     const {el, api, panel, button, confirmButton, controlLabel, validateFields} = ui;
     const home = panel('Fairy 的家');
@@ -153,20 +162,42 @@ export async function homePanel(ui, config) {
 
     const contactArea = section('求助与安静时段');
     const allow = check(contactArea, '允许 Fairy 主动发消息', contact.enabled);
+    const frequency = select(contactArea, '联系频率', {limited: '固定上限', adaptive: '按近期互动调整'});
+    frequency.disabled = !['limited', 'adaptive'].includes(contact.contact_mode);
+    frequency.value = frequency.disabled ? 'limited' : contact.contact_mode;
+    if (frequency.disabled) contactArea.append(note('更新后端后可选择联系频率。'));
+    const hint = note(contactFrequencyHint(frequency.value, contact));
+    hint.setAttribute('aria-live', 'polite');
+    frequency.addEventListener('change', () => {
+        hint.textContent = contactFrequencyHint(frequency.value, contact);
+    });
+    contactArea.append(hint);
+    if (contact.daily_limit === 0 || contact.weekly_limit === 0) {
+        contactArea.append(note('当前每日或每周上限为 0，两种模式都不会主动发消息。'));
+    }
     const share = check(contactArea, '分享自主活动中的发现', contact.share_experiences ?? false);
-    contactArea.append(note('分享需要同时开启主动消息和自主活动。每天最多一次，计入联系上限。上条主动消息没得到回应时，先不分享。'));
-    contactArea.append(note('关闭分享仍可收到其他主动消息。关闭主动消息后仍可在这里查看求助。安静时段按北京时间计算。'));
+    contactArea.append(note('分享需要同时开启主动消息和自主活动。关闭主动消息后仍可在这里查看求助。'));
+    contactArea.append(note('两种模式都遵守安静时段（北京时间）和暂停设置。'));
     const hours = ['quiet_start', 'quiet_end'].map((key, i) => {
         const item = input(contactArea, i ? '结束静默' : '开始静默');
         Object.assign(item, {type: 'time', required: true, value: contact[key]});
         return item;
     });
+    const contactValues = () => ({
+        enabled: allow.checked, share_experiences: share.checked,
+        quiet_start: hours[0].value, quiet_end: hours[1].value,
+        contact_mode: frequency.disabled ? undefined : frequency.value
+    });
+    const initialContact = contactValues();
     contactArea.append(button('保存联系设置', async () => {
         if (!hours.every(item => item.reportValidity())) return false;
-        await api('initiative/preferences', 'PATCH', {
-            enabled: allow.checked, share_experiences: share.checked,
-            quiet_start: hours[0].value, quiet_end: hours[1].value
-        });
+        const changes = Object.fromEntries(Object.entries(contactValues())
+            .filter(([key, value]) => initialContact[key] !== value));
+        if (!Object.keys(changes).length) {
+            ui.showToast('联系设置没有变化。');
+            return false;
+        }
+        await api('initiative/preferences', 'PATCH', changes);
         await ui.refresh();
     }));
     if (!active) return home;

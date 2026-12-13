@@ -325,7 +325,7 @@ class Service:
                 "retrieval_mode": "local_character_vector_hybrid",
             }
 
-    def model_context(self, query, recalled=None, session_id=None, attachment_source=None):
+    def model_context(self, query, recalled=None, session_id=None, attachment_source=None, *, include_calls=False):
         """Whole entries, bounded by characters; snapshot fences writes after source changes."""
         if recalled is None:
             recalled = self.recall(query)["results"]
@@ -361,6 +361,8 @@ class Service:
             latest_contact = False
             for turn in recent:
                 d = json.loads(turn.payload)
+                if d.get("call_only") and not include_calls:
+                    continue
                 route = d.get("model_route") or {}
                 if route.get("provider") == "initiative":
                     if turn is recent[0]:
@@ -402,6 +404,10 @@ class Service:
                 ids = [row.id] + data.get("source_ids", [])
                 refs = [s.get(Record, id) for id in ids]
                 if any(not self.source_eligible(x) or x.scope != "owner" or not self.turn_source_visible(s, x) for x in refs):
+                    continue
+                if not include_calls and any(
+                    ref.kind == "turn" and json.loads(ref.payload).get("call_only") for ref in refs[1:]
+                ):
                     continue
                 if entry.get("recall_mode") == "source_lookup" and not any(
                     ref.kind in ("evidence", "material") and entry["text"]

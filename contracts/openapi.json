@@ -14590,6 +14590,21 @@
       },
       "Preferences": {
         "properties": {
+          "contact_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "limited",
+                  "adaptive"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contact Mode"
+          },
           "enabled": {
             "anyOf": [
               {

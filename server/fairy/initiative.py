@@ -18,7 +18,8 @@ from .store import Record, view
 
 DELIVERY_WINDOW = timedelta(minutes=30)
 ZONE = ZoneInfo("Asia/Shanghai")
-DEFAULTS = dict(enabled=False, reflection_enabled=True, share_experiences=True, quiet_start="22:00", quiet_end="08:00",
+DEFAULTS = dict(enabled=False, reflection_enabled=True, share_experiences=True, contact_mode="limited",
+                quiet_start="22:00", quiet_end="08:00",
                 daily_limit=3, weekly_limit=7, snoozed_until=None)
 STUDY = re.compile(r"我(?:还|最近|接下来|正在|打算|准备)?(?:想|要|打算|准备|正在)?(?:学习|学会|研究|了解|练习|练好|弄懂|搞懂|学)|我(?:还)?(?:没弄懂|没搞懂|不太明白)")
 STUDY_VERB = r"(?:学习|研究|学)"
@@ -79,6 +80,8 @@ def _set(db, s, changes):
     if set(changes) - DEFAULTS.keys():
         fail(422, "unknown_initiative_setting")
     data.update(changes)
+    if data["contact_mode"] not in ("limited", "adaptive"):
+        fail(422, "invalid_contact_mode")
     for key in ("quiet_start", "quiet_end"):
         if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(data[key])):
             fail(422, "invalid_quiet_hours")
@@ -157,7 +160,8 @@ def queue_requested_study(db, s, turn, data, topic):
         prior = s.scalar(_owner_turns(sid).where(
             Record.id != turn.id, DATA["model_route"]["provider"].astext.is_distinct_from("initiative")).limit(1))
         origin = eligible_owner_statement(s, prior, suppressed, allow_audio=True)
-        if origin and _clock() - _instant(prior.created_at) <= timedelta(minutes=15):
+        if (origin and (data.get("call_only") or not origin.get("call_only"))
+                and timedelta(0) <= _clock() - _instant(prior.created_at) <= timedelta(minutes=15)):
             match = STUDY_PREVIOUS_TOPIC.fullmatch(origin["text"].strip())
             if match:
                 topic = match[1].strip()
@@ -244,12 +248,14 @@ def observe_completed_turn(db, s, turn, data):
     }, "pending")
 
 
-def _live_refs(s, refs, suppressed):
+def _live_refs(s, refs, suppressed, *, for_chat=False):
     if not refs or suppressed.intersection(refs):
         return False
     for ref in refs:
         row = s.get(Record, ref)
         if not row or row.scope != "owner" or not Service(None).source_eligible(row):
+            return False
+        if for_chat and row.kind == "turn" and json.loads(row.payload).get("call_only"):
             return False
     return True
 
@@ -269,6 +275,11 @@ def _owner_turns(sid=None):
     if sid:
         query = query.where(topic_id == sid)
     return _latest(query)
+
+
+def _chat_turns(sid=None):
+    # Mobile calls carry ASR text in ordinary turn records, but no transcript in chat.
+    return _owner_turns(sid).where(DATA["call_only"].astext.is_distinct_from("true"))
 
 
 def _occupied(s, current):
@@ -381,9 +392,9 @@ def reflect_idle(db, now=None):
         return 0
 
 
-def _reflection_live(s, row, suppressed):
+def _reflection_live(s, row, suppressed, *, for_chat=False):
     data = json.loads(row.payload)
-    if row.status != "active" or not _live_refs(s, data.get("source_ids"), suppressed):
+    if row.status != "active" or not _live_refs(s, data.get("source_ids"), suppressed, for_chat=for_chat):
         return False
     if data.get("material_id") and s.get(Record, data["material_id"]).revision != data.get("material_revision"):
         return False
@@ -393,7 +404,7 @@ def _reflection_live(s, row, suppressed):
                                          allow_audio=bool(data.get("study_topic"))))
 
 
-def relevant_reflections(s, session_id, query, limit=2, *, now=None):
+def relevant_reflections(s, session_id, query, limit=2, *, now=None, for_chat=False):
     if not query or not _prefs(s)["reflection_enabled"]:
         return []
     sid = session_id or "legacy"
@@ -405,7 +416,7 @@ def relevant_reflections(s, session_id, query, limit=2, *, now=None):
     for row in s.scalars(rows):
         data = view(row)
         overlap = tokens(query) & tokens(data["quote"])
-        if not overlap or not _reflection_live(s, row, suppressed):
+        if not overlap or not _reflection_live(s, row, suppressed, for_chat=for_chat):
             continue
         ids = [row.id, data["candidate_id"], *data["source_ids"]]
         if s.get(Record, sid):
@@ -452,6 +463,13 @@ def revoke_derived(db, s, ids):
 
 
 def _limit_reason(s, prefs, current):
+    if not prefs["daily_limit"]:
+        return "daily"
+    if not prefs["weekly_limit"]:
+        return "weekly"
+    if prefs["contact_mode"] == "adaptive":
+        from .contact_rhythm import pause
+        return pause(s, current)
     today = current.astimezone(ZONE).date()
     monday = today - timedelta(days=today.weekday())
     start = datetime.combine(monday, time.min, ZONE).astimezone(timezone.utc)
@@ -465,7 +483,7 @@ def _limit_reason(s, prefs, current):
 
 
 def contact_status(db):
-    """Report settings and current pauses without reserving a message or reading any chat."""
+    """Report settings and current pauses without reserving a message or saving excerpts."""
     current = _clock()
     with db.sessions() as s:
         prefs = _prefs(s)
@@ -475,6 +493,8 @@ def contact_status(db):
 def _budget(s, prefs, current, last_owner):
     if _limit_reason(s, prefs, current):
         return False
+    if prefs["contact_mode"] == "adaptive":
+        return True
     last_reply = _instant(last_owner.created_at)
     unanswered = s.scalars(_latest(_records("initiative_attempt", Record.created_at > last_reply.isoformat())).limit(12)).all()
     if unanswered:
@@ -632,26 +652,28 @@ def record_call_followup_answer(db, item_id, turn_id):
         }, "pending")
 
 
-def _life_share(s, current, owner, suppressed):
+def _life_share(s, current, owner, suppressed, prefs):
     """Optional conversation starters never compete with a pending follow-up."""
     last = _instant(owner.created_at)
     if not timedelta(minutes=30) <= current - last < timedelta(days=3):
         return None
-    if not _prefs(s)["share_experiences"]:
+    if not prefs["share_experiences"]:
         return None
-    midnight = datetime.combine(current.astimezone(ZONE).date(), time.min, ZONE).astimezone(timezone.utc)
-    for attempt in s.scalars(_latest(_records("initiative_attempt",
-                                Record.created_at >= min(last, midnight).isoformat()))):
-        stamp = _instant(attempt.created_at)
-        if stamp >= last or (stamp >= midnight and json.loads(attempt.payload)["key"].startswith("life_share:")):
-            return None
+    adaptive = prefs["contact_mode"] == "adaptive"
+    if not adaptive:
+        midnight = datetime.combine(current.astimezone(ZONE).date(), time.min, ZONE).astimezone(timezone.utc)
+        for attempt in s.scalars(_latest(_records("initiative_attempt",
+                                    Record.created_at >= min(last, midnight).isoformat()))):
+            stamp = _instant(attempt.created_at)
+            if stamp >= last or (stamp >= midnight and json.loads(attempt.payload)["key"].startswith("life_share:")):
+                return None
     if current - last < timedelta(hours=2) and s.scalar(_records(
             "chat_reflection", DATA["source_turn_id"].astext == owner.id,
             Record.status.in_(("pending", "active"))).limit(1)):
         return None
     from .home_sharing import suggest
 
-    return suggest(s, current, suppressed)
+    return suggest(s, current, suppressed, adaptive=adaptive)
 
 
 def _followup_text(data):
@@ -664,7 +686,23 @@ def _followup_text(data):
     return f"上次你说「{words}」。{reading}{data['question']}"
 
 
-def _suggestion(s, current, last_owner, suppressed):
+def _plan_followup(data, source, today):
+    """Do not ask how a future plan went before its calendar day in Shanghai."""
+    if data.get("material_id"):
+        return _followup_text(data)
+    plan = re.search(r"我(明天|后天|下周)(?:准备|打算|要|会)?([^，,。！!？?]{2,40})", data["quote"])
+    if not plan:
+        return _followup_text(data)
+    start = _instant(source.created_at).astimezone(ZONE).date()
+    offset = {"明天": 1, "后天": 2, "下周": 7 - start.weekday()}[plan[1]]
+    if today < start + timedelta(days=offset):
+        return None
+    if "知识库" in plan[2]:
+        return _followup_text(data)
+    return f"还记得你说过「{plan[2]}」。这件事现在怎么样？想聊聊的话，我在。"
+
+
+def _suggestion(s, current, last_owner, suppressed, prefs):
     sid = json.loads(last_owner.payload).get("session_id") or "legacy"
     today = current.astimezone(ZONE).date()
     # Home requests never include the observed screen, filenames or supplied credentials.
@@ -688,7 +726,7 @@ def _suggestion(s, current, last_owner, suppressed):
                 or not safe_topic_query(title) or not _live_refs(s, [card.id], suppressed)):
             continue
         topic = data.get("session_id") or sid
-        source = s.scalar(_owner_turns(topic).limit(1))
+        source = s.scalar(_chat_turns(topic).limit(1))
         key = f"anniversary:{card.id}:{today}"
         if source and eligible_owner_statement(s, source, suppressed) and _unused(s, key):
             return source, dict(key=key, trigger="anniversary", source_id=card.id, reason="你设的纪念日是今天。",
@@ -696,26 +734,30 @@ def _suggestion(s, current, last_owner, suppressed):
     query = _latest(_records("chat_reflection", Record.status == "active",
                     DATA["category"].astext.is_distinct_from("experience"),
                     DATA["reflected_at"].astext >= (current - timedelta(days=7)).isoformat())).limit(24)
-    if _prefs(s)["reflection_enabled"]:
+    if prefs["reflection_enabled"]:
         for reflection in s.scalars(query):
             data = json.loads(reflection.payload)
             source = s.get(Record, data["source_turn_id"])
             if not source or not timedelta(hours=2) <= current - _instant(source.created_at) <= timedelta(days=7):
                 continue
             key = "open_loop:" + source.id
-            latest = s.scalar(_owner_turns(data["session_id"]).limit(1))
-            if latest != source or not _unused(s, key) or not _reflection_live(s, reflection, suppressed):
+            latest = s.scalar(_chat_turns(data["session_id"]).limit(1))
+            if latest != source or not _unused(s, key) or not _reflection_live(s, reflection, suppressed, for_chat=True):
                 continue
             if data.get("study_topic"):
                 return source, dict(key=key, trigger="open_loop", source_id=source.id,
                                     reason="后台已核对这次聊天交代的学习主题。",
                                     reply=f"你让我学的「{data['study_topic']}」，我查过本机资料了。{data['observation']}",
                                     refs=[reflection.id, *data["source_ids"]])
+            reply = (_plan_followup(data, source, today) if prefs["contact_mode"] == "adaptive"
+                     else _followup_text(data))
+            if not reply:
+                continue
             return source, dict(key=key, trigger="open_loop", source_id=source.id,
                                 reason="你在这次聊天里提到还有想继续的事。",
-                                reply=_followup_text(data),
+                                reply=reply,
                                 refs=[reflection.id, *data["source_ids"]])
-    story = _life_share(s, current, last_owner, suppressed)
+    story = _life_share(s, current, last_owner, suppressed, prefs)
     if story:
         return last_owner, story
     # The 30-day decay constant and 5-event prior follow the relationship view.
@@ -723,7 +765,7 @@ def _suggestion(s, current, last_owner, suppressed):
     age = current - _instant(last_owner.created_at)
     if not timedelta(days=3) <= age <= timedelta(days=90):
         return None
-    history = s.scalars(_owner_turns().limit(64))
+    history = s.scalars(_chat_turns().limit(64))
     weight = sum(math.exp(-max(0, (current - _instant(row.created_at)).days) / 30)
                  for row in history if eligible_owner_statement(s, row, suppressed))
     closeness = weight / (weight + 5)
@@ -735,20 +777,22 @@ def _suggestion(s, current, last_owner, suppressed):
     return None
 
 
-def publish_due(db, now=None):
+def publish_due(db, now=None, voice=None):
     current = _clock(now)
     with db.tx() as s:
         prefs = _prefs(s)
         if not _locale_allowed(prefs, current) or _occupied(s, current):
             return None
-        owner = s.scalar(_owner_turns().limit(1))
+        owner = s.scalar(_chat_turns().limit(1))
         suppressed = _suppressed(s)
         if not eligible_owner_statement(s, owner, suppressed) or not _budget(s, prefs, current, owner):
             return None
-        proposal = _suggestion(s, current, owner, suppressed)
+        proposal = _suggestion(s, current, owner, suppressed, prefs)
         if not proposal:
             return None
         origin, item = proposal
+        if prefs["contact_mode"] == "adaptive" and voice and not voice.consider(s, current, owner, item):
+            return None
         data = json.loads(origin.payload)
         sid = data.get("session_id") or "legacy"
         source_ids = list(dict.fromkeys([origin.id, data["evidence_id"], *item["refs"]]))
@@ -776,7 +820,7 @@ def _visible_contact(s, row):
     route = data.get("model_route") or {}
     suppressed = _suppressed(s)
     if (route.get("provider") != "initiative" or "assistant" in data.get("hidden_roles", [])
-            or not _live_refs(s, data.get("source_ids"), suppressed)
+            or not _live_refs(s, data.get("source_ids"), suppressed, for_chat=True)
             or not eligible_owner_statement(s, s.get(Record, route["source_turn_id"]), suppressed)):
         return None
     if route.get("trigger") == "life_share":
@@ -789,7 +833,7 @@ def _visible_contact(s, row):
             from .home import host_active
             if not host_active(s):
                 return None
-        if source.kind == "chat_reflection" and not _reflection_live(s, source, suppressed):
+        if source.kind == "chat_reflection" and not _reflection_live(s, source, suppressed, for_chat=True):
             return None
     return dict(turn_id=row.id, session_id=data["session_id"], created_at=row.created_at,
                 trigger=route["trigger"], source_id=route["source_id"], source_turn_id=route["source_turn_id"],

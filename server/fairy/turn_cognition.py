@@ -207,7 +207,8 @@ def attend(service, turn, query, context, snapshot, *, conversational):
             candidates.append(Candidate(ref, entry, strength, revisions))
 
         if conversational and not context.get("query_subject"):
-            for r in relevant_reflections(session, turn.get("session_id"), query):
+            for r in relevant_reflections(session, turn.get("session_id"), query,
+                                          for_chat=not turn.get("call_only")):
                 if ((r.get("study_topic") and r["study_topic"].casefold() in query.casefold())
                         or any(a in r["quote"].casefold() for a in anchors)):
                     entry = {"kind": "chat_reflection", "observation": r["observation"], "quote": r["quote"]}

@@ -9,6 +9,7 @@ from . import initiative, initiative_push
 
 class Preferences(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    contact_mode: Literal["limited", "adaptive"] | None = None
     enabled: bool | None = None
     reflection_enabled: bool | None = None
     share_experiences: bool | None = None

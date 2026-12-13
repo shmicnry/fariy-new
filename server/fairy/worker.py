@@ -370,7 +370,7 @@ def tick(db):
 
 
 def run_cycle(
-    db, autonomy, state_dir, started_at, cycle, *, check_initiative=True, heartbeat=None
+    db, autonomy, state_dir, started_at, cycle, *, check_initiative=True, heartbeat=None, contact_voice=None
 ):
     error = None
     summary = {
@@ -410,7 +410,7 @@ def run_cycle(
         from .initiative import publish_due, reflect_idle
         try:
             summary["idle_reflections_created"] = reflect_idle(db)
-            summary["initiative_created"] = bool(publish_due(db))
+            summary["initiative_created"] = bool(publish_due(db, None, contact_voice))
         except Exception as exc:
             error = error or type(exc).__name__
         try:
@@ -608,6 +608,9 @@ def main():
     signal.signal(signal.SIGINT, stop)
 
     with WorkerLock(state_dir), ThreadPoolExecutor(max_workers=1, thread_name_prefix="fairy-home") as pool:
+        from .contact_voice import LocalVoice
+
+        voice = None if args.once else LocalVoice(pool.submit)
         watch = _HomeWatch()
         home_marker = _home_marker(state_dir)
         cycle = 0
@@ -625,6 +628,7 @@ def main():
                 started_at,
                 cycle,
                 check_initiative=due,
+                contact_voice=voice,
                 heartbeat=watch.heartbeat,
             )
             # A slow reader or native app must not delay reminders and the worker heartbeat.

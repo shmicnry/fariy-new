@@ -643,7 +643,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             recalled = accessible_memories(recalled, r["created_at"], requested, text)
             context, context_snapshot = service.model_context(
                 text, recalled=recalled, session_id=metadata.get("session_id"),
-                attachment_source=attachment_route.get("attachment_source_turn_id")
+                attachment_source=attachment_route.get("attachment_source_turn_id"),
+                include_calls=owner_chat and bool(metadata.get("call_only")),
             )
             if live_audio:
                 context["live_audio"] = True

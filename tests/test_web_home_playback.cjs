@@ -134,7 +134,10 @@ async function render(t, item, latestLabel = '待协助', desktop = false, conta
         panel: () => new Element(),
         refresh: async () => {},
         el: (_, text) => new Element(text),
-        controlLabel: (_, field, group) => group.append(field),
+        controlLabel(label, field, group) {
+            field.label = label;
+            group.append(field);
+        },
         button(label, handler) {
             buttons[label] = handler;
             return new Element(label);
@@ -176,11 +179,79 @@ test('sharing can be disabled independently without changing contact hours', asy
     const prefs = {enabled: true, quiet_start: '22:05', quiet_end: '08:15', share_experiences: true};
     const {buttons, posts, home} = await render(t, blocked, undefined, false, prefs);
     const group = home.children.find(e => e.children[0]?.text === '求助与安静时段');
+    const mode = group.children.find(e => e.label === '联系频率');
+    assert.equal(mode?.value, 'limited');
+    assert.equal(mode.disabled, true, 'old servers do not accept contact_mode');
     const box = group.children.find(e => e.children[1]?.text === '分享自主活动中的发现')?.children[0];
     assert.equal(box?.checked, true);
     box.checked = false;
     await buttons['保存联系设置']();
-    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {...prefs, share_experiences: false}}]);
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {share_experiences: false}}]);
+    assert.deepEqual({...prefs, ...posts[0].data}, {...prefs, share_experiences: false});
+});
+
+const contactPrefs = {
+    enabled: true, share_experiences: true, quiet_start: '21:45', quiet_end: '09:30',
+    daily_limit: 2, weekly_limit: 5, contact_mode: 'limited'
+};
+
+async function contactPanel(t, changes = {}) {
+    const {buttons, posts, home} = await render(t, blocked, undefined, false, {...contactPrefs, ...changes});
+    const group = home.children.find(e => e.children[0]?.text === '求助与安静时段');
+    const mode = group.children.find(e => e.label === '联系频率');
+    assert.ok(mode && !mode.disabled);
+    return {
+        mode, posts, save: buttons['保存联系设置'], group,
+        explanation: () => group.children.map(e => e.textContent ?? e.text).join('')
+    };
+}
+
+test('contact mode shows real limits, previews adaptive rules and saves only a deliberate change', async t => {
+    const {mode, posts, save, explanation} = await contactPanel(t);
+    assert.equal(mode.value, 'limited');
+    assert.deepEqual(mode.children.map(e => e.value), ['limited', 'adaptive']);
+    assert.match(explanation(), /每天最多 2 次.*每周最多 5 次/);
+    assert.match(explanation(), /分享.*每天最多一次/);
+    await save();
+    assert.deepEqual(posts, []);
+    mode.value = 'adaptive';
+    mode.dispatchEvent(new Event('change'));
+    assert.match(explanation(), /近期互动.*间隔/);
+    assert.match(explanation(), /未回复.*普通话题/);
+    assert.match(explanation(), /安静时段.*暂停/);
+    assert.doesNotMatch(explanation(), /每天最多|每周最多/);
+    assert.deepEqual(posts, []);
+    await save();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {contact_mode: 'adaptive'}}]);
+});
+
+test('editing quiet hours and sharing leaves adaptive contact and all other settings untouched', async t => {
+    const {mode, group, posts, save} = await contactPanel(t, {contact_mode: 'adaptive'});
+    assert.equal(mode.value, 'adaptive');
+    group.children.find(e => e.label === '结束静默').value = '10:15';
+    group.children.find(e => e.children[1]?.text === '分享自主活动中的发现').children[0].checked = false;
+    await save();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH',
+        data: {quiet_end: '10:15', share_experiences: false}}]);
+});
+
+test('an omitted sharing preference is not created by an unrelated mode change', async t => {
+    const {mode, posts, save} = await contactPanel(t, {share_experiences: undefined});
+    mode.value = 'adaptive';
+    await save();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {contact_mode: 'adaptive'}}]);
+});
+
+test('zero quotas still stop adaptive contact, and returning to fixed limits does not enable contact', async t => {
+    const {mode, posts, save, explanation} = await contactPanel(t, {
+        contact_mode: 'adaptive', enabled: false, weekly_limit: 0
+    });
+    assert.match(explanation(), /上限.*0.*不会主动/);
+    mode.value = 'limited';
+    mode.dispatchEvent(new Event('change'));
+    assert.match(explanation(), /每周最多 0 次/);
+    await save();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {contact_mode: 'limited'}}]);
 });
 
 test('blocked desktop controls report only the real result of the single requested action', async t => {

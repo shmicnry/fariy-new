@@ -29,6 +29,26 @@ _CONTACT_QUESTION = re.compile(
     r"|(?:你(?:的)?)?主动(?:联系|消息)(?:功能)?(?:开了|开启了|打开了|关了|关闭了|开着|启用了)"
     r")(?:吗|嘛|么|呢|呀|啊|吧)?"
 )
+_REACH_ME = r"(?:来?找我|联系我|给我发消息)"
+_WHY = r"(?:为什么|为啥|怎么)"
+_VOLUNTARY = r"是(?:你|fairy)?(?:自己决定|自愿|发自内心)的"
+_PERIOD = r"(?:每天|每周|一天|一周)"
+_CONTACT_TIMING = re.compile(
+    r"(?:fairy[,、]*)?(?:请问)?(?:"
+    # Keep a concrete contact subject even for questions about willingness.
+    rf"(?:{_WHY}你?|你{_WHY}?)?(?:主动{_REACH_ME}|主动联系|主动消息)的?"
+    rf"(?:(?:次数|时间|频率)?{_WHY}?(?:是不是|还)?(?:有(?:没有)?|受)(?:次数|时间|频率)?(?:限制|上限)"
+    rf"(?:呢?,{_VOLUNTARY})?"
+    r"|(?:次数上限|次数|频率|上限|间隔|模式)是?(?:多少|什么|多久|怎么决定的)"
+    rf"|{_VOLUNTARY})"
+    # Counts are questions only with an interrogative. Leave instructions alone.
+    rf"|你?{_PERIOD}?(?:最多)?(?:会|能|可以)?主动(?:{_REACH_ME}(?:几|多少)次|给我发(?:几|多少)条消息)"
+    rf"|(?:{_WHY}你?|你{_WHY}){_PERIOD}(?:最多)?(?:只能|能|可以)?主动{_REACH_ME}[零一二两三四五六七八九十0-9]+次"
+    rf"|你多久(?:会|能|可以)?主动{_REACH_ME}(?:一次)?"
+    rf"|你(?:能|会|可以|能不能|会不会|可不可以|(?=.+[吗嘛么呢]$))自己决定(?:什么时候|何时|要不要)(?:主动)?{_REACH_ME}"
+    rf"|你(?:能|会|可以)按(?:照)?自己的(?:想法|意愿)主动{_REACH_ME}"
+    r")(?:吗|嘛|么|呢|呀|啊)?"
+)
 
 
 def _contact_phrase(text):
@@ -40,34 +60,50 @@ def asks_about_contact(text):
     phrase = words.rstrip("。?!").strip()
     if "不" in phrase and "?" not in words and not re.search(r"为什么|怎么|是不是|能不能|会不会|可不可以|[吗嘛么呢]$", phrase):
         return False
-    return _CONTACT_QUESTION.fullmatch(phrase) is not None
+    return bool(_CONTACT_QUESTION.fullmatch(phrase) or _CONTACT_TIMING.fullmatch("".join(phrase.split())))
 
 
 def mentions_contact(text):
     words = _contact_phrase(text)
+    if any(_CONTACT_TIMING.fullmatch(part) for part in re.split(r"[,。?!;]", "".join(words.split()))):
+        return True
     return bool(re.search(rf"你(?:现在|以后|怎么|为什么)?(?:能|会|可以|不会|不能|不)?(?:{_CONTACT})"
                           r"|你(?:是不是)?只能等我|主动(?:联系|消息)(?:功能|设置|开关)", words))
 
 
 def contact_answer(prefs, pause, worker_ready):
-    if pause == "disabled":
+    if pause == "disabled" or not prefs.get("enabled", True):
         return ("我可以在聊天里主动给你留言。现在主动联系已关闭，想开启的话，可以在网页版「Fairy 的家」"
                 "的「求助与安静时段」勾选「允许 Fairy 主动发消息」，再保存联系设置。")
-    limits = f"每天最多 {prefs['daily_limit']} 次，每周最多 {prefs['weekly_limit']} 次。"
+    if prefs["daily_limit"] == 0 or prefs["weekly_limit"] == 0:
+        return "主动联系开关已开启，但每日或每周上限设为了 0。两种模式下我都不会主动发消息。"
+
+    if prefs.get("contact_mode") == "adaptive":
+        rules = ("按当前设置，我会根据近期互动调整联系间隔，判断何时来找你，没有固定的每日或每周次数。"
+                 "你未回复时，我不会连发普通话题。同一条分享也不会重复发。")
+    else:
+        rules = ("我会按当前设置选择联系时机。为了减少打扰，主动联系有固定上限，"
+                 f"每天最多 {prefs['daily_limit']} 次，每周最多 {prefs['weekly_limit']} 次。")
+        if prefs.get("share_experiences"):
+            rules += "自主活动分享每天最多一次，计入联系上限。"
+
     start, end = prefs["quiet_start"], prefs["quiet_end"]
-    quiet = f"北京时间 {start} 到 {end} 是安静时段。" if start != end else ""
-    if pause == "snoozed":
-        return "主动联系已开启，今天已暂停。我会等暂停结束，再看有没有合适的事来找你。"
-    if pause == "quiet":
-        return f"主动联系已开启。现在是安静时段，北京时间 {end} 之前我会保持安静。"
-    if pause in ("daily", "weekly"):
-        period = "今天" if pause == "daily" else "本周"
-        return f"主动联系已开启，{period}已经达到发送上限了。{limits}"
+    quiet = f"北京时间 {start} 到 {end} 是安静时段。" if start != end and pause != "quiet" else ""
+    status = {
+        "snoozed": "今天已暂停。",
+        "quiet": f"现在是安静时段，北京时间 {end} 之前我会保持安静。",
+        "daily": "今天已经达到发送上限了。",
+        "weekly": "本周已经达到发送上限了。",
+        "busy": "你说过在忙或想安静一会儿，我先不打扰。忙完可以告诉我「我有空了」。",
+        "cooldown": "离上次主动留言还不够久，我会再等等。",
+        "unanswered": "我在等你回复上条主动消息。",
+    }.get(pause, "")
     if not worker_ready:
-        return f"主动联系已开启，但我现在无法确认后台正常运行，可能发不出新消息。{quiet}{limits}"
-    example = "跟进我们没聊完的事，或是" if prefs["reflection_enabled"] else ""
-    return (f"我可以主动来找你呀。比如{example}在纪念日给你留句话。"
-            f"主动联系已开启，有合适的事我才会在聊天里发消息。锁屏提醒还需要单独配置。{quiet}{limits}")
+        status += "我现在无法确认后台正常运行，可能发不出新消息。"
+    if not status:
+        example = "跟进我们没聊完的事，或是" if prefs["reflection_enabled"] else ""
+        status = f"我可以在聊天里主动给你留言，比如{example}在纪念日给你留句话。锁屏提醒还需要单独配置。"
+    return f"主动联系已开启。{status}{rules}{quiet}"
 
 
 def asking_for_overview(text):
