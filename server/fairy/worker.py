@@ -499,6 +499,22 @@ def _save_home_marker(state_dir, marker):
         Path(temp).unlink(missing_ok=True)
 
 
+def background_cycle(db, state_dir, *, once=False, marker=None):
+    # This runs in the existing single background thread, after home duties.
+    # Reminder dispatch and the worker heartbeat never wait for an experiment.
+    result = home_cycle(db, state_dir, once=once, marker=marker)
+    try:
+        from . import growth, growth_storage, outlook
+
+        growth.cycle(db)
+        if result:
+            outlook.reflect(db)
+        growth_storage.sync(db, state_dir)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Growth cycle incomplete: %s", type(exc).__name__)
+    return result
+
+
 def home_cycle(db, state_dir, *, once=False, marker=None):
     # The single home thread owns this in-memory copy under WorkerLock. No task,
     # dispatch key or action is stored or resubmitted by the delay mechanism.
@@ -629,7 +645,7 @@ def main():
             # A slow reader or native app must not delay reminders and the worker heartbeat.
             if due and not stopping and not watch.busy:
                 pending = pool.submit(
-                    home_cycle, db, state_dir, once=args.once, marker=home_marker
+                    background_cycle, db, state_dir, once=args.once, marker=home_marker
                 )
                 watch.track(pending)
             if args.once:

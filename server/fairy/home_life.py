@@ -67,7 +67,7 @@ WITH recent AS (
     AND created_at::timestamptz BETWEEN :start AND :until
 ), evidence AS (
   SELECT (at_time AT TIME ZONE 'Asia/Shanghai')::date AS day, at_time,
-         p->>'activity' AS activity, status
+         p->>'activity' AS activity, status, p->>'autonomous'='true' AS autonomous
   FROM recent
   WHERE COALESCE(p->>'space','life')='life'
     AND p->>'activity' IN ('game','read','music','video','douyin')

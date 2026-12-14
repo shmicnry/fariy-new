@@ -56,6 +56,8 @@ GUIDE = """# Fairy 的家 · V12
 - knowledge 下的 life、work、research 分别展示个人知识。课程等公共摘要位于上一层。
 - current.json 会自动更新，手工修改会被覆盖。完整状态以数据库及原始文件为准。
 - storage 下的 database、state、files 为数据库、运行状态和文件中心。transfers 用于传输，workspace 为工作区。
+- workspace/evolution 按类别保存成长记录、测试、补丁和启用历史。文件仅供查阅，换机恢复后需重新验证并启用。
+- workspace/evolution/outlook/current.json 展示 Fairy 从生活经历和公开见闻形成的想法、依据与下一步。
 - backups 下的数据库备份不包含全部文件。请通过 scripts/fairy_home.py export 做跨机导出，并单独保管校验摘要。
   导出包含私人资料且未加密，换机后另行设置本机登录、密钥和外部服务。不要共享整个目录。
 """

@@ -57,7 +57,7 @@ const names = {
     devices: '设备与连接',
     learning: '学习中心',
     assessments: '学习测验',
-    evolution: '进化实验',
+    evolution: '成长与进化',
     skills: '技能中心',
     mac: '本机授权',
     flows: '流程管理',
@@ -363,7 +363,8 @@ const notificationRoutes = [
     [/^skill\./, '技能状态已更新', ['skills', 'mac', 'overview']],
     [/^autonomy\./, '自主学习候选已更新', ['evolution', 'flows', 'overview', 'mind']],
     [/^input\.received$|^turn\./, null, ['mind'], false],
-    [/^evolution\./, '进化实验已更新', ['evolution', 'flows']],
+    [/^evolution\.growth_changed$/, '成长记录已更新', ['evolution', 'flows'], false],
+    [/^evolution\./, '成长与进化已更新', ['evolution', 'flows']],
     [/^approval\.|^note\./, '待确认操作已更新', ['approvals', 'cards', 'overview']],
     [/^card\./, '卡片已更新', ['cards'], false],
     [/^model\.recovered/, '模型请求状态已恢复', ['chat', 'models', 'overview']],
@@ -1618,14 +1619,15 @@ async function startSession() {
         }
         if (meta?.routes.includes(currentRoute) && currentRoute !== 'chat') {
             clearTimeout(eventRefresh);
-            if (routeDirty || document.activeElement?.closest('#content input, #content textarea, #content select')) {
+            // Don't invalidate the revision a person is reviewing in an open diff or confirmation.
+            const reviewing = () => routeDirty
+                || document.activeElement?.closest('#content input, #content textarea, #content select')
+                || (currentRoute === 'evolution' && document.querySelector('dialog[open], #content .growth-dashboard details[open]'));
+            if (reviewing()) {
                 showSyncNotice(event, meta);
             } else {
                 eventRefresh = setTimeout(() => {
-                    if (
-                        routeDirty
-                        || document.activeElement?.closest('#content input, #content textarea, #content select')
-                    ) {
+                    if (reviewing()) {
                         showSyncNotice(event, meta);
                     } else {
                         run(renderPreservingScroll);

@@ -109,13 +109,18 @@ def _current_life(s):
 
 
 def expression(db):
+    from . import outlook
+
     with db.sessions() as s:
         try:
             prefs, life = _current_life(s)
         except HTTPException:
             return {}
-    # Project only fixed categories. Never forward a receipt, goal or evidence row.
+        direction = outlook.expression(s, prefs)
+    # Never forward a receipt, article, goal or evidence row.
     state = {"style": STYLES[prefs.temperament], "location": "后端 Mac 是自己的家"}
+    if direction:
+        state["direction"] = direction
     if life["mood"]["evidence"]:
         state["mood_7d"] = life["mood"]["label"]
     for trait in ("persistence", "variety"):

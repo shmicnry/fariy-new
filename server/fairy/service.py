@@ -632,7 +632,12 @@ class Service:
         approval_request=None,
         card_feedback=None,
         todo_batch=None,
+        growth_issue=None,
+        growth_alias=None,
+        failed_rule=None,
     ):
+        from . import growth, growth_chat
+
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
             if r.status != "pending":
@@ -679,11 +684,28 @@ class Service:
                 if not consume_draft(s, reminder_draft_id):
                     text = "这条待确认提醒已失效。请重新告诉我提醒内容和时间。"
                     reminder = None
-                elif reminder:
+                    todo_batch = None
+                elif reminder or todo_batch:
                     data["source_ids"].append(reminder_draft_id)
             if reminder and reminder.get("edit") and not error:
                 from .chat_reminders import apply_edit
                 reminder, text = apply_edit(self, s, reminder, text)
+            eligible = (data.get("owner_chat") and not data.get("call_only") and not data.get("hidden_roles")
+                        and data.get("media_type", "text") in ("text", "audio"))
+            rule = None
+            if growth_alias and not error:
+                if not eligible:
+                    fail(403, "owner_chat_required")
+                text, reminder, rule = growth_chat.authorize(self.db, s, growth_alias, text, reminder)
+            if eligible:
+                if failed_rule:
+                    growth.rollback_failed(self.db, s, *failed_rule)
+                if error == "model_failed":
+                    growth_issue = "model_failed"
+                elif not error and not (reminder or todo_batch) and (metadata or {}).get("provider") in ("ollama", "cloud"):
+                    text, growth_issue = growth_chat.guard(data["text"], text)
+                if growth_issue and (not error or error == "model_failed"):
+                    growth.record(self.db, s, growth_issue)
             r.status = "failed" if error else "completed"
             if not error and data.get("owner_chat") and study_topic is not None:
                 from .initiative import queue_requested_study
@@ -719,6 +741,9 @@ class Service:
                         card = self._add_card(s, payload)
                         data["reminder"]["card_id"] = card.id
                         data["reminder"]["card_revision"] = card.revision
+                    if reminder["state"] == "created":
+                        expected = todo_batch or [(reminder["title"], reminder["remind_at"])]
+                        growth_chat.verify_cards(s, data["reminder"], expected, rule)
                 if data.get("owner_chat") and data.get("cognition"):
                     from .turn_cognition import finish_decision
 

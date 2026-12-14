@@ -570,7 +570,13 @@ class HomeService(Service):
                     return None
                 _, request, reason = eligible[0]
                 decision = {"decided_by": "interests"}
-                if preference and options == eligible and recent == history[:3]:
+                from . import outlook
+
+                direction = outlook.preference(s, prefs, eligible, current)
+                if direction:
+                    request, reason = direction
+                    decision = {"decided_by": "outlook"}
+                elif preference and options == eligible and recent == history[:3]:
                     for _, candidate, explanation in eligible:
                         if candidate.activity == preference["activity"]:
                             request, reason = candidate, explanation
@@ -649,7 +655,9 @@ class HomeService(Service):
                     with self.db.sessions() as s:
                         directed = has_direction(s, "life")
                     if not directed:
-                        result = explore_next(self, current=current)
+                        from . import outlook
+
+                        result = outlook.read_due(self.db, current) or explore_next(self, current=current)
             if result is None:
                 result = self.run(current=current)
         except HTTPException as exc:

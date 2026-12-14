@@ -198,6 +198,89 @@ main[data-route="evolution"] .code-field {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; tab-size: 2;
 }
 main[data-route="evolution"] .evolution-card > small { font-variant-numeric: tabular-nums; }
+.growth-dashboard { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.growth-dashboard :where(.record-head, .growth-modes, .growth-actions, .growth-result, .growth-environment > div) {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+}
+.growth-dashboard .record-head h3 { margin: 0; flex-basis: 9rem; }
+.growth-dashboard .growth-modes { gap: 4px; background: var(--surface-muted); border-radius: 10px; padding: 4px; width: fit-content; }
+.growth-dashboard .button { margin: 0; min-height: 36px; padding: 6px 14px; font-size: 14px; }
+.growth-dashboard .growth-modes button {
+    color: var(--ink-secondary); border: 1px solid transparent; background: transparent; box-shadow: none; border-radius: 7px;
+}
+.growth-dashboard .growth-modes button:hover { color: var(--accent); background: var(--surface-raised); }
+.growth-dashboard .growth-modes button[aria-pressed="true"] {
+    color: var(--accent); background: var(--surface-raised); border-color: var(--line);
+    opacity: 1; cursor: default; font-weight: 650;
+}
+.growth-dashboard .record-disclosure { margin: 0; padding: 0; background: transparent; }
+.growth-dashboard .record-disclosure > summary { padding: 6px 0; font-size: 14px; justify-content: flex-start; gap: 10px; }
+.growth-dashboard .growth-environment { margin: 6px 0 20px; }
+.growth-dashboard .growth-environment > div { margin-block: 8px; font-size: 14px; }
+.growth-dashboard .growth-task { margin-top: 12px; padding: 16px 0 4px; border-top: 1px solid var(--line); }
+.growth-task > small { display: block; margin-top: 3px; font-size: 13px; }
+.growth-dashboard p { margin: 8px 0 0; color: var(--ink-secondary); font-size: 14px; }
+.growth-task .growth-result:not(:empty) {
+    background: var(--surface-muted); padding: 8px 12px; margin: 10px 0 4px;
+    color: var(--ink-secondary); font-size: 13px; border-radius: 7px;
+}
+.growth-result progress { width: 86px; height: 10px; accent-color: var(--accent); }
+.growth-result strong { color: var(--ink); }
+.growth-task .growth-actions:not(:empty) { margin-block: 8px 4px; }
+.growth-task .record-disclosure pre {
+    white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18rem; overflow: auto;
+    background: var(--surface-muted); padding: 12px; color: var(--ink); font-size: 13px;
+}
+.growth-outlook .outlook-paused {
+    margin: 0 0 12px; padding: 8px 12px; border-radius: 6px;
+    background: var(--warning-soft); color: var(--warning);
+}
+.growth-outlook .outlook-thought {
+    padding: 16px 20px; border-inline-start: 3px solid var(--accent);
+    background: var(--surface-muted); border-radius: 0 8px 8px 0;
+}
+.growth-outlook .outlook-thought h3 { margin: 4px 0 0; font-size: 19px; line-height: 1.5; }
+.outlook-thought dl:not(:empty) {
+    display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 8px 16px;
+    margin: 12px 0 0; font-size: 14px; line-height: 1.65;
+}
+.outlook-thought dl:empty { display: none; }
+.outlook-thought dt { color: var(--accent); font-weight: 600; }
+.outlook-thought dd { margin: 0; color: var(--ink-secondary); white-space: pre-wrap; }
+.growth-outlook .outlook-history { border: 0; margin: 6px 0; }
+.outlook-history ol { list-style: none; margin: 6px 0 0; padding: 0 0 0 4px; }
+.outlook-history li { position: relative; padding: 0 0 14px 18px; border-inline-start: 1px solid var(--line-strong); }
+.outlook-history li::before {
+    content: ""; position: absolute; inset-inline-start: -4px; top: 7px;
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+}
+.outlook-history li:last-child { border-color: transparent; }
+.outlook-history strong { display: block; font-size: 15px; }
+.outlook-history li p { margin: 3px 0 0; }
+.growth-outlook .outlook-head { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 16px; }
+.growth-outlook .outlook-status { color: var(--ink); }
+.outlook-sources { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px 28px; margin-block: 16px; }
+.outlook-sources h4 { margin: 0 0 6px; font-size: 14px; color: var(--ink-secondary); }
+.outlook-sources .record-disclosure > summary { min-height: 40px; align-items: center; line-height: 1.5; }
+.outlook-sources summary::before { flex-shrink: 0; }
+.outlook-sources :is(small,code) { display: block; color: var(--muted); margin-inline-start: 16px; margin-bottom: 8px; }
+.outlook-sources code { white-space: pre-wrap; font-size: 12px; }
+.outlook-footer {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line);
+}
+@container workspace (max-width: 540px) {
+    .growth-dashboard .growth-modes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); width: 100%; }
+    .growth-dashboard .growth-modes .button { width: 100%; }
+    .growth-dashboard .button { min-height: 44px; padding-inline: 10px; }
+    .growth-outlook .outlook-thought { padding: 12px; }
+    .growth-outlook .outlook-thought h3 { font-size: 17px; }
+    .outlook-thought dl:not(:empty) { grid-template-columns: 1fr; gap: 2px; }
+    .outlook-thought dd + dt { margin-top: 6px; }
+    .outlook-sources { grid-template-columns: minmax(0,1fr); }
+    .growth-outlook .record-disclosure > summary { min-height: 44px; }
+    .growth-outlook .outlook-head h3 { flex-basis: 7rem; }
+}
 main[data-route="devices"] .workspace-list > a[download] {
     display: block; padding: 9px 2px; color: var(--accent); border-bottom: 1px solid var(--line);
     overflow-wrap: anywhere;

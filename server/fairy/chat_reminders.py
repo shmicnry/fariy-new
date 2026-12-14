@@ -103,12 +103,12 @@ def clarification_options(expression, now):
     return options[:2]
 
 
-def previous_turn(service, turn):
+def previous_turn(service, turn, *, skip_deliveries=True):
     with service.db.sessions() as session:
         row = session.scalar(select(Record).where(
             Record.scope == "owner", Record.kind == "turn",
             Record.status != "call_summary",
-            sql("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'"),
+            sql("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'") if skip_deliveries else True,
             tuple_(Record.created_at, Record.id) < (turn["created_at"], turn["id"]),
             sql("coalesce(payload::jsonb->>'session_id','legacy') = :topic").bindparams(topic=turn.get("session_id") or "legacy"),
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))

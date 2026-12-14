@@ -43,7 +43,7 @@ from .assessments import (
 from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
-from . import chat_cards, chat_douyin, chat_reminder_list, todo_groups, todo_intent, todo_review
+from . import chat_cards, chat_douyin, chat_reminder_list, chat_schedule, todo_groups, todo_intent, todo_review
 from .card_intent import personal_todo
 from .card_feedback import feedback
 from .chat_reminders import finish_chat_reminder, reminder_input, unparsed_wake_request
@@ -53,6 +53,7 @@ from .mac_bridge import MacBridge
 from .skills import SkillGrantInput, SkillInvokeInput, SkillService
 from .autonomy import AutonomyService
 from .evolution import EvolutionService, ExperimentInput
+from . import growth_chat, growth_api
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
 from . import chat_capabilities, chat_search, initiative, storage_layout, web_search
@@ -412,7 +413,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     autonomy = AutonomyService(db)
     evolution = EvolutionService(db)
     from .home import HomeService
-    from . import home_chat
+    from . import home_chat, outlook
     home = HomeService(db, semantic=semantic)
     db.sync_home_views = lambda: home.storage.sync(db)
     voice = VoiceService()
@@ -601,6 +602,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 tasks = todo_intent.answer_if_requested(service, r, reminder_text, timezone_name)
                 if tasks is not None:
                     return tasks
+                if answer := growth_chat.growth_answer(db, reminder_text):
+                    return service.finish_turn(r["id"], text=answer, metadata={"provider": "capabilities"})
+                learned = growth_chat.try_rule(service, r, reminder_text, timezone_name)
+                if learned is not None:
+                    return learned
+                plan = chat_schedule.answer_if_requested(service, r, reminder_text, timezone_name)
+                if plan is not None:
+                    return plan
             feature = chat_capabilities.feature_inquiry(reminder_text) if conversational else None
             if feature == "initiative" and owner_chat:
                 return service.finish_turn(r["id"], text=contact_answer(),
@@ -624,6 +633,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities",
                                                                          "contact_status": owner_chat})
             if conversational and owner_chat:
+                if answer := await asyncio.to_thread(outlook.answer, db, text):
+                    return service.finish_turn(r["id"], text=answer, metadata={"provider": "home", "cloud_used": False})
                 if media_type == "text" and not metadata.get("call_only") and not metadata.get("media_ref"):
                     post = await chat_douyin.chat_reply(text, db, router)
                     if post is not None:
@@ -650,6 +661,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 reminder = finish_chat_reminder(service, {**r, "text": reminder_text}, timezone_name=timezone_name)
                 if reminder is not None:
                     return reminder
+                if not metadata.get("call_only") and growth_chat.unresolved(reminder_text):
+                    return service.finish_turn(
+                        r["id"], text="这次还没建卡，请把日期、时间和提醒内容一起告诉我，比如「明天下午三点提醒我开会」。",
+                        reminder={"state": "needs_clarification"}, growth_issue="unparsed_schedule",
+                        metadata={"provider": "reminders", "cloud_used": False},
+                    )
                 if unparsed_wake_request(reminder_text):
                     return service.finish_turn(
                         r["id"], text="这次我没能确认叫醒时间，还没建卡。请把日期和时间再说一遍，比如「明天早上七点叫我起床」。",
@@ -725,6 +742,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     }
             if attachment is None:
                 actions = chat_actions(owner_chat) if chat_capabilities.describes_tools(text) else {}
+                if owner_chat and conversational and growth_chat.needs_receipt(text):
+                    actions["schedule"] = "可以设置提醒和待办。本轮未获得建卡回执，请核对缺少的事项、日期或时间。"
                 if owner_chat and conversational and chat_capabilities.mentions_contact(text):
                     includes_contact = True
                     actions["initiative"] = "主动联系（当前设置）" + contact_answer()
@@ -752,7 +771,17 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 routing = "local_only"
             if owner_chat and conversational and not metadata.get("call_only") and not attachment and not requested:
                 context["choose_reply_mode"] = True
+            # Do not stream a tentative promise before checking a scheduling receipt.
+            if owner_chat and conversational and growth_chat.needs_receipt(text):
+                preview = None
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
+        except growth_chat.InvalidCardReceipt as exc:
+            # The first transaction, including every card and event, was rolled back.
+            return service.finish_turn(
+                r["id"], text="保存结果与请求不一致，这次未建卡。请核对后重试。",
+                metadata={"provider": "reminders", "cloud_used": False},
+                growth_issue="missing_receipt", failed_rule=exc.rule,
+            )
         except asyncio.CancelledError:
             service.finish_turn(r["id"], error="request_cancelled", snapshot=snapshot)
             raise
@@ -861,6 +890,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     api = FastAPI(dependencies=[Depends(auth)])
     register_mobile_status(api, db, app.state.worker_state_dir, file_owner)
+    growth_api.register(api, db, file_owner, app.state.worker_state_dir, lambda: chat_actions(True))
     api.add_exception_handler(RequestValidationError, validation_error)
 
     @app.get("/healthz")
@@ -1628,31 +1658,31 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def dismiss_candidate(id: str, body: CandidateChoice):
         return autonomy.dismiss(id, body.revision)
 
-    @api.get("/evolution/experiments")
+    @api.get("/evolution/experiments", dependencies=[Depends(file_owner)])
     def experiments():
         return evolution.list("evolution_experiment")
 
-    @api.post("/evolution/experiments")
+    @api.post("/evolution/experiments", dependencies=[Depends(file_owner)])
     def create_experiment(body: ExperimentInput, k=Depends(key)):
         return evolution.create(body, k)
 
-    @api.post("/evolution/experiments/{id}/approve")
+    @api.post("/evolution/experiments/{id}/approve", dependencies=[Depends(file_owner)])
     def approve_experiment(id: str, body: EvolutionApproval):
         return evolution.approve(id, body.candidate)
 
-    @api.post("/evolution/experiments/{id}/release")
+    @api.post("/evolution/experiments/{id}/release", dependencies=[Depends(file_owner)])
     def release_experiment(id: str):
         return evolution.release(id)
 
-    @api.get("/evolution/release")
+    @api.get("/evolution/release", dependencies=[Depends(file_owner)])
     def current_release():
         return evolution.current_release()
 
-    @api.post("/evolution/experiments/{id}/rollback")
+    @api.post("/evolution/experiments/{id}/rollback", dependencies=[Depends(file_owner)])
     def rollback_experiment(id: str):
         return evolution.rollback(id)
 
-    @api.get("/evolution/lessons")
+    @api.get("/evolution/lessons", dependencies=[Depends(file_owner)])
     def evolution_lessons():
         return evolution.list("evolution_lesson")
 

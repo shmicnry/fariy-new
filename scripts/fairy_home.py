@@ -301,6 +301,9 @@ def _revocations(path, expected):
 
 
 def _fence_tasks(db, session):
+    from fairy.growth import fence_restore
+
+    fence_restore(db, session)
     # Existing stop logic consults saved receipts. An in-flight desktop command
     # without a confirmed outcome must stay unknown, never become retryable.
     running = select(Record).where(
