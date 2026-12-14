@@ -15748,6 +15748,22 @@
             ],
             "title": "Contact Mode"
           },
+          "quiet_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fixed",
+                  "adaptive",
+                  "off"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quiet Mode"
+          },
           "enabled": {
             "anyOf": [
               {

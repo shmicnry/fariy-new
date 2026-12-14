@@ -134,7 +134,7 @@ def _day(s, settings):
     return {
         "used": used,
         "remaining": max(0, settings.daily_limit - used),
-        "quiet": not initiative._locale_allowed(contact, current),
+        "quiet": not initiative._locale_allowed(contact, current, s),
     }
 
 
@@ -499,14 +499,14 @@ class HomeService(Service):
         contact = {**initiative._prefs(s), "enabled": True}
         if (
             not prefs.autonomous
-            or not initiative._locale_allowed(contact, current)
+            or not initiative._locale_allowed(contact, current, s)
             or initiative._occupied(s, current)
         ):
             return []
         blocked = {view(r)["activity"] for r in s.scalars(_rows("home_help", "active"))}
         if "import" not in home_spaces.policy(s, "life")["tools"] or has_direction(s):
             blocked.add("read")
-        if busy:
+        if busy or initiative._quiet_window(contact, current):
             blocked.update(("douyin", "music", "video"))
         from .home_life import prioritize
 

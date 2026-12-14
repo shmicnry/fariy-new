@@ -323,7 +323,7 @@ def review_due(home, current=None):
             or not prefs.autonomous
             or not prefs.daily_limit
             or "learn" not in home_spaces.policy(s, "life")["tools"]
-            or not initiative._locale_allowed({**initiative._prefs(s), "enabled": True}, current)
+            or not initiative._locale_allowed({**initiative._prefs(s), "enabled": True}, current, s)
             or initiative._occupied(s, current)
         ):
             return None

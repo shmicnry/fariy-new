@@ -34,6 +34,14 @@ const evidence = {
 };
 const receipt = item => evidence[item.verification] || states[item.status];
 
+const quietModes = {adaptive: '跟随作息（推荐）', fixed: '固定时段', off: '不设置安静时段'};
+const quietHints = {
+    adaptive: '这段时间默认安静。持续文字聊天，或告诉 Fairy「我还醒着」「我在熬夜」，她可以暂时在聊天里主动联系你。' +
+        '说「晚安」「我去睡了」或停聊一阵后，恢复安静。夜间例外不触发锁屏推送或自动播放。',
+    fixed: '在设定的时段内，Fairy 不会主动发消息。你仍然可以随时找她聊天。',
+    off: '如果允许主动消息，Fairy 在夜间也可能联系你。下方的时段会保留，重新启用时可继续使用。'
+};
+
 function contactFrequencyHint(mode, {daily_limit: daily, weekly_limit: weekly}) {
     if (mode === 'adaptive') {
         return 'Fairy 会根据近期互动调整联系间隔，不设固定的每日、每周次数。上条主动消息未回复时，普通话题不会连发。同一条分享不会重复发。';
@@ -179,20 +187,39 @@ export async function homePanel(ui, config) {
     }
     const share = check(contactArea, '分享自主活动中的发现', contact.share_experiences ?? false);
     contactArea.append(note('分享需要同时开启主动消息和自主活动。关闭主动消息后仍可在这里查看求助。'));
-    contactArea.append(note('两种模式都遵守安静时段（北京时间）和暂停设置。'));
+    const quiet = Object.hasOwn(quietModes, contact.quiet_mode) ? select(contactArea, '安静模式', quietModes) : null;
+    const quietHint = note('');
+    if (quiet) {
+        quiet.value = contact.quiet_mode;
+        quietHint.setAttribute('aria-live', 'polite');
+        contactArea.append(quietHint, note('安静时段按北京时间计算。所有模式都遵守暂停和防连发设置，' +
+            '不影响你设置的定时提醒，也不会开启手机推送。'));
+    } else {
+        contactArea.append(note('两种模式都遵守安静时段（北京时间）和暂停设置。'));
+    }
     const hours = ['quiet_start', 'quiet_end'].map((key, i) => {
         const item = input(contactArea, i ? '结束静默' : '开始静默');
         Object.assign(item, {type: 'time', required: true, value: contact[key]});
         return item;
     });
+    if (quiet) {
+        const updateQuiet = () => {
+            quietHint.textContent = quietHints[quiet.value];
+            for (const item of hours) item.disabled = quiet.value === 'off';
+        };
+        quiet.addEventListener('change', updateQuiet);
+        updateQuiet();
+    }
     const contactValues = () => ({
         enabled: allow.checked, share_experiences: share.checked,
-        quiet_start: hours[0].value, quiet_end: hours[1].value,
+        quiet_mode: quiet?.value,
+        quiet_start: hours[0].disabled ? contact.quiet_start : hours[0].value,
+        quiet_end: hours[1].disabled ? contact.quiet_end : hours[1].value,
         contact_mode: frequency.disabled ? undefined : frequency.value
     });
     const initialContact = contactValues();
     contactArea.append(button('保存联系设置', async () => {
-        if (!hours.every(item => item.reportValidity())) return false;
+        if (!hours.every(item => item.disabled || item.reportValidity())) return false;
         const changes = Object.fromEntries(Object.entries(contactValues())
             .filter(([key, value]) => initialContact[key] !== value));
         if (!Object.keys(changes).length) {

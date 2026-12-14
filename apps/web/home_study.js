@@ -63,7 +63,7 @@ export async function studyPanel({ui, state, space, section, bar, note, input, s
     area.append(plan ? confirmButton(plan.enabled ? '更新研读方向' : '恢复研读', '确认启用这个方向',
         '更换方向会清除之前的练习记录。只调整资料范围会保留练习。', save, 'primary') : button('启用自动研读', save));
     if (!data.ready) area.append(note('自动研读需要开启自主活动、自动学习、看书和有效的每日次数，' +
-        '并允许所选范围的工具。安静时段内会等待。'));
+        '并允许所选范围的工具。Fairy 会按「求助与安静时段」里的设置安排研读。'));
     if (!plan) return;
     if (plan.last_at) area.append(note('上次处理 ' + date(plan.last_at) + ' · ' +
         (outcomes[plan.last_result] || '请核对当前空间的文件和权限')));

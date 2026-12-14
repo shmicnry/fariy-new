@@ -20,6 +20,19 @@ _FREE = r"我(?:已经|现在|刚刚|这会儿)?(?:忙完|有空|开完会)了(?
 _SIGNAL = re.compile(rf"^ *(?:Fairy[，,] *)?(?:({_FREE})|({_LONG})|{_BUSY})[。！! ]*$", re.I)
 
 
+def ordinary_text(row, data):
+    """Do not take commands, replay, attachments or speech recognition as a change of availability."""
+    route = data.get("model_route") or {}
+    perception = (data.get("cognition") or {}).get("perception") or {}
+    return not (
+        data.get("call_only") or data.get("media_ref") or data.get("asr_text") is not None
+        or perception.get("channel", "text") != "text" or data.get("retried_by")
+        or ("evidence_id" in perception and perception["evidence_id"] != data.get("evidence_id"))
+        or route.get("provider") not in (None, "ollama", "cloud")
+        or route.get("attachment_source_turn_id") or not Service(None).source_eligible(row)
+    )
+
+
 def busy_until(s, current: datetime) -> datetime | None:
     """Return the UTC end of the longest live pause since the last explicit recovery."""
     current = current.astimezone(UTC)
@@ -34,13 +47,7 @@ def busy_until(s, current: datetime) -> datetime | None:
     suppressed = None
     for row in s.scalars(candidates):
         data = json.loads(row.payload)
-        route = data.get("model_route") or {}
-        perception = (data.get("cognition") or {}).get("perception") or {}
-        if (data.get("call_only") or data.get("media_ref") or data.get("asr_text") is not None
-                or perception.get("channel", "text") != "text" or data.get("retried_by")
-                or ("evidence_id" in perception and perception["evidence_id"] != data.get("evidence_id"))
-                or route.get("provider") not in (None, "ollama", "cloud")
-                or route.get("attachment_source_turn_id") or not Service(None).source_eligible(row)):
+        if not ordinary_text(row, data):
             continue
         signal = _SIGNAL.fullmatch(data["text"])
         stamp = initiative._instant(row.created_at)

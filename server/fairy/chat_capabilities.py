@@ -33,6 +33,14 @@ _REACH_ME = r"(?:来?找我|联系我|给我发消息)"
 _WHY = r"(?:为什么|为啥|怎么)"
 _VOLUNTARY = r"是(?:你|fairy)?(?:自己决定|自愿|发自内心)的"
 _PERIOD = r"(?:每天|每周|一天|一周)"
+_QUIET_QUESTION = re.compile(
+    r"(?:fairy[,、]*)?(?:请问)?(?:"
+    r"(?:这个|你的?)?安静时段(?:是几点|是什么|是固定的吗|怎么设置的|有什么用|的设定是因为啥|为什么要设置|怎么决定的)"
+    r"|(?:为什么|为啥)(?:要|有|设置|设|要设置|要设)安静时段"
+    r"|(?:你的?)?安静时段(?:是?为啥|是?为什么|是?干嘛的|为什么是固定的|能不能调整|可以调整)"
+    r"|(?:我熬夜时|我还没睡时|我熬夜的时候|晚上|半夜|夜里|深夜)你(?:还)?(?:会|能|会不会|能不能)主动(?:找我|联系我|给我发消息)"
+    r")(?:吗|呢|呀|啊)?"
+)
 _CONTACT_TIMING = re.compile(
     r"(?:fairy[,、]*)?(?:请问)?(?:"
     # Keep a concrete contact subject even for questions about willingness.
@@ -58,6 +66,8 @@ def _contact_phrase(text):
 def asks_about_contact(text):
     words = _contact_phrase(text)
     phrase = words.rstrip("。?!").strip()
+    if _QUIET_QUESTION.fullmatch("".join(phrase.split())):
+        return True
     if "不" in phrase and "?" not in words and not re.search(r"为什么|怎么|是不是|能不能|会不会|可不可以|[吗嘛么呢]$", phrase):
         return False
     return bool(_CONTACT_QUESTION.fullmatch(phrase) or _CONTACT_TIMING.fullmatch("".join(phrase.split())))
@@ -88,10 +98,24 @@ def contact_answer(prefs, pause, worker_ready):
             rules += "自主活动分享每天最多一次，计入联系上限。"
 
     start, end = prefs["quiet_start"], prefs["quiet_end"]
-    quiet = f"北京时间 {start} 到 {end} 是安静时段。" if start != end and pause != "quiet" else ""
+    mode = prefs.get("quiet_mode", "fixed")
+    quiet = ""
+    quiet_now = f"现在是安静时段，北京时间 {end} 之前我会保持安静。"
+    if mode == "off":
+        quiet = "目前没有设置定时静默。"
+    elif start == end:
+        quiet = ""
+    elif mode == "adaptive":
+        quiet_now = "现在我会先保持安静。"
+        quiet = (f"怕打扰你休息，我会跟随你的作息，北京时间 {start} 到 {end} 只是参考。"
+                 "夜里连续聊天，或你说「我还醒着」，我可以暂时在聊天里留言。"
+                 "你说「晚安」或停聊一阵后，我会安静下来。你设的提醒仍会按时处理。")
+    elif pause != "quiet":
+        quiet = f"北京时间 {start} 到 {end} 是安静时段。"
     status = {
         "snoozed": "今天已暂停。",
-        "quiet": f"现在是安静时段，北京时间 {end} 之前我会保持安静。",
+        "quiet": quiet_now,
+        "resting": "你刚才说要休息，我会先不打扰。醒了可以告诉我「我醒了」。",
         "daily": "今天已经达到发送上限了。",
         "weekly": "本周已经达到发送上限了。",
         "busy": "你说过在忙或想安静一会儿，我先不打扰。忙完可以告诉我「我有空了」。",

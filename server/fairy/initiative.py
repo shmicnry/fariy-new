@@ -20,7 +20,7 @@ from .store import Record, view
 DELIVERY_WINDOW = timedelta(minutes=30)
 ZONE = ZoneInfo("Asia/Shanghai")
 DEFAULTS = dict(enabled=False, reflection_enabled=True, share_experiences=True, contact_mode="limited",
-                quiet_start="22:00", quiet_end="08:00",
+                quiet_mode="fixed", quiet_start="22:00", quiet_end="08:00",
                 daily_limit=3, weekly_limit=7, snoozed_until=None)
 STUDY = re.compile(r"我(?:还|最近|接下来|正在|打算|准备)?(?:想|要|打算|准备|正在)?(?:学习|学会|研究|了解|练习|练好|弄懂|搞懂|学)|我(?:还)?(?:没弄懂|没搞懂|不太明白)")
 STUDY_VERB = r"(?:学习|研究|学)"
@@ -83,6 +83,8 @@ def _set(db, s, changes):
     data.update(changes)
     if data["contact_mode"] not in ("limited", "adaptive"):
         fail(422, "invalid_contact_mode")
+    if data["quiet_mode"] not in ("fixed", "adaptive", "off"):
+        fail(422, "invalid_quiet_mode")
     for key in ("quiet_start", "quiet_end"):
         if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(data[key])):
             fail(422, "invalid_quiet_hours")
@@ -224,20 +226,37 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
     return data
 
 
-def _pause_reason(prefs, current):
+def _quiet_window(prefs, current):
+    if prefs.get("quiet_mode") == "off":
+        return False
+    local = current.astimezone(ZONE).strftime("%H:%M")
+    start, end = prefs["quiet_start"], prefs["quiet_end"]
+    return start <= local < end if start <= end else local >= start or local < end
+
+
+def _pause_reason(prefs, current, s=None, *, allow_chat=True):
     if not prefs["enabled"]:
         return "disabled"
     snooze = _instant(prefs.get("snoozed_until"))
     if snooze and current < snooze:
         return "snoozed"
-    local = current.astimezone(ZONE).strftime("%H:%M")
-    start, end = prefs["quiet_start"], prefs["quiet_end"]
-    quiet = start <= local < end if start <= end else local >= start or local < end
+    quiet = _quiet_window(prefs, current)
+    if prefs.get("quiet_mode") == "adaptive" and s is not None and (not quiet or allow_chat):
+        from .contact_quiet import pause
+
+        blocked = pause(s, current, quiet)
+        if quiet and not blocked and prefs.get("contact_mode") != "adaptive":
+            # Adaptive contact already enforces this in contact_rhythm.pause.
+            from .contact_availability import busy_until
+
+            if busy_until(s, current):
+                return "busy"
+        return blocked
     return "quiet" if quiet else None
 
 
-def _locale_allowed(prefs, current):
-    return _pause_reason(prefs, current) is None
+def _locale_allowed(prefs, current, s=None):
+    return _pause_reason(prefs, current, s) is None
 
 
 def observe_completed_turn(db, s, turn, data):
@@ -501,7 +520,7 @@ def contact_status(db):
     current = _clock()
     with db.sessions() as s:
         prefs = _prefs(s)
-        return prefs, _pause_reason(prefs, current) or _limit_reason(s, prefs, current)
+        return prefs, _pause_reason(prefs, current, s) or _limit_reason(s, prefs, current)
 
 
 def _budget(s, prefs, current, last_owner):
@@ -807,7 +826,7 @@ def publish_due(db, now=None, voice=None):
     current = _clock(now)
     with db.tx() as s:
         prefs = _prefs(s)
-        if not _locale_allowed(prefs, current) or _occupied(s, current):
+        if not _locale_allowed(prefs, current, s) or _occupied(s, current):
             return None
         owner = s.scalar(_chat_turns().limit(1))
         suppressed = _suppressed(s)
@@ -840,9 +859,12 @@ def publish_due(db, now=None, voice=None):
         # Keep a content-free dispatch ledger when a message is hidden or evidence is erased.
         attempt = db.add(s, "owner", "initiative_attempt", ledger)
         attempt.created_at = current.isoformat()
-        delivery = db.add(s, "owner", "initiative_delivery", {"turn_id":turn.id,
-                          "session_id":sid, "source_ids":[turn.id]}, "queued")
-        delivery.created_at = current.isoformat()
+        # A late conversation permits an in-app message only. Never queue it
+        # for an audible push that could arrive after the window ends.
+        if not _quiet_window(prefs, current):
+            delivery = db.add(s, "owner", "initiative_delivery", {"turn_id":turn.id,
+                              "session_id":sid, "source_ids":[turn.id]}, "queued")
+            delivery.created_at = current.isoformat()
         db.emit(s, "owner", "initiative.created", {"turn_id":turn.id, "session_id":sid, "source_turn_id":origin.id})
         db.emit(s, "owner", "turn.completed", {"turn_id":turn.id, "action_executed":False})
         return turn.id
@@ -879,7 +901,7 @@ def _visible_contact(s, row):
 def deliverable(s, turn_id, *, now=None):
     current = _clock(now)
     row = s.get(Record, turn_id)
-    if not _locale_allowed(_prefs(s), current) or not _visible_contact(s, row):
+    if _pause_reason(_prefs(s), current, s, allow_chat=False) or not _visible_contact(s, row):
         return False
     if not timedelta(0) <= current - _instant(row.created_at) <= DELIVERY_WINDOW:
         return False

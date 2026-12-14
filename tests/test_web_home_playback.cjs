@@ -229,11 +229,67 @@ test('contact mode shows real limits, previews adaptive rules and saves only a d
 test('editing quiet hours and sharing leaves adaptive contact and all other settings untouched', async t => {
     const {mode, group, posts, save} = await contactPanel(t, {contact_mode: 'adaptive'});
     assert.equal(mode.value, 'adaptive');
+    assert.equal(group.children.find(e => e.label === '安静模式'), undefined);
     group.children.find(e => e.label === '结束静默').value = '10:15';
     group.children.find(e => e.children[1]?.text === '分享自主活动中的发现').children[0].checked = false;
     await save();
     assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH',
         data: {quiet_end: '10:15', share_experiences: false}}]);
+});
+
+test('quiet mode follows the server and previews late nights without changing contact frequency', async t => {
+    const {mode, group, posts, save, explanation} = await contactPanel(t, {quiet_mode: 'fixed'});
+    const quiet = group.children.find(e => e.label === '安静模式');
+    assert.equal(quiet?.value, 'fixed');
+    assert.deepEqual(quiet.children.map(e => e.value), ['adaptive', 'fixed', 'off']);
+    assert.match(explanation(), /北京时间/);
+    assert.doesNotMatch(explanation(), /熬夜/);
+    quiet.value = 'adaptive';
+    quiet.dispatchEvent(new Event('change'));
+    assert.match(explanation(), /持续文字聊天.*熬夜/);
+    assert.match(explanation(), /不触发锁屏推送或自动播放/);
+    assert.match(explanation(), /晚安.*恢复安静/);
+    assert.match(explanation(), /暂停.*连发/);
+    assert.match(explanation(), /定时提醒/);
+    assert.match(explanation(), /推送/);
+    assert.equal(mode.value, 'limited');
+    assert.deepEqual(posts, []);
+    await save();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {quiet_mode: 'adaptive'}}]);
+});
+
+test('turning off quiet hours retains the saved hours and does not enable any contact', async t => {
+    const {group, posts, save, explanation} = await contactPanel(t, {quiet_mode: 'adaptive', enabled: false});
+    const quiet = group.children.find(e => e.label === '安静模式');
+    assert.equal(quiet?.value, 'adaptive');
+    const hours = group.children.filter(e => e.type === 'time');
+    assert.equal(hours.length, 2);
+    hours[0].value = '';
+    hours[0].reportValidity = () => false;
+    await save();
+    assert.deepEqual(posts, []);
+    quiet.value = 'off';
+    quiet.dispatchEvent(new Event('change'));
+    assert.ok(hours.every(hour => hour.disabled));
+    assert.doesNotMatch(explanation(), /熬夜/);
+    assert.match(explanation(), /夜间/);
+    await save();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH', data: {quiet_mode: 'off'}}]);
+});
+
+test('restoring fixed hours reuses saved values and allows changing just one time', async t => {
+    const {group, posts, save} = await contactPanel(t, {quiet_mode: 'off', contact_mode: 'adaptive'});
+    const hours = group.children.filter(e => e.type === 'time');
+    assert.ok(hours.every(hour => hour.disabled));
+    const quiet = group.children.find(e => e.label === '安静模式');
+    quiet.value = 'fixed';
+    quiet.dispatchEvent(new Event('change'));
+    assert.ok(hours.every(hour => !hour.disabled));
+    assert.deepEqual(hours.map(hour => hour.value), ['21:45', '09:30']);
+    hours[0].value = '23:10';
+    await save();
+    assert.deepEqual(posts, [{path: 'initiative/preferences', method: 'PATCH',
+        data: {quiet_mode: 'fixed', quiet_start: '23:10'}}]);
 });
 
 test('an omitted sharing preference is not created by an unrelated mode change', async t => {

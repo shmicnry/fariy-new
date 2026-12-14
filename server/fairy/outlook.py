@@ -247,7 +247,7 @@ def _idle(s, current, prefs, *, reflecting=False):
     contact = {**initiative._prefs(s), "enabled": True}
     if reflecting and s.scalar(home._rows("home_activity", "running").limit(1)):
         return False
-    return (not _paused(s, prefs) and initiative._locale_allowed(contact, current)
+    return (not _paused(s, prefs) and initiative._locale_allowed(contact, current, s)
             and not initiative._occupied(s, current) and not busy(s, current))
 
 

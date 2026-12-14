@@ -141,7 +141,7 @@ def _eligible(s, current, activity, url, task, revision=None, *, directed_space=
     if not required.issubset(policy(s, space)["tools"]):
         return _denied(task, "space_tool_disabled")
     contact = {**initiative._prefs(s), "enabled": True}
-    if not initiative._locale_allowed(contact, current) or initiative._occupied(s, current):
+    if not initiative._locale_allowed(contact, current, s) or initiative._occupied(s, current):
         return _denied(task, "home_busy")
     # Importing audio/video is an offline read. Desktop authorization is never used.
     history = lifecycle._automatic_history(s)
