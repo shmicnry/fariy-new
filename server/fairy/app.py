@@ -860,7 +860,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         owner_only(session)
 
     api = FastAPI(dependencies=[Depends(auth)])
-    register_mobile_status(api, db, app.state.worker_state_dir)
+    register_mobile_status(api, db, app.state.worker_state_dir, file_owner)
     api.add_exception_handler(RequestValidationError, validation_error)
 
     @app.get("/healthz")
@@ -881,6 +881,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "data_directory": os.getenv("FAIRY_DATA_ROOT"),
             "web_search": bool(web_search.search_url()),
             "mobile_inbox": True,
+            "mobile_inbox_actions": True,
             "session_history": True,
             "identity_portrait": bool(os.getenv("FAIRY_DATA_ROOT") and (Path(os.environ["FAIRY_DATA_ROOT"]) / "identity/avatar/portrait.png").is_file()),
             "text_model": bool(model_settings.runtime()["ollama_model"]),
