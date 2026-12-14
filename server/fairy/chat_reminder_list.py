@@ -37,15 +37,23 @@ def answer_if_requested(service, question, timezone_name):
         end = midnight + timedelta(days=1 if period == "今天" else 2)
     with service.db.sessions() as session:
         rows = session.execute(sql("""
-            SELECT id, revision, payload::jsonb->>'title' AS title,
-                   (payload::jsonb->>'remind_at')::timestamptz AS due
-            FROM records WHERE scope='owner' AND kind='card' AND status='active'
-              AND CASE WHEN :todos THEN payload::jsonb->>'subtype' = 'todo'
-                  ELSE (payload::jsonb->>'subtype' IN ('reminder','anniversary')
-                        OR payload::jsonb->>'todo_reminder'='true')
-                       AND payload::jsonb->>'reminded_at' IS NULL END
-              AND (:all_todos OR (payload::jsonb->>'remind_at')::timestamptz >= :start)
-              AND (CAST(:end AS timestamptz) IS NULL OR (payload::jsonb->>'remind_at')::timestamptz < :end)
+            WITH schedules AS (
+                SELECT id, revision, payload::jsonb AS p FROM records
+                WHERE scope='owner' AND kind='card' AND status='active'
+            ), candidates AS (
+                SELECT id, revision, p->>'title' AS title,
+                       CASE WHEN :todos OR p->>'reminded_at' IS NULL THEN p->>'remind_at'
+                            ELSE p->>'next_remind_at' END AS stamp
+                FROM schedules WHERE CASE WHEN :todos THEN p->>'subtype' = 'todo'
+                    ELSE p->>'subtype' IN ('reminder','anniversary') OR p->>'todo_reminder'='true' END
+            ), parsed AS (
+                SELECT id, revision, title, CASE WHEN stamp ~ '^[0-9]{4}-'
+                    AND pg_input_is_valid(stamp, 'timestamp with time zone') THEN stamp::timestamptz END AS due
+                FROM candidates
+            )
+            SELECT id, revision, title, due FROM parsed
+            WHERE (:all_todos OR due >= :start)
+              AND (CAST(:end AS timestamptz) IS NULL OR due < :end)
             ORDER BY due, id LIMIT :limit
         """), {"start": start, "end": end, "todos": todos, "all_todos": todos and end is None,
                "limit": 1 if upcoming else 11}).all()

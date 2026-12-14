@@ -14,8 +14,8 @@ from tests.db import postgres_url
 NOW = datetime(2026, 12, 10, 4, tzinfo=timezone.utc)
 
 
-@pytest.fixture
-def env():
+@pytest.fixture(name="env")
+def initiative_env():
     from fairy import initiative
     db = Store(postgres_url())
     with db.tx() as s:

@@ -119,7 +119,17 @@ TURN_DETAILS = """
               AND r.payload::jsonb#>>'{model_route,reply_voice_seconds}' ~ '^[1-9][0-9]{0,8}$'
          THEN (r.payload::jsonb#>>'{model_route,reply_voice_seconds}')::int END AS voice_seconds,
     r.payload::jsonb->'reminder'->>'state' AS reminder_state,
-    CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,card_id}' IS NOT NULL
+    CASE WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,subtype}'='approval'
+              AND r.payload::jsonb#>>'{reminder,state}'='proposed'
+              AND coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
+         THEN (
+            SELECT jsonb_build_object('state','proposed','subtype','approval','approval_id',a.id,
+                                      'title',a.payload::jsonb->>'title')
+            FROM records a WHERE a.id=r.payload::jsonb#>>'{reminder,approval_id}'
+              AND a.scope='owner' AND a.kind='approval' AND a.status='active'
+              AND a.payload::jsonb->>'action'='save_note'
+         )
+         WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,card_id}' IS NOT NULL
               AND (coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
                    OR (r.payload::jsonb#>>'{model_route,provider}'='reminder_due'
                        AND r.payload::jsonb->'hidden_roles'='["user"]'::jsonb))
@@ -130,7 +140,12 @@ TURN_DETAILS = """
                 'card_id', c.id, 'card_revision', c.revision, 'subtype', c.payload::jsonb->>'subtype',
                 'title', c.payload::jsonb->>'title', 'remind_at', c.payload::jsonb->>'remind_at',
                 'reminded_at', c.payload::jsonb->>'reminded_at', 'completed_at', c.payload::jsonb->>'completed_at',
-                'wake_up', c.payload::jsonb->'wake_up')
+                'wake_up', c.payload::jsonb->'wake_up',
+                'text', c.payload::jsonb->>'text', 'created_at', c.created_at,
+                'timezone', c.payload::jsonb->>'timezone', 'repeat_yearly', c.payload::jsonb->'repeat_yearly',
+                'next_remind_at', c.payload::jsonb->>'next_remind_at',
+                'acknowledged_at', c.payload::jsonb->>'acknowledged_at',
+                'acknowledged_turn_id', c.payload::jsonb->>'acknowledged_turn_id')
             FROM records c WHERE c.id = r.payload::jsonb#>>'{reminder,card_id}'
               AND c.scope='owner' AND c.kind='card' AND c.status IN ('active','completed','cancelled')
               AND CASE WHEN c.payload::jsonb->>'due_turn_id' IS NOT NULL

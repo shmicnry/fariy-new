@@ -12428,13 +12428,32 @@
           "remind_at": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 64
               },
               {
                 "type": "null"
               }
             ],
             "title": "Remind At"
+          },
+          "repeat_yearly": {
+            "type": "boolean",
+            "title": "Repeat Yearly",
+            "default": false
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
           },
           "template_id": {
             "anyOf": [
@@ -12481,7 +12500,8 @@
             "enum": [
               "complete",
               "snooze",
-              "cancel"
+              "cancel",
+              "acknowledge"
             ],
             "title": "Action"
           },
@@ -15567,7 +15587,13 @@
               "reminder_cancelled",
               "todo_created",
               "todo_rescheduled",
-              "todo_cancelled"
+              "todo_cancelled",
+              "note_created",
+              "anniversary_created",
+              "approval_proposed",
+              "todo_completed",
+              "reminder_completed",
+              "anniversary_acknowledged"
             ],
             "title": "Status"
           }

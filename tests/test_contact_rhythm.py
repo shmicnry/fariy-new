@@ -9,7 +9,7 @@ import pytest
 from fairy import initiative as i
 from fairy.service import Service
 from fairy.store import Record
-from tests.test_initiative import NOW, chat, env
+from tests.test_initiative import NOW, chat, initiative_env as initiative_env
 
 
 def anniversary(env, title="钢琴课纪念日"):

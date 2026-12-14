@@ -17,7 +17,7 @@ test('Web timers follow server schedules and reject stale or already delivered r
     ]) assert.equal(isScheduledCard({...todo, ...changes}), false);
 });
 
-test('only active reminders and todos accept Web responses with revision checks', async () => {
+test('Web completion and snooze responses use the current revision, never retired cards', async () => {
     const {renderCardActions} = await import('../apps/web/cards.js');
     const calls = [], updates = [];
     const ui = {
@@ -30,7 +30,7 @@ test('only active reminders and todos accept Web responses with revision checks'
         renderCardActions(ui, card, preview, updated => updates.push(updated));
         return preview.children[0]?.children ?? [];
     };
-    for (const changes of [{subtype:'note'}, {subtype:'anniversary'}, {status:'completed'}, {status:'cancelled'}]) {
+    for (const changes of [{subtype:'approval'}, {subtype:'anniversary'}, {status:'completed'}, {status:'cancelled'}]) {
         assert.deepEqual(actions({...todo, ...changes}), []);
     }
     await actions({...todo, remind_at: null}).find(b => b.name.includes('10')).click();
@@ -185,4 +185,25 @@ test('chat shows a single assistant-only alarm and completes it without replacin
     // A slower turns refresh can still return the pre-action card.
     await chat.refresh();
     assert.ok(scroll.children[1].children[0].children[0].text.includes('已完成'));
+
+    // Text responses own an audit receipt only. The live card stays with the original delivery.
+    const feedback = {id:'feedback', text:'我起床了', reply:'好，记下了。', model_route:{provider:'card_response'},
+        card_response:{card_id:alarm.id, due_turn_id:arrival.id, action:'complete', execution:'reminder_completed'}};
+    turns.push(feedback);
+    await chat.refresh();
+    const reply = scroll.children[2];
+    assert.deepEqual(reply.children.map(child => child.text || child.name), [feedback.text, feedback.reply, '查看本轮回执']);
+    let drawer;
+    ui.openDialog = (_, body) => { drawer = body; body.closest = () => ({open:true}); };
+    for (const [status, label] of Object.entries({
+        todo_completed:'待办已完成', reminder_completed:'提醒已完成', anniversary_acknowledged:'纪念日已知晓',
+        todo_rescheduled:'待办时间已修改', reminder_rescheduled:'提醒时间已修改',
+    })) {
+        ui.api = async path => {
+            assert.equal(path, 'turns/feedback/receipt');
+            return {input:{}, processing:{}, memory:{counts:{}}, execution:{status}};
+        };
+        await reply.children.at(-1).click();
+        assert.equal(drawer.children[0].children.at(-1).text, label);
+    }
 });

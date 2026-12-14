@@ -61,12 +61,15 @@ async function consolePage() {
 test('a due turn, event replay and confirmation yield only one reminder notification', async () => {
     const {element, deliver} = await consolePage();
     const payload = {id:'wake', title:'起床', remind_at:'2026-12-14T07:00:00+08:00'};
-    deliver({seq:1, type:'card.reminder_due', payload});
-    deliver({seq:2, type:'turn.completed', payload:{turn_id:'due'}});
+    deliver({seq:1, type:'card.created', payload:{id:'wake'}});
+    deliver({seq:2, type:'card.updated', payload:{id:'wake', revision:2}});
+    assert.equal(Number(element('notificationBadge').textContent || 0), 0);
     deliver({seq:3, type:'card.reminder_due', payload});
-    deliver({seq:4, type:'card.updated', payload:{id:'wake', action:'complete'}});
+    deliver({seq:4, type:'turn.completed', payload:{turn_id:'due'}});
+    deliver({seq:5, type:'card.reminder_due', payload});
+    deliver({seq:6, type:'card.updated', payload:{id:'wake', action:'complete'}});
     assert.equal(element('notificationBadge').textContent, '1');
-    deliver({seq:5, type:'card.reminder_due', payload:{...payload, remind_at:'2026-12-14T07:10:00+08:00'}});
+    deliver({seq:7, type:'card.reminder_due', payload:{...payload, remind_at:'2026-12-14T07:10:00+08:00'}});
     assert.equal(element('notificationBadge').textContent, '2');
 });
 

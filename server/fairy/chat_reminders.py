@@ -215,10 +215,10 @@ def todo_parts(phrase):
 
 def reminder_input(text, *, spoken=False):
     """Only strip an explicit address for local reminder handling, never for history."""
-    if not re.search("提醒|待办|闹钟|叫醒|喊醒|起床|叫我|喊我|把我[叫喊]醒", text):
+    if not re.search("提醒|待办|记一下|闹钟|叫醒|喊醒|起床|叫我|喊我|把我[叫喊]醒|便笺|便签|笔记|备忘录|纪念日|生日|确认|卡片", text):
         return text
     address = re.match(r"^\s*([\w-]{1,32}?)(?:[ \t]*[,，、:：。]\s*|[ \t]+|"
-                       r"(?=今天|明天|后天|明早|今早|请|帮我|给我|记个待办|你[有会能可]))", text)
+                       r"(?=今天|明天|后天|明早|今早|请|帮我|给我|麻烦|记个|你[有会能可]))", text)
     if address and is_assistant_name(address[1], spoken=spoken):
         return text[address.end():]
     return text
@@ -385,6 +385,11 @@ def finish_chat_reminder(service, turn, timezone_name=None):
     subtype = "todo" if todo else "reminder"
     if parts is None:
         subtype = previous.get("subtype", "reminder")
+        if subtype == "anniversary" and previous.get("state") == "pending":
+            from .chat_anniversaries import continue_draft
+            return continue_draft(service, turn, phrase, previous, prior["id"])
+        if subtype not in ("todo", "reminder"):
+            return None
     wake_up = subtype == "reminder" and (parts[0] == "起床" if parts is not None else previous.get("wake_up") is True)
     cancelling = phrase in CANCEL or (subtype == "todo" and phrase in TODO_CANCEL)
     if parts is not None:

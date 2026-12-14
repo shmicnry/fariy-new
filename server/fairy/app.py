@@ -43,7 +43,9 @@ from .assessments import (
 from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
-from . import chat_douyin, chat_reminder_list
+from . import chat_cards, chat_douyin, chat_reminder_list
+from .card_intent import personal_todo
+from .card_feedback import feedback
 from .chat_reminders import finish_chat_reminder, reminder_input, unparsed_wake_request
 from . import chat_voice
 from .link_fetch import fetch_text, validate_url
@@ -126,7 +128,9 @@ class ReceiptMemory(Strict):
 
 class ReceiptExecution(Strict):
     status: Literal["no_receipt", "reminder_created", "reminder_rescheduled", "reminder_cancelled",
-                    "todo_created", "todo_rescheduled", "todo_cancelled"]
+                    "todo_created", "todo_rescheduled", "todo_cancelled",
+                    "note_created", "anniversary_created", "approval_proposed",
+                    "todo_completed", "reminder_completed", "anniversary_acknowledged"]
 
 
 class TurnReceipt(Strict):
@@ -205,14 +209,16 @@ class PracticeGrade(Strict):
 class Card(Text):
     title: str = Field(min_length=1, max_length=160)
     subtype: Literal["note", "todo", "reminder", "anniversary"] = "note"
-    remind_at: str | None = None
+    remind_at: str | None = Field(default=None, max_length=64)
+    repeat_yearly: bool = Field(default=False, strict=True)
+    timezone: str | None = Field(default=None, min_length=1, max_length=128)
     template_id: str | None = Field(default=None, max_length=100)
     template_revision: int | None = Field(default=None, ge=1)
 
 
 class CardResponse(Strict):
     revision: int = Field(ge=1, strict=True)
-    action: Literal["complete", "snooze", "cancel"]
+    action: Literal["complete", "snooze", "cancel", "acknowledge"]
     minutes: int | None = Field(default=None, ge=1, le=1440, strict=True)
 
 
@@ -535,7 +541,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 call_followup=call_followup,
             )
         route = finished.get("model_route") or {}
-        if route.get("provider") == "home":
+        if route.get("provider") in ("home", "cards", "reminders"):
             return finished  # No extra audio copy of private quotes or activity receipts.
         if ("reply_media_ref" in route or "voice_error" in route
                 or finished["status"] != "completed" or not finished.get("reply")):
@@ -572,6 +578,16 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return service.finish_turn(r["id"], text="听得见，我在。", focus="确认通话声音",
                                            metadata={"provider": "reflex", "cloud_used": False})
             reminder_text = reminder_input(text, spoken=media_type == "audio") if conversational and owner_chat else text
+            if conversational and owner_chat and not metadata.get("call_only"):
+                # Literal note contents may themselves contain links or other commands.
+                saved = chat_cards.answer_if_requested(service, {**r, "text": reminder_text}, timezone_name)
+                if saved is not None:
+                    return saved
+                if reply := feedback(reminder_text):
+                    response = service.finish_turn(r["id"], card_feedback=reply)
+                    if response is not None:
+                        return response
+                reminder_text = personal_todo(reminder_text) or reminder_text
             feature = chat_capabilities.feature_inquiry(reminder_text) if conversational else None
             if feature == "initiative" and owner_chat:
                 return service.finish_turn(r["id"], text=contact_answer(),
@@ -1399,14 +1415,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def skills():
         return service.list("acquired_skill")
 
-    @api.post("/cards")
+    @api.post("/cards", dependencies=[Depends(file_owner)])
     def card(body: Card, k=Depends(key)):
         return service.custom_card(
             body.title, body.text, body.subtype, body.remind_at, k,
-            body.template_id, body.template_revision,
+            body.template_id, body.template_revision, repeat_yearly=body.repeat_yearly, zone_name=body.timezone,
         )
 
-    @api.get("/cards")
+    @api.get("/cards", dependencies=[Depends(file_owner)])
     def cards():
         return service.list("card")
 
@@ -1421,35 +1437,35 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def templates():
         return service.list("card_template")
 
-    @api.post("/card-templates")
+    @api.post("/card-templates", dependencies=[Depends(file_owner)])
     def create_template(body: CardTemplate, k=Depends(key)):
         return service.create("card_template", body.model_dump(), k)
 
-    @api.put("/card-templates/{id}")
+    @api.put("/card-templates/{id}", dependencies=[Depends(file_owner)])
     def update_template(id: str, body: CardTemplateUpdate):
         return service.update_card_template(
             id, body.revision, body.model_dump(exclude={"revision"})
         )
 
-    @api.delete("/card-templates/{id}")
+    @api.delete("/card-templates/{id}", dependencies=[Depends(file_owner)])
     def delete_template(id: str, revision: int = Query(ge=1)):
         return service.update_card_template(id, revision, None)
 
-    @api.post("/approvals")
+    @api.post("/approvals", dependencies=[Depends(file_owner)])
     def propose(body: ApprovalRequest, k=Depends(key)):
         return service.propose_note(body.title, body.text, k, body.template_id, body.template_revision)
 
-    @api.get("/approvals")
+    @api.get("/approvals", dependencies=[Depends(file_owner)])
     def approvals():
         return service.list("approval")
 
-    @api.post("/approvals/{id}/choices")
+    @api.post("/approvals/{id}/choices", dependencies=[Depends(file_owner)])
     def choose(id: str, body: Choice, k=Depends(key)):
         return service.choose_note(
             id, body.revision, body.action_digest, body.choice, k
         )
 
-    @api.get("/notes")
+    @api.get("/notes", dependencies=[Depends(file_owner)])
     def notes():
         return service.list("note")
 

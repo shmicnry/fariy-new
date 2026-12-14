@@ -81,7 +81,10 @@ def deliver_chat_reminders(service, session, due, instant):
         if not target:
             continue
         sid, sources = target
-        reply = "到点啦，该起床了。" if payload.get("wake_up") else f"到时间啦，记得{payload['title']}。"
+        if payload.get("subtype") == "anniversary":
+            reply = f"今天是你记下的「{payload['title']}」。"
+        else:
+            reply = "到点啦，该起床了。" if payload.get("wake_up") else f"到时间啦，记得{payload['title']}。"
         # This is a delivery of a saved card, not an input, model reply or initiative.
         turn = service.db.add(session, "owner", "turn", {
             "session_id": sid, "text": "", "hidden_roles": ["user"], "reply": reply,

@@ -262,7 +262,8 @@ def attend(service, turn, query, context, snapshot, *, conversational):
     return decision
 
 
-_FAST_FOCUS = {"capabilities": "说明可用能力", "reminders": "核对提醒安排", "iphone_location": "回应当前位置",
+_FAST_FOCUS = {"capabilities": "说明可用能力", "reminders": "核对提醒安排", "cards": "查询卡片",
+               "iphone_location": "回应当前位置",
                "local_file": "核对附件原文", "searxng": "核对公开搜索结果", "open-meteo": "核对天气预报",
                "local_tts": "生成语音答复", "learning": "处理学习请求"}
 
@@ -273,7 +274,8 @@ def finish_decision(decision, focus, metadata, reminder, snapshot):
     if (metadata or {}).get("reply_type") == "audio" or (metadata or {}).get("voice_error"):
         route_focus = "生成语音答复"
     if reminder:
-        route_focus = "处理本轮提醒"
+        route_focus = {"note": "记录便笺", "approval": "等待主人确认", "anniversary": "安排纪念日",
+                       "todo": "整理待办"}.get(reminder.get("subtype"), "处理本轮提醒")
     workspace["focus"] = focus or route_focus or workspace["focus"]
     if route_focus:
         decision["self"]["stance"] = "依据工具回执回应"

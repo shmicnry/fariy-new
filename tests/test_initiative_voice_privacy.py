@@ -8,7 +8,7 @@ import pytest
 
 from fairy.service import Service
 from fairy.store import Record
-from tests.test_initiative import NOW, chat, env
+from tests.test_initiative import NOW, chat, initiative_env as initiative_env
 
 
 def call(env, words, hours=5):

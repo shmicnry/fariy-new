@@ -1,6 +1,8 @@
 import {character, takeMindDestination, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
 import {renderCognitionGraph} from './explorers.js';
-import {isScheduledCard, renderTaskCard, renderCardTemplates} from './cards.js';
+import {approvalCard, approvalState, cardSchedule, cardSummary, cardTypes, createCard, renderCardPreview,
+    renderTaskCard, renderCardTemplates, scheduledAt, scheduleApprovalExpiry} from './cards.js';
+import {cardGraphic} from './card-art.js';
 import {
     renderAssessments
 } from './assessments.js';
@@ -159,6 +161,7 @@ async function apiResponse(path, method = 'GET', body, signal) {
     const binary = body instanceof Blob;
     if (body) {
         headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
+        if (path === 'turns') headers['X-Fairy-Timezone'] = Intl.DateTimeFormat().resolvedOptions().timeZone;
         headers['Idempotency-Key'] = crypto.randomUUID()
     }
     const r = await fetch('/v2/' + path, {
@@ -362,7 +365,7 @@ const notificationRoutes = [
     [/^input\.received$|^turn\./, null, ['mind'], false],
     [/^evolution\./, '进化实验已更新', ['evolution', 'flows']],
     [/^approval\.|^note\./, '待确认操作已更新', ['approvals', 'cards', 'overview']],
-    [/^card\./, '卡片已更新', ['cards']],
+    [/^card\./, '卡片已更新', ['cards'], false],
     [/^model\.recovered/, '模型请求状态已恢复', ['chat', 'models', 'overview']],
     [/^device\./, '设备连接已更新', ['devices', 'overview']]
 ];
@@ -385,9 +388,6 @@ let notifications = loadNotifications();
 function eventMeta(event) {
     if (event.type === 'card.reminder_due') {
         return {text: `提醒：${event.payload?.title || '卡片'}`, routes: ['cards'], notify: true};
-    }
-    if (event.type === 'card.updated' && event.payload?.action) {
-        return {text: '卡片已更新', routes: ['cards'], notify: false};
     }
     const match = notificationRoutes.find(([pattern]) => pattern.test(event.type || ''));
     if (!match) return null;
@@ -504,10 +504,11 @@ function scheduleReminders(cards, session = reminderSession) {
     if (!connected || session !== reminderSession) return;
     const active = new Set();
     for (const card of cards) {
-        if (!isScheduledCard(card)) continue;
-        const at = Date.parse(card.remind_at);
+        const instant = scheduledAt(card);
+        if (!instant) continue;
+        const at = Date.parse(instant);
         if (at <= Date.now()) continue;
-        const key = `${card.id}:${card.remind_at}`;
+        const key = `${card.id}:${instant}`;
         active.add(key);
         if (reminderTimers.has(key)) continue;
         const check = async () => {
@@ -522,7 +523,7 @@ function scheduleReminders(cards, session = reminderSession) {
             const latest = await api('cards', 'GET', undefined, AbortSignal.timeout(10000)).catch(() => null);
             if (!connected || session !== reminderSession || !latest) return;
             const current = latest.find(item => item.id === card.id);
-            if (!current || !isScheduledCard(current) || current.remind_at !== card.remind_at) return;
+            if (!current || scheduledAt(current) !== instant) return;
             updateCardPreview?.(current);
             const meta = {text: `提醒：${current.title}`, routes: ['cards'], notify: true};
             addNotification(
@@ -663,6 +664,7 @@ async function render() {
     viewLifetime = new AbortController();
     const ui = {
         capabilities: serviceCapabilities,
+        recordDestination,
         mindBrowsing,
         api,
         apiResponse,
@@ -1016,7 +1018,10 @@ async function renderRoute(route, ui) {
     } else if (route === 'cards') {
         const templates = await renderCardTemplates(ui);
         const session = reminderSession;
-        const cards = await api('cards');
+        const [cards, requests] = await Promise.all([api('cards'), api('approvals')]);
+        if (ui.viewSignal.aborted) return;
+        cards.push(...requests.map(approvalCard));
+        cards.sort((a,b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
         scheduleReminders(cards, session);
         const library = panel('卡片列表与预览');
         const filter = el('select');
@@ -1024,11 +1029,10 @@ async function renderRoute(route, ui) {
         const term = el('input');
         term.type = 'search';
         term.placeholder = '名称或正文';
-        term.setAttribute('aria-label', '搜索已发送卡片');
+        term.setAttribute('aria-label', '搜索已创建卡片');
         const searchLabel = el('label', undefined, 'inline-field');
         searchLabel.append(el('span', '搜索卡片'), term);
-        const types = {note: '便笺', todo: '待办', reminder: '提醒', anniversary: '纪念日'};
-        filter.append(new Option('全部类别', ''), ...Object.entries(types).map(([type, label]) => new Option(label, type)));
+        filter.append(new Option('全部类别', ''), ...Object.entries(cardTypes).map(([type, label]) => new Option(label, type)));
         const filterLabel = el('label', undefined, 'inline-field');
         filterLabel.append(el('span', '卡片类别'), filter);
         const layout = el('div', undefined, 'card-workspace');
@@ -1038,38 +1042,28 @@ async function renderRoute(route, ui) {
         const catalogTools = el('div', undefined, 'workspace-controls');
         catalogTools.append(searchLabel, filterLabel);
         library.append(catalogTools, layout);
-        let selectedCard;
-        const update = updated => {
+        let selectedCard = cards.find(card => card.id === ui.recordDestination);
+        const update = (updated, selectNew = false) => {
             const index = cards.findIndex(item => item.id === updated.id);
-            if (ui.viewSignal.aborted || index < 0 || updated.revision < cards[index].revision) return;
-            cards[index] = updated;
-            if (selectedCard?.id === updated.id) selectedCard = updated;
+            if (ui.viewSignal.aborted || (index >= 0 && updated.revision < cards[index].revision)) return;
+            if (index < 0) cards.unshift(updated);
+            else cards[index] = updated;
+            if (selectNew || selectedCard?.id === updated.id) selectedCard = updated;
+            if (selectNew) term.value = filter.value = '';
             scheduleReminders(cards, session);
             drawCards();
         };
         const select = card => {
             selectedCard = card;
-            if (card && ['reminder', 'todo'].includes(card.subtype)) {
-                renderTaskCard(ui, card, preview, update);
-                if (card.template) preview.append(el('small', '模板 ' + card.template.title + ' · v' + card.template.revision));
-                return;
-            }
-            preview.className = 'card-preview';
-            preview.removeAttribute('aria-label');
-            preview.replaceChildren(el('h3', '卡片预览'));
-            if (!card) {
-                preview.append(el('p', '这个分类暂无卡片。', 'workspace-empty'));
-                return;
-            }
-            const timing = card.status !== 'active' ? statusName(card.status)
-                : card.reminded_at ? '已提醒'
-                : isScheduledCard(card) ? new Date(card.remind_at).toLocaleString('zh-CN') : '没有提醒时间';
-            preview.append(el('span', types[card.subtype] || '自建卡片', 'workspace-badge'),
-                el('strong', card.title), el('p', card.text || ''),
-                el('small', timing));
+            if (!card) return preview.replaceChildren();
+            renderTaskCard(ui, card, preview, update);
             if (card.template) preview.append(el('small', '模板 ' + card.template.title + ' · v' + card.template.revision));
         };
         const drawCards = () => {
+            clearTimeout(approvalDeadlineTimer);
+            approvalDeadlineTimer = scheduleApprovalExpiry(cards, drawCards);
+            const count = ui.view.querySelector('.section-nav .section-count');
+            if (count) count.textContent = String(cards.length);
             const keyword = term.value.trim().toLocaleLowerCase();
             const shown = cards.filter(card => (!filter.value || filter.value === card.subtype)
                 && [card.title,card.text].some(value => String(value || '').toLocaleLowerCase().includes(keyword)));
@@ -1080,9 +1074,9 @@ async function renderRoute(route, ui) {
             for (const card of shown) {
                 const row = el('button', undefined, 'button button-secondary card-select');
                 row.type = 'button';
+                row.dataset.workId = card.id;
                 row.title = card.title;
-                row.append(el('span', card.title));
-                if (card.status !== 'active') row.append(el('small', statusName(card.status)));
+                row.append(el('span', card.title), el('small', cardSummary(card), 'muted'));
                 row.addEventListener('click', () => {
                     for (const entry of list.querySelectorAll('button')) entry.setAttribute('aria-pressed', String(entry === row));
                     select(card);
@@ -1101,37 +1095,43 @@ async function renderRoute(route, ui) {
         controlLabel('卡片名称', title, p, {maxChars: 160, required: true});
         const text = el('textarea');
         const subtype = el('select');
-        const remindAt = el('input');
-        remindAt.type = 'datetime-local';
-        Object.entries({
-            note: '便笺',
-            todo: '待办',
-            reminder: '提醒',
-            anniversary: '纪念日'
-        }).forEach(([x, label]) => {
-            const o = el('option', label);
-            o.value = x;
-            subtype.append(o)
-        });
+        subtype.append(...Object.entries(cardTypes).map(([type, label]) => new Option(label, type)));
         controlLabel('卡片类别', subtype, p);
         controlLabel('卡片正文', text, p, {rows: 4, maxChars: 16000, required: true});
-        controlLabel('提醒时间（可选）', remindAt, p, '待办、提醒和纪念日到点后会显示站内通知。');
-        p.append(button('创建卡片', async () => {
-            if (!validateFields(title, text, remindAt)) return false;
-            await api('cards', 'POST', {
-                title: title.value,
-                text: text.value,
-                subtype: subtype.value,
-                remind_at: remindAt.value ? new Date(remindAt.value).toISOString() : null
-            });
-            await render()
-        }));
-        sectionNav(ui, 'cards', [
-            ['模板维护', templates], ['已发送卡片', library, cards.length], ['创建卡片', p]
+        const sample = el('article', undefined, 'card-preview');
+        const schedule = cardSchedule(ui, p, () => subtype.value, drawSample);
+        const draft = () => ({title:title.value, text:text.value, subtype:subtype.value, ...schedule.value()});
+        function drawSample() {
+            schedule.update();
+            renderCardPreview(ui, draft(), sample, text.value || undefined);
+            submit.textContent = subtype.value === 'approval' ? '提交确认请求' : '创建卡片';
+        }
+        const submit = button('创建卡片', async () => {
+            if (!validateFields(title, text, schedule.date)) return false;
+            const values = draft();
+            p.inert = true;
+            try {
+                const saved = await createCard(ui, values);
+                if (ui.viewSignal.aborted) return false;
+                update(values.subtype === 'approval' ? approvalCard(saved) : saved, true);
+                title.value = text.value = '';
+                schedule.reset();
+                title.dispatchEvent(new Event('input'));
+                text.dispatchEvent(new Event('input'));
+                showSection(1);
+                return false;
+            } finally { p.inert = false; }
+        });
+        for (const control of [title,text,subtype]) control.addEventListener('input', drawSample);
+        p.append(sample, submit);
+        drawSample();
+        const showSection = sectionNav(ui, 'cards', [
+            ['模板维护', templates], ['已创建卡片', library, cards.length], ['创建卡片', p]
         ]);
+        if (ui.recordDestination) showSection(1);
     } else if (route === 'approvals') {
         const approvals = await api('approvals');
-        const canDecide = approval => !approval.decision && Date.parse(approval.expires_at) > Date.now();
+        const canDecide = approval => approvalState(approval) === 'pending';
         const review = panel('待处理请求');
         const history = panel('已处理与过期请求');
         const pendingEmpty = el('p', '暂无待处理请求。', 'workspace-empty');
@@ -1147,29 +1147,36 @@ async function renderRoute(route, ui) {
         for (const item of ordered) {
             const pending = canDecide(item);
             const row = el('article', undefined, 'approval-record memory-row');
+            row.dataset.workId = item.id;
             const state = item.decision === 'allow_once' ? '已批准' : item.decision === 'reject' ? '已拒绝' : pending ? '待确认' : '已过期';
             const head = el('div', undefined, 'record-head');
             const badge = el('span', state, 'workspace-badge');
             badge.dataset.tone = pending ? 'warning' : item.decision === 'allow_once' ? 'success' : 'neutral';
             head.append(el('h3', item.title), badge);
+            const art = cardGraphic(document, approvalCard(item), approvalState(item));
+            head.append(art);
             row.append(head, el('p', item.text, 'record-text'));
             if (item.expires_at) row.append(el('p', '截止时间 ' + new Date(item.expires_at).toLocaleString(), 'muted'));
             if (pending) {
-                const actions = el('div', undefined, 'button-row');
+                const actions = el('div', undefined, 'button-row task-actions');
                 for (const [label, choice] of [['批准一次', 'allow_once'], ['拒绝请求', 'reject']]) {
                     actions.append(button(label, async () => {
+                        if (actions.inert || ui.viewSignal.aborted) return false;
                         if (!canDecide(item)) {
                             updateDeadlines();
                             return false;
                         }
-                        await api('approvals/' + item.id + '/choices', 'POST', {
-                            revision: item.revision, action_digest: item.digest, choice
-                        });
-                        await render();
+                        actions.inert = true;
+                        try {
+                            await api('approvals/' + encodeURIComponent(item.id) + '/choices', 'POST', {
+                                revision: item.revision, action_digest: item.digest, choice
+                            });
+                            if (!ui.viewSignal.aborted) await render();
+                        } finally { actions.inert = false; }
                     }));
                 }
                 row.append(actions);
-                pendingRows.set(item, {row, badge, actions});
+                pendingRows.set(item, {row, badge, actions, art});
             }
             (pending ? review : history).append(row);
         }
@@ -1188,9 +1195,11 @@ async function renderRoute(route, ui) {
         records(notes, await api('notes'));
         const notebook = panelPair(ui, foldPanel(ui, p), notes);
         notebook.classList.add('task-sequence');
-        sectionNav(ui, 'approvals', [
+        const showApprovals = sectionNav(ui, 'approvals', [
             ['待处理', review, pendingRows.size], ['处理记录', history, approvals.length - pendingRows.size], ['站内笔记', notebook]
         ]);
+        const target = approvals.find(item => item.id === ui.recordDestination);
+        if (target) showApprovals(canDecide(target) ? 0 : 1);
         function updateDeadlines() {
             if (!ui.view.isConnected) return;
             clearTimeout(approvalDeadlineTimer);
@@ -1201,6 +1210,7 @@ async function renderRoute(route, ui) {
                 } else {
                     entry.badge.textContent = '已过期';
                     entry.badge.dataset.tone = 'neutral';
+                    entry.art.replaceWith(cardGraphic(document, approvalCard(item), 'expired'));
                     entry.actions.remove();
                     historyEmpty.after(entry.row);
                     pendingRows.delete(item);
@@ -1552,18 +1562,18 @@ async function startSession() {
             event.id = `reminder:${event.payload.id}:${event.payload.remind_at}`;
         }
         // Keep the selected card and filter in place when this tab or another device responds.
-        const update = ['card.updated', 'card.reminder_due'].includes(event.type) && updateCardPreview;
-        if (update && event.payload?.id) {
-            api('cards').then(cards => {
-                const card = cards.find(item => item.id === event.payload.id);
-                if (card) update(card);
-            }).catch(() => {});
-        } else if (event.type === 'card.created' || event.type === 'card.updated') {
-            api('cards').then(cards => {
+        const approval = ['approval.proposed','approval.resolved'].includes(event.type);
+        const cardChange = ['card.created','card.updated','card.reminder_due'].includes(event.type);
+        const update = (approval || cardChange) && updateCardPreview;
+        if (event.payload?.id && (cardChange || (approval && (update || conversation?.updateCard)))) {
+            api(approval ? 'approvals' : 'cards').then(records => {
                 if (!connected || session !== reminderSession) return;
-                scheduleReminders(cards, session);
-                const updated = cards.find(card => card.id === event.payload?.id);
-                if (updated) conversation?.updateCard?.(updated);
+                if (!approval) scheduleReminders(records, session);
+                const row = records.find(item => item.id === event.payload.id);
+                if (!row) return;
+                const updated = approval ? approvalCard(row) : row;
+                if (update) update(updated);
+                conversation?.updateCard?.(updated);
             }).catch(() => {});
         }
         const meta = eventMeta(event);

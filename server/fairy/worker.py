@@ -260,6 +260,7 @@ def refresh_due_source(db, autonomy, collector=fetch_text):
 
 def dispatch_due_reminders(db):
     """Notify once per schedule. Only the owner can mark a to-do completed."""
+    from .card_schedule import prepare_delivery
     from .reminder_delivery import deliver_chat_reminders
 
     service = Service(db)
@@ -273,18 +274,8 @@ def dispatch_due_reminders(db):
             timed_todo = data.get("subtype") == "todo" and data.get("todo_reminder") is True
             if not timed_todo and data.get("subtype") not in ("reminder", "anniversary"):
                 continue
-            remind_at = data.get("remind_at")
-            if not remind_at or data.get("reminded_at"):
-                continue
-            try:
-                due = datetime.fromisoformat(remind_at)
-            except (TypeError, ValueError):
-                continue
-            if due.tzinfo is None or due > current:
-                continue
-            data.pop("snoozed_turn_id", None)
-            data["reminded_at"] = current.isoformat()
-            schedules.append((row, data))
+            if prepare_delivery(row, data, current):
+                schedules.append((row, data))
         deliver_chat_reminders(service, session, schedules, current.isoformat())
         for row, data in schedules:
             row.payload = json.dumps(data, ensure_ascii=False)

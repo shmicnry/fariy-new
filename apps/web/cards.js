@@ -1,38 +1,112 @@
-import {linkSection} from './workspace.js';
+import {linkMindRecord, linkSection} from './workspace.js';
+import {cardGraphic} from './card-art.js';
 
 export const cardTypes = {note: '便笺', todo: '待办', reminder: '提醒', anniversary: '纪念日', approval: '事项确认'};
 
-export function isScheduledCard(card) {
-    return card.status === 'active' && !card.reminded_at && Number.isFinite(Date.parse(card.remind_at))
-        && (['reminder', 'anniversary'].includes(card.subtype)
-            || (card.subtype === 'todo' && card.todo_reminder === true));
+export function scheduledAt(card) {
+    if (card.status !== 'active' || !Number.isFinite(Date.parse(card.remind_at))) return null;
+    if (card.reminded_at) {
+        // The server computes the next occurrence, including leap days and DST.
+        return card.subtype === 'anniversary' && card.repeat_yearly
+            && Date.parse(card.next_remind_at) > Date.parse(card.remind_at) ? card.next_remind_at : null;
+    }
+    return ['reminder','anniversary'].includes(card.subtype)
+        || (card.subtype === 'todo' && card.todo_reminder === true) ? card.remind_at : null;
+}
+export const isScheduledCard = card => scheduledAt(card) !== null;
+
+export function approvalState(card, now = Date.now()) {
+    if (card.decision === 'allow_once') return 'approved';
+    if (card.decision === 'reject') return 'rejected';
+    return !card.decision && card.status === 'active' && Date.parse(card.expires_at) > now ? 'pending' : 'expired';
+}
+
+export function scheduleApprovalExpiry(cards, redraw) {
+    const now = Date.now();
+    let next = Infinity;
+    for (const card of cards) {
+        if (card.subtype === 'approval' && approvalState(card, now) === 'pending') {
+            next = Math.min(next, Date.parse(card.expires_at));
+        }
+    }
+    if (Number.isFinite(next)) return setTimeout(redraw, Math.min(2147483647, next - now));
 }
 
 function taskState(card, now) {
+    if (card.subtype === 'approval') return approvalState(card, now);
     if (card.status !== 'active') return card.status;
+    if (card.subtype === 'note') return 'saved';
     if (card.reminded_at) return 'due';
     if (!isScheduledCard(card)) return 'open';
-    return Date.parse(card.remind_at) <= now ? 'due' : 'scheduled';
+    if (Date.parse(card.remind_at) > now) return 'scheduled';
+    // Anniversary receipts are bound to the occurrence released by the worker.
+    return card.subtype === 'anniversary' ? 'arriving' : 'due';
+}
+
+function stateLabel(card, state) {
+    return {
+        saved:'已保存', scheduled:'已定时', arriving:'已到时', due:'待确认', open:'待完成',
+        pending:'待确认', expired:'已过期', approved:'已批准', rejected:'已拒绝', cancelled:'已取消',
+        completed:card.subtype === 'note' ? '已归档' : card.subtype === 'anniversary' ? '已知晓' : '已完成',
+    }[state] ?? '暂不可用';
+}
+
+export function cardSummary(card, now = Date.now()) {
+    return (cardTypes[card.subtype] || '卡片') + ' · ' + stateLabel(card, taskState(card, now));
 }
 
 export function isReminderDelivery(turn) {
     return turn.model_route?.provider === 'reminder_due' || turn.reminder_state === 'due' || turn.reminder?.state === 'due';
 }
 
-// Creation and edit receipts stay plain text. Only a delivery can offer chat actions.
+// Approval links only need a preview. The decision endpoint must use a fresh digest in the review page.
+export function approvalCard({id, title, text, revision, decision, expires_at, created_at, status, template}) {
+    return {id, title, text, revision, decision, expires_at, created_at, status, template, subtype:'approval'};
+}
+
+function immediateReceipt(receipt) {
+    return receipt?.state === 'created' && !receipt.remind_at && ['todo','note'].includes(receipt.subtype);
+}
+
+export async function readChatCards(ui, turns) {
+    const cardIDs = new Set(), approvalIDs = new Set();
+    for (const turn of turns) {
+        if (turn.hidden_roles?.includes('assistant')) continue;
+        const receipt = turn.card_reminder ?? turn.reminder;
+        if (turn.card_response?.card_id) cardIDs.add(turn.card_response.card_id);
+        if (receipt?.approval_id && receipt.state === 'proposed') approvalIDs.add(receipt.approval_id);
+        if (receipt?.card_id && (isReminderDelivery(turn) || immediateReceipt(receipt))) cardIDs.add(receipt.card_id);
+    }
+    const [cards, approvals] = await Promise.all([
+        cardIDs.size ? ui.api('cards').catch(() => []) : [],
+        approvalIDs.size ? ui.api('approvals').catch(() => []) : [],
+    ]);
+    return [...cards.filter(c => cardIDs.has(c.id)), ...approvals.filter(a => approvalIDs.has(a.id)).map(approvalCard)];
+}
+
+// Timed creation and edit receipts stay plain text. Only a delivery can offer their actions.
 export function conversationCards(turns, cards) {
     const byId = new Map(cards.map(card => [card.id, card]));
     const owners = new Map();
     for (const turn of turns) {
-        if (!isReminderDelivery(turn) || turn.hidden_roles?.includes('assistant')) continue;
+        if (turn.hidden_roles?.includes('assistant')) continue;
         const receipt = turn.card_reminder ?? turn.reminder;
-        const card = byId.get(receipt?.card_id);
-        if (!card || !['todo', 'reminder'].includes(card.subtype)) continue;
-        if (card.due_turn_id) {
+        if (!receipt) continue;
+        const card = byId.get(receipt.card_id ?? receipt.approval_id);
+        if (!card) continue;
+        if (card.subtype === 'approval') {
+            if (receipt.state !== 'proposed' || receipt.approval_id !== card.id) continue;
+        } else if (!isReminderDelivery(turn)) {
+            if (!immediateReceipt(receipt) || card.subtype !== receipt.subtype || card.due_turn_id || card.snoozed_turn_id ||
+                (receipt.card_revision ?? 1) !== (card.chat_revision ?? card.revision)) continue;
+        } else if (card.due_turn_id) {
             if (turn.id !== card.due_turn_id) continue;
+        } else if (card.subtype === 'anniversary') {
+            if (turn.id !== card.acknowledged_turn_id) continue;
         } else {
-            // Snoozing clears due_turn_id. Leave a quiet result on the just-answered message.
-            if (card.status !== 'active' || !card.remind_at || receipt.card_revision + 1 !== card.revision) continue;
+            // Legacy snoozes lack the delivery ID. Only accept the immediately preceding revision there.
+            if (card.status !== 'active' || !card.remind_at) continue;
+            if (card.snoozed_turn_id ? turn.id !== card.snoozed_turn_id : receipt.card_revision + 1 !== card.revision) continue;
         }
         owners.set(card.id, turn.id);
     }
@@ -40,7 +114,7 @@ export function conversationCards(turns, cards) {
 }
 
 export function renderCardActions(ui, card, preview, onUpdate, now = Date.now()) {
-    if (card.status !== 'active' || !['todo', 'reminder'].includes(card.subtype)) return;
+    if (card.status !== 'active' || !['note','todo','reminder','anniversary'].includes(card.subtype)) return;
     const state = taskState(card, now);
     const actions = ui.el('div', undefined, 'action-strip task-actions');
     const respond = async fields => {
@@ -65,42 +139,64 @@ export function renderCardActions(ui, card, preview, onUpdate, now = Date.now())
             actions.inert = false;
         }
     };
-    if (state === 'due' || (state === 'open' && card.subtype === 'todo')) {
+    if (card.subtype === 'note' || (card.subtype === 'anniversary' && state === 'due')) {
+        actions.append(ui.button(card.subtype === 'note' ? '归档' : '知道了', () => respond({action:'acknowledge'}), 'primary'));
+    } else if (state === 'due' || (state === 'open' && card.subtype === 'todo')) {
         actions.append(
             ui.button(card.wake_up ? '我起了' : '完成', () => respond({action: 'complete'}), 'primary'),
             ui.button(state === 'due' ? '10 分钟后' : '10 分钟后提醒', () => respond({action: 'snooze', minutes: 10}), 'secondary'),
         );
     }
-    if (state !== 'due' && ui.confirmButton) {
+    if (card.subtype !== 'note' && (state !== 'due' || card.subtype === 'anniversary') && ui.confirmButton) {
         const cancel = card.subtype === 'todo' ? '取消待办' : '取消提醒';
         actions.append(ui.confirmButton(cancel, cancel, '确定取消「' + card.title + '」吗？',
             () => respond({action: 'cancel'}), 'secondary'));
     }
-    preview.append(actions);
+    if (actions.children.length) preview.append(actions);
 }
 
 export function renderTaskCard(ui, card, target, onUpdate, {inChat = false} = {}) {
     const now = Date.now();
     const state = taskState(card, now);
-    const type = card.wake_up ? '叫醒' : cardTypes[card.subtype];
-    const date = new Date(card.remind_at);
-    const time = card.remind_at && Number.isFinite(date.getTime())
-        ? date.toLocaleString('zh-CN', {
-            year: date.getFullYear() !== new Date(now).getFullYear() ? 'numeric' : undefined,
-            month:'long', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false,
-        }) : '';
+    const type = card.wake_up ? '叫醒' : card.repeat_yearly ? '纪念日 · 每年' : cardTypes[card.subtype];
+    const when = card.subtype === 'approval' ? card.expires_at : card.remind_at;
+    const date = new Date(when);
+    const time = when && Number.isFinite(date.getTime()) ? displayDate(date, card.timezone) : '';
+    const ack = card.subtype === 'anniversary' && card.acknowledged_at;
+    const changed = card.chat_revision != null && card.chat_revision < card.revision;
     const status = {
-        scheduled: (card.chat_revision != null && card.chat_revision < card.revision ? '已改至 ' : '') + time,
-        due: time || '时间到了', open: '未定时', cancelled: '已取消', completed: '已完成',
-    }[state] ?? '暂不可用';
+        pending:'待确认 · ' + time + ' 截止',
+        scheduled: (ack ? '已知晓 · 下次 ' : changed ? '已改至 ' : '') + time,
+        due: time || '时间到了', arriving: time, open: '未定时',
+    }[state] ?? stateLabel(card, state);
     target.className = 'task-card task-' + state;
     target.setAttribute('aria-label', type);
     const meta = ui.el('span', type + ' · ' + status, 'task-time');
     const body = card.text?.trim();
     const single = body?.startsWith(card.title);
     target.replaceChildren(meta, ui.el('strong', single ? body : card.title));
+    if (target.ownerDocument) target.append(cardGraphic(target.ownerDocument, card, state, now));
     if (body && !single) target.append(ui.el('p', body));
-    if (!inChat || (card.due_turn_id && state === 'due')) renderCardActions(ui, card, target, onUpdate, now);
+    if (card.subtype === 'approval') {
+        const link = ui.el('a', state === 'pending' ? '查看请求' : '查看记录', 'approval-link');
+        linkMindRecord(link, 'approvals', state === 'pending' ? 0 : 1, card.id);
+        target.append(link);
+        return;
+    }
+    if (!inChat || (card.due_turn_id && state === 'due') || state === 'saved' || state === 'open') {
+        renderCardActions(ui, card, target, onUpdate, now);
+    }
+}
+
+function displayDate(date, zone) {
+    const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const options = {year: date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
+        month:'long', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false};
+    if (zone && zone !== local) {
+        try { return date.toLocaleString('zh-CN', {...options, timeZone:zone, timeZoneName:'short'}); }
+        catch { /* Legacy cards may contain an unavailable time zone. */ }
+    }
+    return date.toLocaleString('zh-CN', options);
 }
 
 export function renderCardPreview(ui, card, target, bodyText) {
@@ -108,7 +204,10 @@ export function renderCardPreview(ui, card, target, bodyText) {
     const badge = el('span', cardTypes[card.subtype] || '卡片', 'workspace-badge');
     const title = el('strong', card.title || '未命名卡片');
     target.replaceChildren(badge, title);
-    if (bodyText !== undefined) target.append(el('p', bodyText, 'record-text'));
+    if (target.ownerDocument) target.append(cardGraphic(target.ownerDocument, {...card, text:bodyText}, 'preview'));
+    if (card.remind_at) target.append(el('small', (card.repeat_yearly ? '每年 · ' : '') +
+        displayDate(new Date(card.remind_at), card.timezone), 'task-time'));
+    if (bodyText !== undefined && !card.field_labels?.length) target.append(el('p', bodyText, 'record-text'));
     if (card.field_labels?.length) {
         const fields = el('dl', undefined, 'card-preview-fields');
         for (const label of card.field_labels) {
@@ -122,6 +221,61 @@ export function renderCardPreview(ui, card, target, bodyText) {
         buttons.append(el('span', '批准一次'), el('span', '拒绝请求'));
         target.append(buttons);
     }
+}
+
+export async function createCard(ui, draft, template) {
+    const {title, text, subtype, remind_at, repeat_yearly, timezone} = draft;
+    const body = {title:title.trim(), text};
+    if (template) {
+        body.template_id = template.id;
+        body.template_revision = template.revision;
+    }
+    if (subtype === 'approval') return ui.api('approvals', 'POST', body);
+    body.subtype = subtype;
+    if (subtype !== 'note' && (subtype !== 'todo' || remind_at)) {
+        if (!(Date.parse(remind_at) > Date.now())) throw Error('请选择未来的提醒时间。');
+        body.remind_at = new Date(remind_at).toISOString();
+        body.timezone = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (subtype === 'anniversary') body.repeat_yearly = Boolean(repeat_yearly);
+    }
+    return ui.api('cards', 'POST', body);
+}
+
+// Both creation surfaces submit the same unambiguous instant and local calendar zone.
+export function cardSchedule(ui, parent, type, redraw) {
+    const date = ui.el('input');
+    date.type = 'datetime-local';
+    ui.controlLabel('提醒时间', date, parent);
+    const field = date.closest('.field');
+    const label = ui.el('label', undefined, 'check');
+    const annual = ui.el('input');
+    annual.type = 'checkbox';
+    label.append(annual, ui.el('span', '每年提醒'));
+    const hint = ui.el('small', '', 'muted card-schedule-hint');
+    parent.append(label, hint);
+    function update() {
+        const subtype = type();
+        date.disabled = field.hidden = !['reminder','todo','anniversary'].includes(subtype);
+        date.required = subtype === 'reminder' || subtype === 'anniversary';
+        annual.disabled = label.hidden = subtype !== 'anniversary';
+        hint.textContent = {
+            note:'便笺只保存在卡片中。', todo:'时间可不填，随时可以标记完成。',
+            approval:'提交后需确认，批准一次只会保存这条站内笔记。',
+            reminder:'请按本机时间选择提醒时间。', anniversary:'首次提醒按本机时间设置，闰日只在闰年提醒。',
+        }[subtype];
+    }
+    function value() {
+        const instant = !date.disabled && date.value ? new Date(date.value) : null;
+        return {
+            remind_at: instant && Number.isFinite(instant.getTime()) ? instant.toISOString() : null,
+            repeat_yearly: !annual.disabled && annual.checked, timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+        };
+    }
+    update();
+    date.addEventListener('input', redraw);
+    annual.addEventListener('change', redraw);
+    const reset = () => { date.value = ''; annual.checked = false; };
+    return {update, value, date, reset};
 }
 
 export async function renderCardTemplates(ui) {
@@ -225,7 +379,7 @@ export async function mountCardComposer(ui, parent, text, progress) {
     const all = await api('card-templates').catch(() => []);
     const templates = all.filter(template => template.enabled);
     const box = el('details', undefined, 'record-disclosure chat-card-picker');
-    box.append(el('summary', '从模板发送卡片'));
+    box.append(el('summary', '用模板创建卡片'));
     parent.append(box);
     if (!templates.length) {
         const link = el('a', '在卡片管理启用模板');
@@ -240,34 +394,36 @@ export async function mountCardComposer(ui, parent, text, progress) {
     const status = el('p', '', 'muted');
     status.setAttribute('role', 'status');
     const template = () => templates.find(item => item.id === select.value);
-    const draw = () => renderCardPreview(ui, template(), preview, text.value || '卡片正文预览');
+    const draw = () => {
+        schedule.update();
+        renderCardPreview(ui, {...template(), ...schedule.value()}, preview, text.value || '卡片正文预览');
+    };
+    const schedule = cardSchedule(ui, box, () => template().subtype, draw);
     select.addEventListener('change', draw);
     text.addEventListener('input', () => { if (box.open) draw(); });
     box.addEventListener('toggle', () => { if (box.open) draw(); });
-    const review = el('a', '查看处理结果');
-    review.hidden = true;
-    box.append(preview, button('发送卡片', async () => {
-        if (text.disabled || !validateFields(text)) return false;
+    const review = el('span');
+    box.append(preview, button('创建卡片', async () => {
+        if (text.disabled || !validateFields(text, schedule.date)) return false;
         const current = template();
         const content = text.value;
         text.disabled = true;
+        box.inert = true;
         try {
-            if (current.subtype === 'approval') {
-                await api('approvals', 'POST', {title: current.title, text: content,
-                    template_id:current.id, template_revision:current.revision});
-                linkSection(review, 'approvals', 0);
-                status.textContent = '事项确认已送交待确认队列。';
-            } else {
-                await api('cards', 'POST', {title: current.title, text:content, subtype:current.subtype,
-                    template_id:current.id, template_revision:current.revision});
-                linkSection(review, 'cards', 1);
-                status.textContent = '卡片已保存。';
-            }
-            review.hidden = false;
+            const result = await createCard(ui, {title: current.title, text:content, subtype:current.subtype, ...schedule.value()}, current);
+            if (ui.viewSignal?.aborted) return false;
+            const approval = current.subtype === 'approval';
+            const link = el('a', approval ? '查看请求' : '查看卡片');
+            linkMindRecord(link, approval ? 'approvals' : 'cards', approval ? 0 : 1, result.id);
+            review.replaceChildren(link);
+            status.textContent = approval ? '已提交确认请求。' : '已保存到卡片管理。';
             progress.textContent = status.textContent;
+            schedule.reset();
             text.value = '';
             text.dispatchEvent(new Event('input'));
+            return false;
         } finally {
+            box.inert = false;
             text.disabled = false;
         }
     }), status, review);

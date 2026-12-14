@@ -193,7 +193,7 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
     if (data.get("owner_chat") is not True or data.get("hidden_roles") or _private(data)
             or data.get("media_type", "text") not in (("text", "audio") if allow_audio else ("text",))
             or data.get("reminder") or data.get("practice")
-            or (data.get("model_route") or {}).get("provider") in ("initiative","home")
+            or (data.get("model_route") or {}).get("provider") in ("initiative", "home", "cards", "reminders")
             or not safe_topic_query(data.get("text"), limit)):
         return None
     sid = data.get("session_id") or "legacy"
@@ -724,6 +724,9 @@ def _suggestion(s, current, last_owner, suppressed, prefs):
     cards = _latest(_records("card", Record.status == "active", DATA["subtype"].astext == "anniversary")).limit(64)
     for card in s.scalars(cards):
         data = json.loads(card.payload)
+        # New calendar cards have a dedicated delivery. Preserve legacy greetings only.
+        if "repeat_yearly" in data:
+            continue
         stamp = _instant(data.get("remind_at"))
         title = data.get("title")
         local_date = stamp.astimezone(ZONE) if stamp else None

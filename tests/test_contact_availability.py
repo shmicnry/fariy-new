@@ -1,7 +1,7 @@
 """Temporary availability comes only from current, visible owner statements."""
 
 import json
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from fairy.service import Service
 from fairy.store import Record
-from tests.test_initiative import NOW, chat, env
+from tests.test_initiative import NOW, chat, initiative_env as initiative_env
 
 
 def until(env, current=NOW):

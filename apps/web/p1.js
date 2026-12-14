@@ -1,4 +1,5 @@
-import {conversationCards, isReminderDelivery, mountCardComposer, renderTaskCard} from './cards.js';
+import {conversationCards, isReminderDelivery, mountCardComposer, readChatCards, renderTaskCard,
+    scheduleApprovalExpiry} from './cards.js';
 import {evidenceDrawer, linkSection, sectionNav, foldPanel, panelPair} from './workspace.js';
 
 // Model settings, reviewed memory and conversation use the same authenticated API.
@@ -640,7 +641,11 @@ function showTurnReceipt(ui, id) {
         const states = Object.entries(names).filter(([key]) => receipt.memory.counts[key] > 0)
             .map(([key, label]) => label + ' ' + receipt.memory.counts[key] + ' 条');
         row('长期记忆', states.join(' · ') || (receipt.memory.status === 'not_written' ? '本轮未写入长期记忆' : '暂无可核对的记录'));
-        row('动作执行', '暂无与本轮关联的执行回执');
+        const actions = {note_created:'便笺已保存', approval_proposed:'已提交确认请求', todo_created:'待办已创建',
+            reminder_created:'提醒已创建', anniversary_created:'纪念日已创建', todo_rescheduled:'待办时间已修改',
+            todo_completed:'待办已完成', reminder_completed:'提醒已完成', anniversary_acknowledged:'纪念日已知晓',
+            reminder_rescheduled:'提醒时间已修改', todo_cancelled:'待办已取消', reminder_cancelled:'提醒已取消'};
+        row('动作执行', actions[receipt.execution?.status] || '暂无与本轮关联的执行回执');
         return list;
     });
 }
@@ -705,6 +710,7 @@ export async function renderConversation(ui) {
     let latestTurns = [];
     let latestCards = [];
     const visibleTasks = new Map();
+    let approvalExpiry;
     let pendingPreview = null;
     let readSequence = 0;
 
@@ -966,8 +972,17 @@ export async function renderConversation(ui) {
             progress.textContent = failed
                 ? (result.error ? explain(result.error) : '本轮未完成。') + ' 已保留原文。'
                 : result.memory_proposal_ids?.length ? '有 ' + result.memory_proposal_ids.length + ' 条记忆提案等待审阅。' : '已收到回答。';
-            ++readSequence;
+            const request = ++readSequence;
             latestTurns = [...latestTurns.filter(turn => turn.id !== result.id), result];
+            if (result.reminder || result.card_reminder || result.card_response) {
+                const links = await readChatCards(ui, [result]);
+                if (!disposed && request === readSequence) {
+                    for (const linked of links) {
+                        if (latestCards.some(card => card.id === linked.id)) updateCard(linked);
+                        else latestCards.push(linked);
+                    }
+                }
+            }
             return false;
         } catch (error) {
             if (disposed) return false;
@@ -1043,8 +1058,7 @@ export async function renderConversation(ui) {
         const request = ++readSequence;
         const turns = (await ui.api('turns')).filter(t => !isReminderDelivery(t) || t.reply);
         if (disposed || request !== readSequence) return;
-        const cards = turns.some(isReminderDelivery)
-            ? await ui.api('cards').catch(() => []) : [];
+        const cards = await readChatCards(ui, turns);
         if (disposed || request !== readSequence) return;
         latestTurns = turns;
         // A response to a button can overtake a list request. Never restore retired buttons.
@@ -1065,6 +1079,8 @@ export async function renderConversation(ui) {
     }
     function drawTurns(prepending = false) {
         if (!output.isConnected) return;
+        clearTimeout(approvalExpiry);
+        approvalExpiry = scheduleApprovalExpiry(latestCards, () => { if (!disposed) drawTurns(); });
         const previousTop = output.scrollTop;
         const previousHeight = output.scrollHeight;
         const unseen = Math.max(0, latestTurns.length - turnLimit);
@@ -1091,11 +1107,11 @@ export async function renderConversation(ui) {
             }
             article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
             const r = t.model_route;
-            if (isReminderDelivery(t) || t.reminder?.card_id) {
+            if (isReminderDelivery(t) || t.reminder?.card_id || t.reminder?.approval_id || t.card_reminder) {
                 output.append(article);
                 continue;
             }
-            if (r) {
+            if (r && !t.card_response) {
                 article.append(ui.el('small', (r.provider === 'memory' ? '来源记忆校验' : r.cloud_used ? '云副模型' : '本地主模型') + ' · ' + r.model + (taskLabels[r.task] ? ' · ' + taskLabels[r.task] + '任务' : '') + (r.local_profile && r.local_profile !== '默认' ? ' · ' + r.local_profile : '') + (r.cloud_used && r.cloud_profile && r.cloud_profile !== '默认' ? ' · ' + r.cloud_profile : '')));
                 if (r.cloud_skip_reason) article.append(ui.el('p', explain(r.cloud_skip_reason), 'route-note'));
                 if (r.local_outcome === 'needs_cloud' && !r.cloud_used) article.append(ui.el('p', '本机表示需要进一步协助，这条回答尚未解决问题。', 'route-note'))
@@ -1141,6 +1157,7 @@ export async function renderConversation(ui) {
         updateCard,
         dispose() {
             disposed = true;
+            clearTimeout(approvalExpiry);
             recognition?.abort();
             if (mediaRecorder) {
                 mediaRecorder.onstop = null;

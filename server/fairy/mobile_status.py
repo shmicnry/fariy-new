@@ -72,6 +72,8 @@ def register_mobile_status(api, db, state_dir):
                 db.add(session, "owner", "mobile_inbox_cursor", {"through": cutoff})
             elif json.loads(cursor.payload)["through"] < cutoff:
                 cursor.payload = json.dumps({"through": cutoff})
+            else:
+                cutoff = json.loads(cursor.payload)["through"]
         return {"through": cutoff}
 
     @api.get("/health")

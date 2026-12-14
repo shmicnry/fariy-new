@@ -79,6 +79,7 @@ def view(r):
         delivery = (result.get("model_route") or {}).get("provider") == "reminder_due"
         if hidden and not (delivery and hidden == ["user"]):
             result.pop("reminder", None)
+            result.pop("card_response", None)
         if "user" in hidden:
             result["text"] = ""
             for field in ("asr_text", "media_ref", "media_type"):
