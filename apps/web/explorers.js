@@ -85,7 +85,7 @@ function drawEdges(stage, canvas, edges, nodes, selected) {
         const by = end.top - bounds.y;
         const mid = (ay + by) / 2;
         const focused = from === selected || to === selected;
-        ctx.strokeStyle = focused ? '#9ce4c9' : '#63897c';
+        ctx.strokeStyle = focused ? '#c6b8ff' : '#788ec2';
         ctx.lineWidth = focused ? 2.5 : 1;
         ctx.beginPath();
         ctx.moveTo(ax, ay);

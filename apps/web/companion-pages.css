@@ -145,7 +145,7 @@ main[data-route="chat"] .chat-timeline { border-radius: 12px; }
 main[data-route="chat"] .chat-timeline > .conversation-panel { padding-bottom: 5px; }
 main:is([data-route="chat"],[data-route="duplex"]) .conversation .user-message {
     width: fit-content; max-width: min(84%,66ch); padding: 8px 12px;
-    border-radius: 12px 12px 3px 12px; background: var(--accent-soft); color: var(--ink);
+    border-radius: 14px 14px 4px 14px; background: var(--bubble); color: var(--ink);
     white-space: pre-wrap; overflow-wrap: anywhere;
 }
 main:is([data-route="chat"],[data-route="duplex"]) .conversation .assistant-message {
@@ -154,10 +154,9 @@ main:is([data-route="chat"],[data-route="duplex"]) .conversation .assistant-mess
 }
 .chat-timeline .conversation > small { display: block; color: var(--muted); font-size: 12px; }
 .workspace-view :is(.task-card,.card-preview,.approval-record) {
-    --paper:#fff; --blue:#3162bc; --indigo:#6b5bc2; --amber:#ae6318; --jade:#117969; --rose:#c34d6d;
+    --paper:var(--surface); --blue:var(--success); --indigo:var(--violet); --amber:#ae6318; --rose:#c34d6d;
 }
 .workspace-view .task-card {
-    --accent: #245ace; --accent-hover: #1c47af; --accent-soft: #edf4ff;
     display: grid; gap: 5px 10px; width: min(100%, 24rem); min-width: 0;
     padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px;
     background: var(--surface-raised); color: var(--ink); overflow-wrap: anywhere;
@@ -171,7 +170,7 @@ main:is([data-route="chat"],[data-route="duplex"]) .conversation .assistant-mess
 :is(.task-card,.card-preview) > :is(p,dl,small,a,div) { grid-column: 1 / -1; }
 .card-art { grid-area: 1 / 2 / 3 / 3; width: clamp(48px,12vw,68px); height: auto; color: var(--blue); }
 .art-note { color: var(--amber); }
-.art-todo { color: var(--jade); }
+.art-todo { color: var(--accent); }
 .art-anniversary { color: var(--rose); }
 .art-approval { color: var(--indigo); }
 main[data-route="approvals"] .approval-record .record-head { align-items: center; }
@@ -186,8 +185,7 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
     margin: 0; min-height: 32px; min-width: 54px; padding-inline: 13px; font-size: 13px; font-weight: 550;
 }
 .task-card .approval-link { justify-self: start; padding-inline: 0; }
-.task-card .task-actions > .button-primary { color: #fff; }
-.task-card.task-due { border-color: #cadcfb; }
+.task-card.task-due { border-color: color-mix(in srgb,var(--accent) 22%,var(--surface)); }
 .task-due .task-time { color: var(--accent); }
 .task-scheduled .task-actions > button { font-weight: 500; }
 .task-card:is(.task-completed,.task-cancelled) {
@@ -210,11 +208,8 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
 }
 @media (prefers-color-scheme: dark) {
     .workspace-view :is(.task-card,.card-preview,.approval-record) {
-        --paper:#162b36; --blue:#95bcff; --indigo:#c2b6ff; --amber:#f6bd76; --jade:#72d6c6; --rose:#ffacc0;
+        --amber:#f6bd76; --rose:#ffacc0;
     }
-    .workspace-view .task-card { --accent-soft: #203b62; }
-    .task-card.task-due { border-color: #354e72; }
-    .task-due .task-time, .task-card .approval-link, .task-card button.button-secondary:hover:not(:disabled) { color: #abcaff; }
 }
 .chat-timeline .chat-composer > .field { margin: 8px 0; }
 .chat-timeline .chat-composer > .compose-progress { margin: 5px 0 0; font-size: 12px; }
@@ -222,14 +217,7 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
 .duplex-room .duplex-capabilities .tag { padding: 0; color: var(--ink-secondary); background: transparent; }
 .duplex-room .duplex-controls > button { margin: 0; }
 .duplex-room .duplex-state-label { font-weight: 600; color: var(--ink); }
-.fairy-profile .profile-tabs { gap: 0; border-bottom: 1px solid var(--line); }
-.fairy-profile .profile-tabs > .flow-choice {
-    border: 0; border-radius: 0; padding-inline: 14px; color: var(--ink-secondary); background: transparent; box-shadow: none;
-}
-.fairy-profile .profile-tabs > .flow-choice[aria-pressed="true"] {
-    color: var(--accent); background: transparent; box-shadow: inset 0 -2px var(--accent);
-}
-.fairy-profile .profile-settings { background: var(--surface); border: 0; padding: 8px 0; }
+.fairy-profile .profile-settings { background: var(--surface); border: 0; padding: 14px; }
 .fairy-profile .profile-settings > h3 { margin-bottom: 10px; font-size: 16px; }
 @media (forced-colors:active) {
     .fairy-profile .profile-tabs > .flow-choice[aria-pressed="true"] { outline: 2px solid Highlight; }
@@ -268,12 +256,11 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
 
 /* Fairy checklist. Keep the visual suggestion separate from the numbered receipt. */
 .workspace-view .task-card.todo-group {
-    --todo-paper: #fff; --todo-ink: #1c2943; --todo-secondary: #596782; --todo-muted: #69758c;
-    --todo-accent: #4258c4; --todo-soft: #edf1ff; --todo-line: #e4e9f6; --todo-check: #8999b8;
+    --todo-check: #7989ae;
     --sky-start: #eff4ff; --sky-end: #c1d7ff; --sky-far: #98b0ed; --sky-near: #738fdd; --sky-halo: #fff7e8;
     display: grid; grid-template-columns: minmax(0,1fr); gap: 0; width: min(100%,24rem);
-    padding: 0; overflow: hidden; border: 1px solid var(--todo-line); border-radius: 18px;
-    background: var(--todo-paper); color: var(--todo-ink); box-shadow: 0 4px 16px #233d7210;
+    padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 18px;
+    background: var(--surface); color: var(--ink); box-shadow: 0 4px 16px #233d7210;
     line-height: 1.4; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; container-type: inline-size;
 }
 .todo-group .todo-heading {
@@ -290,12 +277,12 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
 .todo-group .todo-caption, .todo-group .todo-count, .todo-group .todo-bulk {
     display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 550;
 }
-.todo-group .todo-caption { color: var(--todo-accent); font-size: 12px; }
+.todo-group .todo-caption { color: var(--accent); font-size: 12px; }
 .todo-group .todo-copy strong {
     font-size: 19px; font-weight: 650; line-height: 1.35; text-wrap: balance; word-break: keep-all;
 }
 .todo-group small, .todo-group .todo-closed {
-    display: block; color: var(--todo-secondary); font-size: 12px; font-weight: 450; margin: 0;
+    display: block; color: var(--muted); font-size: 12px; font-weight: 450; margin: 0;
 }
 .todo-group .todo-copy small {
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
@@ -306,46 +293,46 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
     display: flex; align-items: center; gap: 3px; padding-inline: 0 2px; border-radius: 12px;
 }
 .todo-group li + li { margin-top: 2px; }
-.todo-group .todo-focus { background: var(--todo-soft); }
+.todo-group .todo-focus { background: var(--accent-soft); }
 .workspace-view .todo-group button {
     margin: 0; min-height: 44px; min-width: 44px; border: 0; border-radius: 10px; box-shadow: none;
-    padding: 0; background: transparent; color: var(--todo-accent); cursor: pointer;
+    padding: 0; background: transparent; color: var(--accent); cursor: pointer;
 }
-.workspace-view .todo-group button:focus-visible { outline: 2px solid var(--todo-accent); outline-offset: -2px; }
+.workspace-view .todo-group button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .workspace-view .todo-group .todo-label {
     display: flex; align-items: center; gap: 11px; flex: 1; min-width: 0; min-height: 44px;
     padding: 8px 4px 8px 10px; font-size: 15px; text-align: start; line-height: 1.45;
-    color: var(--todo-ink); font-weight: 500;
+    color: var(--ink); font-weight: 500;
 }
-.workspace-view .todo-focus .todo-label { color: var(--todo-accent); font-weight: 620; }
+.workspace-view .todo-focus .todo-label { color: var(--accent); font-weight: 620; }
 .todo-group .todo-check {
     display: grid; place-items: center; width: 19px; height: 19px; flex: none;
     color: var(--todo-check); border: 1.5px solid currentColor; border-radius: 50%;
 }
-.todo-focus .todo-check { color: var(--todo-accent); border-width: 2px; }
-.todo-completed .todo-check { background: var(--todo-accent); border-color: transparent; }
+.todo-focus .todo-check { color: var(--accent); border-width: 2px; }
+.todo-completed .todo-check { background: var(--accent); border-color: transparent; }
 .todo-completed .todo-check::before {
     content: ""; width: 9px; height: 5px; margin-top: -2px; transform: rotate(-45deg);
-    border: solid var(--todo-paper); border-width: 0 0 2px 2px;
+    border: solid var(--surface); border-width: 0 0 2px 2px;
 }
 .todo-group div.todo-label:not(:has(del)) .todo-check::before { content: ""; width: 8px; border-top: 2px solid; }
 .todo-group .todo-name { display: grid; min-width: 0; gap: 2px; overflow-wrap: anywhere; }
-.todo-group del, .todo-cancelled .todo-name, .todo-group .todo-closed { color: var(--todo-muted); }
+.todo-group del, .todo-cancelled .todo-name, .todo-group .todo-closed { color: var(--muted); }
 .todo-group .todo-closed { flex: none; padding-inline: 6px; }
 .workspace-view .todo-group .todo-delay {
-    display: grid; place-items: center; flex: none; color: var(--todo-muted); border-radius: 50%;
+    display: grid; place-items: center; flex: none; color: var(--muted); border-radius: 50%;
 }
-.workspace-view .todo-focus .todo-delay { color: var(--todo-accent); }
+.workspace-view .todo-focus .todo-delay { color: var(--accent); }
 .todo-group .todo-delay svg, .todo-group .todo-count svg { width: 19px; height: 19px; }
 .todo-group .todo-caption svg, .todo-group .todo-bulk svg { width: 16px; height: 16px; }
 .todo-group :is(.todo-caption,.todo-count,.todo-bulk) svg { flex: none; order: -1; }
 .todo-group > button.todo-fold { margin: -6px 8px 4px; font-size: 13px; font-weight: 500; }
 .todo-group .todo-footer {
     display: flex; flex-wrap: wrap; align-items: center; min-height: 48px;
-    margin: 0 16px; column-gap: 6px; padding-block: 2px 4px; border-top: 1px solid var(--todo-line);
+    margin: 0 16px; column-gap: 6px; padding-block: 2px 4px; border-top: 1px solid var(--line);
 }
-.todo-group .todo-count { color: var(--todo-secondary); min-height: 38px; font-weight: 500; }
-.todo-group .todo-count svg { color: var(--todo-accent); }
+.todo-group .todo-count { color: var(--muted); min-height: 38px; font-weight: 500; }
+.todo-group .todo-count svg { color: var(--accent); }
 .workspace-view .todo-group .todo-bulk { margin-inline-start: auto; line-height: 1.4; }
 .todo-group progress {
     position: absolute; width: 1px; height: 1px; padding: 0; border: 0; clip-path: inset(50%); overflow: hidden;
@@ -359,14 +346,13 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
 }
 @media (hover:hover) {
     .workspace-view .todo-group button:hover:not(:disabled) {
-        color: var(--todo-accent); background: color-mix(in srgb,var(--todo-accent) 8%,transparent);
+        color: var(--accent); background: color-mix(in srgb,var(--accent) 8%,transparent);
     }
-    .todo-group button.todo-label:hover .todo-check { color: var(--todo-accent); }
+    .todo-group button.todo-label:hover .todo-check { color: var(--accent); }
 }
 @media (prefers-color-scheme:dark) {
     .workspace-view .task-card.todo-group {
-        --todo-paper: #171f34; --todo-ink: #eff3ff; --todo-secondary: #c3cee7; --todo-muted: #a2b0cd;
-        --todo-accent: #b5c4ff; --todo-soft: #29385e; --todo-line: #334161; --todo-check: #9eafd7;
+        --todo-check: #9eafd7;
         --sky-start: #222e4f; --sky-end: #364888; --sky-far: #4359a0; --sky-near: #5875bf; --sky-halo: #ab96ff;
     }
 }
@@ -374,3 +360,12 @@ main[data-route="approvals"] .approval-record .record-head { align-items: center
     .todo-group .todo-sky { display: none; }
     .todo-group .todo-focus { outline: 1px solid Highlight; }
 }
+
+/* When optional local portrait layers are absent, the checklist's sprite is still interactive. */
+.character-stage .character-sprite .todo-sky {
+    display: block; width: min(100%, 168px); aspect-ratio: 116 / 96;
+    margin-inline: auto; pointer-events: none; filter: drop-shadow(0 5px 7px #324f9824);
+}
+.character-stage .character-sprite { width: min(160px, 100%); margin-inline: auto; }
+.character-stage .character-sprite .character-face,
+.character-stage.portrait-view .character-sprite .todo-sky { display: none; }

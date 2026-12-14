@@ -159,6 +159,13 @@ async def chat_reply(text, db, router):
     if description:
         evidence = "我只看到了作品封面" if browser == "cover" else "我用本机浏览器看到了视频的一帧画面"
         return f"{evidence}，没听到声音。\n\n{description}", route
+    gate = {"verification": "public_verification", "verification_required": "public_verification",
+            "login": "public_login", "login_required": "public_login", "unconfigured": "browser_unavailable",
+            "payment_required": "payment_required"}.get(browser or status)
+    if gate:
+        from .home_requests import public_gate
+
+        await asyncio.to_thread(public_gate, db, gate)
     reply = _REASONS.get(browser, "")
     if page:
         reply += "我读到了抖音公开页的文字，没拿到音视频。"

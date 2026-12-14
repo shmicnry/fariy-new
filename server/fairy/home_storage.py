@@ -98,6 +98,7 @@ VIEWS = {
     "home_interest": ("兴趣", "日常兴趣", "activity score reason"),
     "home_media_preference": ("兴趣", "文件偏好", "source score"),
     "home_help": ("求助", "需要帮助", "activity code message"),
+    "home_request": ("求助", "待确认事项", "activity code message expires_at"),
 }
 CATEGORIES = tuple(dict.fromkeys(category for category, _, _ in VIEWS.values()))
 MAX_RECORDS = 100
@@ -120,6 +121,7 @@ EPUB 和 RTF 可交给 Mac 阅读应用打开，内置阅读器暂不支持提�
 可按主题创建最多三级子文件夹。自动发现会跳过隐藏文件和链接。
 
 「设置」「个人档案」「技能」「知识」「学习成果」「经历」「兴趣」「求助」会自动更新。
+「求助」仅提供请求摘要。实际状态、确认和授权撤销请在手机或网页的「求助与授权」中操作。
 各目录的「当前记录.json」按类型列出最近 100 条可展示记录，长文仅显示摘要。
 经历中的作品编号仅代表打开过公开页面。阅读进度按字符计，播放进度按秒计。
 文件偏好使用相对路径的摘要作为编号，1 表示优先，-1 表示仅手动选择。
@@ -305,6 +307,13 @@ def _views(db):
                 continue
             category, label, fields = VIEWS[row.kind]
             values = json.loads(row.payload)
+            if row.kind in ("home_help", "home_request") and (
+                values.get("decision") == "rejected" or values.get("snoozed_until") or values.get("expires_at")
+            ):
+                from .home_requests import pending
+
+                if not pending(session, row):
+                    continue
             entry = {
                 key: _display(values[key]) for key in fields.split() if values.get(key) is not None
             }

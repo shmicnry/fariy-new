@@ -745,15 +745,17 @@ def _suggestion(s, current, last_owner, suppressed, prefs):
     sid = owner_data.get("session_id") or "legacy"
     today = current.astimezone(ZONE).date()
     # Home requests never include the observed screen, filenames or supplied credentials.
-    for issue in s.scalars(_latest(_records("home_help", Record.status == "active")).limit(6)):
-        key = "home_help:" + issue.id
-        from .home import host_active
-        if _unused(s, key) and issue.id not in suppressed and host_active(s):
+    from . import home_requests
+    for issue in s.scalars(home_requests._requests().where(Record.status == "active")):
+        item = json.loads(issue.payload)
+        notice = item.get("notice", 0)
+        key = "home_help:" + issue.id + (f":{notice}" if notice else "")
+        if issue.id not in suppressed and home_requests.pending(s, issue, current) and _unused(s, key):
             from .home_policy import help_text
-            item = json.loads(issue.payload)
             return last_owner, dict(key=key, trigger="home_help", source_id=issue.id,
                                     reason="家里的活动需要你协助。",
-                                    reply=help_text(item["activity"], item["code"]), refs=[issue.id])
+                                    reply=help_text(item["activity"], item.get("code")), refs=[issue.id],
+                                    help_notice=notice)
     cards = _latest(_records("card", Record.status == "active", DATA["subtype"].astext == "anniversary")).limit(64)
     for card in s.scalars(cards):
         data = json.loads(card.payload)
@@ -845,6 +847,8 @@ def publish_due(db, now=None, voice=None):
         source_ids = list(dict.fromkeys([origin.id, data["evidence_id"], *item["refs"]]))
         route = dict(provider="initiative", trigger=item["trigger"], source_turn_id=origin.id,
                      source_id=item["source_id"], reason=item["reason"])
+        if item.get("help_notice"):
+            route["help_notice"] = item["help_notice"]
         payload = dict(text="", reply=item["reply"], session_id=sid,
                        hidden_roles=["user"], routing="local_only", generation=1,
                        source_ids=source_ids, model_route=route, finished_at=current.isoformat())
@@ -887,9 +891,10 @@ def _visible_contact(s, row):
             return None
     for ref in data["source_ids"]:
         source = s.get(Record, ref)
-        if source.kind == "home_help":
-            from .home import host_active
-            if not host_active(s):
+        if source.kind in ("home_help", "home_request"):
+            from .home_requests import pending
+            if (not pending(s, source)
+                    or route.get("help_notice", 0) != json.loads(source.payload).get("notice", 0)):
                 return None
         if source.kind == "chat_reflection" and not _reflection_live(s, source, suppressed, for_chat=True):
             return None

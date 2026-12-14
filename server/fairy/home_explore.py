@@ -70,6 +70,8 @@ def read_public_post(url, check_redirect, *, distinguish_gate=False):
             check_redirect(canonical)
             content = link_fetch.fetch_text(canonical)
     except (OSError, ValueError, http.client.HTTPException) as exc:
+        if str(exc) == "link_http_status_402":
+            fail(422, "payment_required")
         code = (
             "login_required"
             if str(exc) in ("link_http_status_401", "link_http_status_403")
@@ -151,7 +153,9 @@ def _eligible(s, current, activity, url, task, revision=None, *, directed_space=
         return _denied(task, "home_daily_limit")
     if times and current - max(times) < timedelta(minutes=prefs.interval_minutes):
         return _denied(task, "home_interval")
-    blocked = {view(row)["activity"] for row in s.scalars(lifecycle._rows("home_help", "active"))}
+    from .home_requests import blockers
+
+    blocked = blockers(s)
     allowed = [
         kind
         for kind in prefs.activities
@@ -387,4 +391,4 @@ def explore_next(home, *, current=None, activity=None, url=None, task=None):
             require_tool(s, "life", "import")
     except HTTPException:
         code = "home_stopped"
-    return home._finish(rid, prefs.revision, {}, code)
+    return home._finish(rid, prefs.revision, {}, code, task_owned=bool(task and (task.get("activity") or url)))

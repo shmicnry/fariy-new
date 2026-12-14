@@ -1,6 +1,6 @@
 .activity-chart {
     --bar-created: var(--accent);
-    --bar-completed: #ab7921;
+    --bar-completed: var(--violet, var(--series-3));
     min-width: 0;
     padding: clamp(14px, 1.8vw, 22px);
     background: var(--surface);
@@ -38,7 +38,6 @@
 }
 .activity-chart-day { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; }
 .activity-chart-notice { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
-@media (prefers-color-scheme: dark) { .activity-chart { --bar-completed: #d7aa56; } }
 @media (forced-colors: active) {
     .activity-chart [data-series] { --bar: CanvasText; }
     .activity-chart [data-series="completed"] { --bar: Highlight; }

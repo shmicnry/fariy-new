@@ -176,6 +176,27 @@ def _contact_reason(db, turn_id):
 
 def answer(home, text, turn_id):
     words = text.strip().rstrip("。！？?!")
+    if re.fullmatch(
+        r"(?:你|Fairy)?(?:会不会|可以|能不能|会|能)?(?:主动|自己)?(?:来)?"
+        r"(?:向我求助|找我帮忙|找我要(?:权限|账号|密码)|向我申请授权|发求助卡片)(?:吗|呢)?"
+        r"|(?:你)?(?:现在)?有(?:没有)?什么需要我帮忙的(?:吗|呢)?|看看求助(?:卡片)?", words,
+    ):
+        from .home_requests import inbox
+
+        with home.db.sessions() as s:
+            from .home import host_active
+
+            live = host_active(s)
+            contact = initiative._prefs(s)["enabled"]
+        count = inbox(home)["pending_count"] if live else 0
+        if live:
+            state = f"现在有 {count} 项等你处理。" if count else "现在没有待处理的求助。"
+            state += ("需要你时，我会按联系设置在聊天里发卡片。" if contact
+                      else "主动联系已关闭，卡片只放在求助列表里。")
+        else:
+            state = "这台机器还没启用居家活动。"
+        return (state + "手机通知里有「求助与授权」，你可以核对用途、选择或拒绝。"
+                "密码和验证码只在官方页面填写，不要发给我。"), {}
     if re.fullmatch(r"你?(?:刚才|刚刚|这次)你?(?:为什么|怎么|为啥)(?:会)?(?:主动)?(?:来找我|联系我|给我发消息)(?:的|呢|呀)?", words):
         return _contact_reason(home.db, turn_id)
     if re.fullmatch(r"(?:你今天|今天你?)(?:有没有)?主动(?:来)?(?:找|联系)过?我(?:吗|呢)?", words):

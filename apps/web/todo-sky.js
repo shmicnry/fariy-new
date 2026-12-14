@@ -1,7 +1,7 @@
 // All artwork is local geometry. A unique paint namespace prevents one message
 // from losing its gradients when a different card scrolls out of the thread.
 let serial = 0;
-export function renderTodoSky(ui, header, mood) {
+export function renderTodoSky(ui, header, mood, layout = 'card') {
     const doc = header.ownerDocument;
     if (!doc?.createElementNS) return;
     const layer = ui.el('span', '', 'todo-sky');
@@ -34,14 +34,30 @@ export function renderTodoSky(ui, header, mood) {
     const feathers = paint('wings', [[0,white],[.5,'#d9f6ff'],[1,'#95b6ff']], {x2:'.25',y2:'1'});
     const pearl = paint('pearl', [[0,white],[.52,'#fafcff'],[.86,'#d5e1ff'],[1,'#b0bff5']], {cx:'.40',cy:'.25',r:'.82'}, true);
     const shine = paint('light', [[0,'#fffbe1'],[.42,'#ffe48a'],[1,gold]], {x2:'.45',y2:'1'});
-    add(svg, 'rect', {width:'100%',height:'100%',fill:sky});
+    const solo = layout === 'portrait';
+    if (!solo) add(svg, 'rect', {width:'100%',height:'100%',fill:sky});
     const landscape = add(svg,'svg',{width:'100%',height:'100%',viewBox:'0 0 286 96',preserveAspectRatio:'none'});
+    if (solo) landscape.setAttribute('display','none');
     oval(landscape,224,54,84,65,haze);
     path(landscape,'M122 96 Q149 93 173 82 T220 81 Q238 84 252 74 T286 58 V96Z',
         'var(--sky-far,#98b0ed)',{opacity:'.34'});
     path(landscape,'M153 96 Q173 85 197 88 T243 85 T286 71 V96Z','var(--sky-near,#738fdd)',{opacity:'.28'});
     path(landscape,'M145 96 Q175 93 191 87 T230 87 Q253 93 286 79 V96Z',white,{opacity:'.42'});
-    const scene = add(svg,'svg',{x:'62%',y:0,width:'38%',height:'100%',viewBox:'0 0 116 96',preserveAspectRatio:'xMidYMid meet'});
+    if (layout === 'banner') {
+        // The long header has room for a second, distant constellation.
+        const trail = add(svg,'svg',{class:'sky-trail',x:'39%',width:'58%',height:'100%',viewBox:'0 0 440 96',preserveAspectRatio:'xMidYMid meet'});
+        path(trail,'M8 70Q60 11 116 39T215 49Q243 32 218 24Q195 20 196 37Q208 73 300 44',
+            'none',{stroke:white,'stroke-width':1.8,'stroke-dasharray':'3 7','stroke-linecap':'round',opacity:.9});
+        for (const [x,y,k] of [[30,22,4],[106,62,6],[173,19,4],[270,69,4],[421,39,7],[382,17,3]]) {
+            path(trail,'M0 -1 Q.14 -.16 1 0 Q.14 .16 0 1 Q-.14 .16 -1 0 Q-.14 -.16 0 -1Z',
+                white,{transform:'translate('+x+' '+y+') scale('+k+')'});
+        }
+        const letter = add(trail,'g',{transform:'translate(116 29) rotate(-12)'});
+        add(letter,'rect',{width:27,height:19,rx:4,fill:white,stroke:'#b0c4fa'});
+        line(letter,'M2 3L13.5 12 25 3','#88a4ee');
+        oval(letter,13.5,11,2.5,2.5,shine);
+    }
+    const scene = add(svg,'svg',{x:solo ? 0 : '62%',y:0,width:solo ? '100%' : '38%',height:'100%',viewBox:'0 0 116 96',preserveAspectRatio:'xMidYMid meet'});
     const star = (x,y,r,fill) => path(scene, 'M0 -1 Q.12 -.14 .78 0 Q.12 .14 0 1 Q-.12 .14 -.78 0 Q-.12 -.14 0 -1Z',
         fill, {transform:'translate('+x+' '+y+') scale('+r+')'});
     const done = mood === 'done', rest = mood === 'rest';

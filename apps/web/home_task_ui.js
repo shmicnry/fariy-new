@@ -29,6 +29,7 @@ const advice = {
     approval_expired: '授权范围有变化，请重新检查任务后再批准。',
     revision_conflict: '任务已经更新，请刷新任务列表后重试。',
     source_host_not_allowed: '请检查允许访问的来源域名。',
+    request_list_unavailable: '暂时无法核对求助卡，请刷新后再查看任务。',
     login_required: '请在后端 Mac 上完成登录，再重新检查任务。'
 };
 const stamp = value => new Date(value).toLocaleString();
@@ -82,7 +83,14 @@ export async function taskPanel({ui, space, state, bar, note, section, select, i
         try {
             const item = await api('home/tasks/' + task.id);
             box.replaceChildren(el('h4', '任务进度 · ' + labels[item.status]));
-            if (item.approval) {
+            const help = item.approval && await ui.requests?.forTask(item.id);
+            if (help) {
+                box.append(note('该任务需要在求助卡中确认。'),
+                    button('前往求助卡', () => ui.requests.open(help.id), 'secondary'));
+                if (help.status === 'expired' && !help.actions?.length) {
+                    box.append(change(item, 'recheck', '重新检查'));
+                }
+            } else if (item.approval) {
                 const a = item.approval;
                 const source = state.sources?.find(file => file.id === a.source);
                 const target = a.url || [names[a.activity], commands[a.action], a.application || '按已授权应用匹配',
@@ -168,7 +176,7 @@ export async function taskPanel({ui, space, state, bar, note, section, select, i
         action.addEventListener('change', draw);
         types();
         const visible = field => !field.closest('label').hidden;
-        area.append(grid, note('桌面操作和访问指定网址需在任务详情中批准。'), button('安排任务', () => {
+        area.append(grid, note('桌面操作和指定网址需要先授权，可从任务详情前往求助卡。'), button('安排任务', () => {
             const body = {kind: kind.value};
             if (activity.value) body.activity = activity.value;
             if (visible(url) && !url.reportValidity()) return false;

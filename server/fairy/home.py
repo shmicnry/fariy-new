@@ -78,23 +78,19 @@ def _change(row, status, **values):
     row.payload = json.dumps({**json.loads(row.payload), **values}, ensure_ascii=False)
 
 
-def _resolve(s, activity=None):
-    for row in s.scalars(_rows("home_help", "active")):
-        if not activity or view(row)["activity"] == activity:
-            _change(row, "resolved")
-
-
-def ask(db, s, activity, code):
+def _resolve(s, activity=None, *, operation="", application=""):
     for row in s.scalars(_rows("home_help", "active")):
         data = view(row)
-        if data["activity"] == activity:
-            if code == data["code"]:
-                return data["message"]
-            _change(row, "resolved")
-    message = help_text(activity, code)
-    item = db.add(s, "owner", "home_help", {"activity": activity, "code": code, "message": message})
-    db.emit(s, "owner", "home.help_requested", {"id": item.id})
-    return message
+        if not activity or (data["activity"] == activity and not data.get("task_id")
+                            and data.get("operation", operation) == operation
+                            and data.get("application", application) == application):
+            _change(row, "resolved", outcome="活动已恢复。" if activity else "居家活动已停止。")
+
+
+def ask(db, s, activity, code, **context):
+    from . import home_requests
+
+    return view(home_requests.ask(db, s, activity, code, **context))["message"]
 
 
 def _history(s, limit=96, *, audit=False):
@@ -246,6 +242,8 @@ class HomeService(Service):
         return source
 
     def status(self):
+        from .home_requests import pending
+
         with self.db.sessions() as s:
             settings, host = preferences(s)
             same = not host or host == machine_id()
@@ -254,7 +252,11 @@ class HomeService(Service):
                 "same_machine": same,
                 "day": _day(s, settings),
                 "recent": _history(s, 15, audit=True),
-                "help": [view(r) for r in s.scalars(_rows("home_help", "active"))],
+                "help": [
+                    {k: v for k, v in view(r).items() if k in (
+                        "id", "revision", "created_at", "activity", "code", "message", "status"
+                    )} for r in s.scalars(_rows("home_help", "active")) if pending(s, r)
+                ],
                 "feedback": _feedback(s),
                 "knowledge": home_library.catalog(s),
             }
@@ -277,8 +279,10 @@ class HomeService(Service):
                 fail(409, "revision_conflict")
             stop_matches(self.db, s)
             if not requested.enabled:
+                from .home_consent import fence
                 from .home_tasks import stop_tasks
 
+                fence(self.db, s)
                 stop_tasks(self.db, s)
             if requested.enabled:
                 try:
@@ -295,6 +299,10 @@ class HomeService(Service):
             for issue in s.scalars(_rows("home_help", "active")):
                 if not requested.enabled or view(issue)["activity"] not in requested.activities:
                     _change(issue, "resolved")
+            if not requested.enabled or "douyin" not in requested.activities:
+                for issue in s.scalars(_rows("home_request", "active")):
+                    if view(issue).get("operation") == "public":
+                        _change(issue, "resolved", outcome="公开页读取已停用。")
             self.db.emit(s, "owner", "home.preferences_changed", {"revision": row.revision})
             return dict(requested.model_dump(), revision=row.revision)
 
@@ -306,10 +314,14 @@ class HomeService(Service):
             row = s.scalar(_rows("home_preferences", "active").limit(1))
             if row:
                 _change(row, "active", enabled=False, autonomous=False, desktop_enabled=False)
+            from .home_consent import fence
             from .home_tasks import stop_tasks
 
+            fence(self.db, s)
             stop_tasks(self.db, s)
             _resolve(s)
+            for issue in s.scalars(_rows("home_request", "active")):
+                _change(issue, "resolved", outcome="居家活动已停止。")
             self.db.emit(s, "owner", "home.stopped", {})
         return {"enabled": False}
 
@@ -421,7 +433,8 @@ class HomeService(Service):
             summary=f"{result['application']} {message}",
         )
 
-    def _finish(self, rid, revision, details, code, *, playback_stage=None):
+    def _finish(self, rid, revision, details, code, *, playback_stage=None, source="",
+                application="", task_owned=False):
         from .home_study import has_direction
 
         with self.db.tx() as s:
@@ -460,7 +473,16 @@ class HomeService(Service):
                     "mac_home_invalid_output",
                     "mac_home_action_failed",
                 )
-                message = ask(self.db, s, activity, "outcome_unknown" if uncertain else code)
+                # The queue creates its own card with the final task revision.
+                # Never attach a new task to a previous, possibly refused request.
+                if task_owned and not uncertain:
+                    message = help_text(activity, code)
+                else:
+                    message = ask(
+                        self.db, s, activity, "outcome_unknown" if uncertain else code,
+                        source=source if code == "home_source_unavailable" else "",
+                        operation=view(row).get("action", ""), application=application,
+                    )
                 diagnostic = {}
                 if (
                     code == "unsafe_focus"
@@ -488,7 +510,7 @@ class HomeService(Service):
                         kind="read",
                     )
                     details["source_ids"] = [info["id"]]
-                _resolve(s, activity)
+                _resolve(s, activity, operation=view(row).get("action", ""), application=application)
                 _change(row, "completed", **details, finished_at=now())
             self.db.emit(s, "owner", "home.activity_finished", {"id": rid, "status": row.status})
             return view(row)
@@ -503,7 +525,9 @@ class HomeService(Service):
             or initiative._occupied(s, current)
         ):
             return []
-        blocked = {view(r)["activity"] for r in s.scalars(_rows("home_help", "active"))}
+        from .home_requests import blockers
+
+        blocked = blockers(s)
         if "import" not in home_spaces.policy(s, "life")["tools"] or has_direction(s):
             blocked.add("read")
         if busy or initiative._quiet_window(contact, current):
@@ -613,7 +637,7 @@ class HomeService(Service):
         try:
             self._live(rid, prefs.revision)
             details = self._perform(request, rid, prefs, history, auto)
-            return self._finish(rid, prefs.revision, details, None)
+            return self._finish(rid, prefs.revision, details, None, application=request.application)
         except HTTPException as error:
             code = error.detail
             if isinstance(error, PlaybackFocusError) and error.status_code == 409:
@@ -627,7 +651,10 @@ class HomeService(Service):
         except Exception as error:  # noqa: BLE001 - Never replay an unverified desktop side effect.
             logging.getLogger(__name__).warning("Home action interrupted: %s", type(error).__name__)
             code = "outcome_unknown"
-        return self._finish(rid, prefs.revision, {}, code, playback_stage=playback_stage)
+        return self._finish(
+            rid, prefs.revision, {}, code, playback_stage=playback_stage, source=request.source,
+            application=request.application, task_owned=guard is not None,
+        )
 
     def tick(self, current=None):
         with self.db.sessions() as s:
@@ -639,6 +666,10 @@ class HomeService(Service):
         from .home_wiki import refresh_due
 
         try:
+            if prefs.autonomous:
+                from .home_requests import check_due
+
+                check_due(self)
             result = process_task(self, current=current)
             if result is None:
                 with self.db.sessions() as s:

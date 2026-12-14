@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, text
 
-from . import home_library
+from . import home_consent, home_library
 from .home import _change, check_enabled, host_active
 from .home_desktop import desktop_idle
 from .home_policy import Action, Activity
@@ -123,6 +123,8 @@ def _public(session, row):
 
 
 def _event(db, session, row, event):
+    from .home_requests import sync_task
+
     task = view(row)
     db.emit(
         session,
@@ -137,6 +139,9 @@ def _event(db, session, row, event):
             "code": task["code"],
         },
     )
+    if row.status in ("blocked", "unknown"):
+        home_consent.suspend_if_unsafe(db, session, task)
+    sync_task(db, session, row)
 
 
 def _transition(db, s, row, event, status, *, code="", **changes):
@@ -163,8 +168,12 @@ def _policy(s, task):
             require_tool(s, "life", "import")
         if task["activity"] not in prefs.activities or (task["desktop"] and not prefs.desktop_enabled):
             fail(403, "home_activity_denied")
+    return _policy_revision(s, prefs, task["space"], include_config=task["desktop"] or bool(task["url"]))
+
+
+def _policy_revision(s, prefs, space, *, include_config):
     config = None
-    if task["desktop"] or task["url"]:
+    if include_config:
         config = s.scalar(
             select(Record.revision).where(
                 Record.scope == "owner",
@@ -172,7 +181,7 @@ def _policy(s, task):
                 Record.status == "active",
             )
         )
-    return [prefs.revision, policy(s, task["space"])["revision"], config]
+    return [prefs.revision, policy(s, space)["revision"], config]
 
 
 def _create(db, s, body):
@@ -190,6 +199,9 @@ def _create(db, s, body):
     )
     data["policy_revision"] = _policy(s, data)
     status = "awaiting_approval" if desktop or body.url else "queued"
+    if status == "awaiting_approval" and (grant := home_consent.lookup(s, data)):
+        data.update(approved=True, grant_id=grant.id)
+        status = "queued"
     row = db.add(s, "owner", "home_task", data, status)
     _event(db, s, row, "enqueue")
     return _public(s, row)
@@ -243,6 +255,7 @@ def ensure_running(s, task):
         fail(409, "task_lease_expired")
     if _policy(s, current) != current["policy_revision"]:
         fail(409, "home_preferences_changed")
+    home_consent.require_current(s, current)
     return row
 
 
@@ -312,6 +325,31 @@ def stop_tasks(db, s):
         _transition(db, s, row, "stop", "paused", approved=False, code="home_stopped")
 
 
+def _recheck(db, s, row, op, *, require_same_policy=False):
+    task = view(row)
+    policy = _policy(s, task)
+    if require_same_policy and policy != task["policy_revision"]:
+        fail(409, "home_preferences_changed")
+    status = "awaiting_approval" if task["desktop"] or task["url"] else "queued"
+    return _transition(
+        db, s, row, op, status, approved=False, grant_id=None, policy_revision=policy, interruptions=0
+    )
+
+
+def requeue(db, s, row):
+    """A help response cannot renew a desktop approval or retry an uncertain effect."""
+    if (
+        row is None
+        or row not in s
+        or row.scope != "owner"
+        or row.kind != "home_task"
+        or row.status != "blocked"
+        or view(row)["code"] == "outcome_unknown"
+    ):
+        fail(409, "task_transition_denied")
+    return _recheck(db, s, row, "recheck", require_same_policy=True)
+
+
 def _control(home, rid, op, revision):
     with home.db.tx() as s:
         check_enabled(s)
@@ -333,20 +371,18 @@ def _control(home, rid, op, revision):
             )
         if op == "recheck" and row.status == "unknown":
             return _recover(home.db, s, row)
+        if op == "approve":
+            from .home_requests import require_current_approval
+
+            require_current_approval(s, row)
+            home_consent.decide(home.db, s, row, "allow_once")
+            return _public(s, row)
         if row.status not in {
-            "approve": {"awaiting_approval"},
             "resume": {"paused"},
             "recheck": {"blocked", "failed", "awaiting_approval"},
         }.get(op, set()):
             fail(409, "task_transition_denied")
-        policy = _policy(s, task)
-        approved = op == "approve"
-        if approved and policy != task["policy_revision"]:
-            fail(409, "approval_expired")
-        status = "awaiting_approval" if (task["desktop"] or task["url"]) and not approved else "queued"
-        return _transition(
-            home.db, s, row, op, status, approved=approved, policy_revision=policy, interruptions=0
-        )
+        return _recheck(home.db, s, row, op)
 
 
 def _step(home, task):
@@ -407,6 +443,7 @@ def tick(home, current=None):
         try:
             if _policy(s, task) != task["policy_revision"]:
                 fail(409, "home_preferences_changed")
+            home_consent.require_current(s, task)
         except HTTPException as exc:
             return _invalid(db, s, row, exc)
         if (task["desktop"] or task["url"]) and not task["approved"]:
@@ -440,6 +477,9 @@ def tick(home, current=None):
         try:
             ensure_running(s, task)
         except HTTPException as exc:
+            # Revocation can win the dispatch guard before HomeService even reserves a receipt.
+            if exc.detail == "consent_revoked" and _receipt(s, task) is None:
+                return _invalid(db, s, row, exc)
             if task["desktop"]:
                 return _recover(db, s, row)
             return _invalid(db, s, row, exc)

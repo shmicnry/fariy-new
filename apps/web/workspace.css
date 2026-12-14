@@ -1,15 +1,5 @@
 :root {
-    --radius: 12px;
     --workspace-gap: 16px;
-}
-
-@media (prefers-color-scheme: light) {
-    :root {
-        --canvas: #f6f8fc;
-        --canvas-deep: #eaf1fc;
-        --sidebar: #edf2fa;
-        --surface-muted: #f1f5fb;
-    }
 }
 
 .sidebar-identity {
@@ -17,7 +7,7 @@
 }
 
 .nav-group + .nav-group {
-    margin-top: 18px;
+    margin-top: 12px;
 }
 
 .nav-group-title {
@@ -98,6 +88,7 @@ main > header h1 {
 
 .field > .field-label {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
     gap: 8px;
@@ -119,7 +110,7 @@ main > header h1 {
 .field-count {
     flex: 0 0 auto;
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
 }
@@ -389,9 +380,9 @@ main > header h1 {
 }
 
 .workspace-view a.button-primary {
-    border-color: var(--accent);
-    background: var(--accent);
-    color: #fff;
+    border-color: transparent;
+    background: var(--action);
+    color: var(--on-accent);
 }
 
 .workspace-view a.button:hover {
@@ -399,13 +390,7 @@ main > header h1 {
 }
 
 .workspace-view a.button-primary:hover {
-    background: var(--accent-hover);
-}
-
-@media (prefers-color-scheme: dark) {
-    .workspace-view a.button-primary {
-        color: #071821;
-    }
+    background: var(--action-hover);
 }
 
 .mind-stage {
@@ -672,6 +657,7 @@ main > header h1 {
     #pageFinder,
     #logout {
         min-height: 44px;
+        padding-inline: clamp(8px, 2.6vw, 12px);
         white-space: nowrap;
     }
 }

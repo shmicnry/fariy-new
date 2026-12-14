@@ -913,6 +913,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "mobile_inbox": True,
             "mobile_inbox_actions": True,
             "session_history": True,
+            "character_art": {
+                part: (root / f"fairy-{part}.png").is_file()
+                for part in ("character", "blink", "speak")
+            },
             "identity_portrait": bool(os.getenv("FAIRY_DATA_ROOT") and (Path(os.environ["FAIRY_DATA_ROOT"]) / "identity/avatar/portrait.png").is_file()),
             "text_model": bool(model_settings.runtime()["ollama_model"]),
             "primary_provider": "ollama",

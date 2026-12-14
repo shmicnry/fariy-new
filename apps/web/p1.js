@@ -1,3 +1,4 @@
+import {helpId, requestInbox} from './home_requests.js';
 import {conversationCards, isReminderDelivery, mountCardComposer, readChatCards, renderTaskCard,
     scheduleApprovalExpiry} from './cards.js';
 import {evidenceDrawer, linkSection, sectionNav, foldPanel, panelPair} from './workspace.js';
@@ -710,6 +711,7 @@ export async function renderConversation(ui) {
     let latestTurns = [];
     let latestCards = [];
     const visibleTasks = new Map();
+    const requests = requestInbox(ui, () => { if (!disposed) drawTurns(); });
     const expandedGroups = new Set();
     let approvalExpiry;
     let pendingPreview = null;
@@ -1059,7 +1061,8 @@ export async function renderConversation(ui) {
         const request = ++readSequence;
         const turns = (await ui.api('turns')).filter(t => !isReminderDelivery(t) || t.reply);
         if (disposed || request !== readSequence) return;
-        const cards = await readChatCards(ui, turns);
+        const [cards] = await Promise.all([readChatCards(ui, turns),
+            turns.some(helpId) && requests.read()]);
         if (disposed || request !== readSequence) return;
         latestTurns = turns;
         // A response to a button can overtake a list request. Never restore retired buttons.
@@ -1100,10 +1103,26 @@ export async function renderConversation(ui) {
         if (!latestTurns.length && !pendingPreview) output.append(ui.el('p', '从一条消息开始。', 'muted'));
         visibleTasks.clear();
         const cards = conversationCards(latestTurns, latestCards);
-        for (const t of latestTurns.slice(-turnLimit)) {
+        const latestHelp = new Map();
+        const visible = latestTurns.slice(-turnLimit);
+        for (const turn of visible) {
+            const id = helpId(turn);
+            if (id) latestHelp.set(id, turn.id);
+        }
+        for (const t of visible) {
             const article = ui.el('article', undefined, 'conversation');
             article.dataset.workId = t.id;
             if (t.text) article.append(ui.el('p', t.text, 'user-message'));
+            const help = helpId(t);
+            if (help) {
+                const row = latestHelp.get(help) === t.id && requests.card(help);
+                article.append(row || ui.el('p', t.reply, 'assistant-message'));
+                const center = ui.el('a', '查看求助与授权', 'help-link');
+                linkSection(center, 'mac', 4);
+                article.append(center);
+                output.append(article);
+                continue;
+            }
             const card = cards.get(t.id);
             if (card) {
                 const target = ui.el('section');

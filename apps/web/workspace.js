@@ -1,4 +1,5 @@
 import {createActivityChart} from './activity-chart.js';
+import {renderTodoSky} from './todo-sky.js';
 
 const designs = [
     ['公开文档阅读', ['登记来源', '检查可访问性', '提取原文', '分段阅读', '等待评阅']],
@@ -197,23 +198,30 @@ export function character(ui, mood, preferPortrait = false) {
     figure.type = 'button';
     figure.setAttribute('aria-label', '和 Fairy 打招呼');
     const body = ui.el('span', undefined, 'character-body');
-    const portrait = ui.el('img');
-    portrait.src = '/assets/fairy-character.png';
-    portrait.alt = '';
-    portrait.width = 271;
-    portrait.height = 780;
-    portrait.draggable = false;
-    portrait.addEventListener('error', () => { portrait.src = '/assets/fairy-icon.svg'; }, {once:true});
-    const face = kind => {
-        const layer = ui.el('img', undefined, 'character-face face-' + kind);
-        layer.src = '/assets/fairy-' + kind + '.png';
-        layer.addEventListener('error', () => { layer.hidden = true; }, {once:true});
-        layer.alt = '';
-        layer.draggable = false;
-        return layer;
+    const fallback = () => {
+        body.classList.add('character-sprite');
+        renderTodoSky(ui, body, 'focus', 'portrait');
     };
-    const blink = face('blink');
-    body.append(portrait, blink, face('speak'));
+    const artwork = ui.capabilities?.character_art;
+    let blink;
+    if (artwork?.character) {
+        for (const kind of ['character','blink','speak']) {
+            if (!artwork[kind]) continue;
+            const base = kind === 'character';
+            const layer = ui.el('img', undefined, base ? 'character-portrait' : 'character-face face-' + kind);
+            layer.alt = '';
+            layer.draggable = false;
+            layer.width = 271;
+            layer.height = 780;
+            layer.addEventListener('error', () => {
+                layer.remove();
+                if (base) fallback();
+            }, {once:true});
+            layer.src = '/assets/fairy-' + kind + '.png';
+            body.append(layer);
+            if (kind === 'blink') blink = layer;
+        }
+    } else fallback();
     figure.append(body);
     const profile = ui.el('div', undefined, 'character-profile');
     profile.append(ui.el('strong', 'Fairy'), ui.el('span', mood?.label || '状态暂不可用', 'workspace-badge'));
@@ -230,7 +238,7 @@ export function character(ui, mood, preferPortrait = false) {
         let showPhoto = preferPortrait;
         const draw = () => {
             stage.classList.toggle('portrait-view', showPhoto);
-            toggle.textContent = showPhoto ? '切换全身形象' : '查看原肖像';
+            toggle.textContent = showPhoto ? (body.classList.contains('character-sprite') ? '切换精灵形象' : '切换全身形象') : '查看原肖像';
         };
         toggle.onclick = () => { showPhoto = !showPhoto; draw(); };
         photo.addEventListener('error', () => { showPhoto = false; draw(); toggle.remove(); });
@@ -252,7 +260,7 @@ export function character(ui, mood, preferPortrait = false) {
     const stopBlink = () => clearTimeout(blinkTimer);
     const scheduleBlink = () => {
         stopBlink();
-        if (!visible || !stage.isConnected || document.hidden || reduced.matches) return;
+        if (!visible || !blink?.isConnected || document.hidden || reduced.matches) return;
         blinkTimer = setTimeout(() => {
             blink.animate([{opacity:0}, {opacity:1,offset:.4}, {opacity:0}], {duration:160});
             scheduleBlink();
@@ -289,7 +297,7 @@ export function character(ui, mood, preferPortrait = false) {
         observer.disconnect();
         document.removeEventListener('visibilitychange', scheduleBlink);
         reduced.removeEventListener('change', scheduleBlink);
-        [...body.getAnimations(), ...blink.getAnimations()].forEach(animation => animation.cancel());
+        [...body.getAnimations(), ...(blink?.getAnimations() || [])].forEach(animation => animation.cancel());
     };
 
     let pointer;

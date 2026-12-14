@@ -1592,6 +1592,10 @@ async function startSession() {
                 conversation?.updateCard?.(updated);
             }).catch(() => {});
         }
+        if (/^home\.(help_requested|request_changed|grant_revoked|task_changed)$/.test(event.type)) {
+            const detail = event.type === 'home.task_changed' ? event.payload?.id : null;
+            document.querySelector('#content .workspace-view')?.dispatchEvent(new CustomEvent('fairy-requests-changed', {detail}));
+        }
         const meta = eventMeta(event);
         if (meta?.notify) addNotification(event, meta);
         if (update && event.payload?.id) return;

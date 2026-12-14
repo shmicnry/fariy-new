@@ -23,6 +23,18 @@ def test_search_sends_only_query_and_filters_non_web_results(monkeypatch):
     assert result == {"results":[{"url":"https://example.com/page","title":"Example","snippet":"Snippet"}],"partial":True}
 
 
+def test_console_only_advertises_installed_character_layers(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAIRY_WEB_ROOT", str(tmp_path))
+    client = TestClient(create_app(postgres_url(tmp_path), token="fixture"))
+    client.headers["Authorization"] = "Bearer fixture"
+    def available():
+        return client.get("/v2/capabilities").raise_for_status().json()["character_art"]
+    assert available() == {"character": False, "blink": False, "speak": False}
+    (tmp_path / "fairy-character.png").write_bytes(b"mock")
+    (tmp_path / "fairy-blink.png").write_bytes(b"blink")
+    assert available() == {"character": True, "blink": True, "speak": False}
+
+
 def test_private_portrait_and_voice_status(tmp_path,monkeypatch):
     monkeypatch.setenv("FAIRY_DATA_ROOT",str(tmp_path))
     client=TestClient(create_app(postgres_url(tmp_path),token="fixture"))

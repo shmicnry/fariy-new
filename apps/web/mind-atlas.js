@@ -68,7 +68,7 @@ function layoutNetwork(ids, edges) {
 
 export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onLocate, state={}} = {}) {
     const {groups, all, sources, seeds, nodeTitle, edges} = mindTopology(snapshot);
-    const colors = ['#98c7ed','#f0bb62','#a8d8c1','#bea7e8'];
+    const colors = ['#85c1ff','#ffd28b','#ffafcf','#c5adff'];
     const peers = new Map([...all.keys()].map(id=>[id,[]]));
     for (const [a,b] of edges) { peers.get(a).push(b); peers.get(b).push(a); }
     const sourceIds = new Set(sources.map(r=>r.id));
@@ -212,7 +212,7 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         }
         for(const [a,b] of visibleEdges){
             const first=projected.get(a),last=projected.get(b),active=a===selected||b===selected;
-            ctx.strokeStyle=active?'#c1e2edc9':'#97b7cd80';
+            ctx.strokeStyle=active?'#d7d8ffe0':'#9ab3ed9e';
             ctx.lineWidth=active?1.6:1;ctx.beginPath();ctx.moveTo(first.x,first.y);
             ctx.lineTo(last.x,last.y);ctx.stroke();
         }

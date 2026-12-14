@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import home_library, home_spaces, link_fetch
+from . import home_consent, home_library, home_requests, home_spaces, link_fetch
 from .home import HomeService, _change, check_enabled
 from .home_policy import Action, HomePreferences
 from .home_spaces import Space, require_tool
@@ -82,6 +82,22 @@ def home_routes(home: HomeService, owner, key):
     def status():
         return home.status()
 
+    @router.get("/requests")
+    def requests():
+        return home_requests.inbox(home)
+
+    @router.post("/requests/{rid}/respond")
+    def respond(rid: str, body: home_requests.HelpDecision):
+        return home_requests.respond(home, rid, body)
+
+    @router.post("/grants/{rid}/revoke")
+    def revoke(rid: str, body: home_requests.Revision):
+        with db.tx() as s:
+            check_enabled(s)
+            home_consent.revoke(db, s, rid, body.revision)
+            db.emit(s, "owner", "home.grant_revoked", {"id": rid})
+        return {"ok": True}
+
     @router.get("/spaces/{space}")
     def compartment(space: Space):
         with db.sessions() as s:
@@ -150,7 +166,10 @@ def home_routes(home: HomeService, owner, key):
             check_enabled(s)
             issue = home.get(s, rid, "home_help")
             if issue.status == "active":
-                _change(issue, "resolved")
+                if not home_requests.pending(s, issue) or json.loads(issue.payload).get("task_id"):
+                    fail(409, "request_requires_decision")
+                _change(issue, "resolved", outcome="已手动关闭，未复检或重试。")
+                db.emit(s, "owner", "home.request_changed", {"id": rid, "choice": "handled"})
             return {"id": rid, "status": issue.status}
 
     @router.post("/sync")

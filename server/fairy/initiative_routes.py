@@ -32,7 +32,11 @@ def contact_routes(db, owner):
     @router.get("/messages")
     def messages(limit: int = Query(20, ge=1, le=100)):
         fields = ("turn_id", "session_id", "source_turn_id", "source_id", "trigger", "reason", "created_at")
-        return [{"id": item["turn_id"], **{key: item[key] for key in fields}} for item in initiative.feed(db, limit)]
+        return [
+            {"id": item["turn_id"], **{key: item[key] for key in fields},
+             **({"help_id": item["source_id"]} if item["trigger"] == "home_help" else {})}
+            for item in initiative.feed(db, limit)
+        ]
 
     @router.get("/preferences")
     def preferences():

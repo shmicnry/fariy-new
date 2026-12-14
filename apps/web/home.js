@@ -99,7 +99,9 @@ export async function homePanel(ui, config) {
         await ui.refresh();
     }, 'danger');
     const reload = button('刷新家中状态', ui.refresh, 'secondary');
-    home.append(bar(stop, reload));
+    const toolbar = bar(stop, reload);
+    if (ui.requests) toolbar.append(button('查看求助与授权', () => ui.requests.open(), 'secondary'));
+    home.append(toolbar);
     let state, contact;
     try {
         [state, contact] = await Promise.all([api('home/status'), api('initiative/preferences')]);
@@ -122,12 +124,6 @@ export async function homePanel(ui, config) {
         if (home.isConnected) await ui.refresh();
         return result;
     };
-    for (const issue of state.help) {
-        const row = el('article', undefined, 'memory-row');
-        row.append(el('h3', '需要你帮忙'), el('p', issue.message));
-        if (active) row.append(button('已处理', () => update('help/' + issue.id + '/resolve'), 'secondary'));
-        home.append(row);
-    }
 
     const settings = section('我的日常与性格', !active);
     const enabled = check(settings, '启用居家活动', active);
@@ -186,7 +182,7 @@ export async function homePanel(ui, config) {
         contactArea.append(note('当前每日或每周上限为 0，两种模式都不会主动发消息。'));
     }
     const share = check(contactArea, '分享自主活动中的发现', contact.share_experiences ?? false);
-    contactArea.append(note('分享需要同时开启主动消息和自主活动。关闭主动消息后仍可在这里查看求助。'));
+    contactArea.append(note('分享需要同时开启主动消息和自主活动。关闭主动消息后仍可在「求助与授权」查看。'));
     const quiet = Object.hasOwn(quietModes, contact.quiet_mode) ? select(contactArea, '安静模式', quietModes) : null;
     const quietHint = note('');
     if (quiet) {
@@ -243,7 +239,7 @@ export async function homePanel(ui, config) {
             !state.day.remaining ? '今日额度已用完' : '可自主安排';
         day.append(el('strong', '今天 · ' + mode),
             el('span', '自主活动 ' + state.day.used + ' / ' + prefs.daily_limit + ' 次'),
-            el('span', state.help.length ? state.help.length + ' 件事需要你帮忙' : '没有待处理的求助'));
+            ui.requests?.summary || el('span', state.help.length ? state.help.length + ' 件事需要你帮忙' : '没有待处理的求助'));
         home.append(day);
     }
     const quick = bar();

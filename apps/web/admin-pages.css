@@ -349,7 +349,7 @@ main[data-route="devices"] .workspace-list > a[download] {
 .flow-console[data-mode="design"] .flow-steps .flow-choice[aria-pressed="true"] {
     color: var(--accent); background: var(--accent-soft); border-color: var(--accent); box-shadow: none;
 }
-.flow-steps .flow-choice[aria-pressed="true"] .flow-node-number { color: var(--surface-raised); background: var(--accent); }
+.flow-steps .flow-choice[aria-pressed="true"] .flow-node-number { color: var(--on-accent); background: var(--action); }
 .flow-console[data-mode="design"] .explorer-inspector { padding: 13px; }
 .flow-console[data-mode="design"] .explorer-inspector h3 { margin: 4px 0 13px; }
 .flow-relations { display: grid; gap: 2px; margin: 0; }
@@ -409,7 +409,7 @@ main[data-route="cards"] .card-workspace { grid-template-columns:minmax(0,1fr); 
     padding: 14px 18px;
     border-radius: 14px;
     color: var(--ink);
-    background: color-mix(in srgb, #35a69c 10%, transparent);
+    background: var(--accent-soft);
     font-variant-numeric: tabular-nums;
 }
 .home-day strong { margin-inline-end: auto; }
@@ -429,3 +429,199 @@ main[data-route="cards"] .card-workspace { grid-template-columns:minmax(0,1fr); 
 .home-panel .check { margin-block: 10px; }
 .home-panel .field[hidden] { display: none; }
 .home-panel :is(h3, h4) { margin-top: 18px; }
+
+/* The request list and chat share the same actions and the checklist's local artwork. */
+.workspace-view > .panel.help-center, .help-card, .help-grants {
+    --sky-start: #edf3ff; --sky-end: #b4cbff; --sky-far: #829fe5;
+    --sky-near: #637fda; --sky-halo: #fff5db;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.workspace-view > .panel.help-center {
+    padding: 0; border: 0; background: transparent; box-shadow: none;
+    container: requests / inline-size;
+}
+.help-banner, .help-chat-heading {
+    background: var(--sky-start); position: relative; isolation: isolate; overflow: hidden;
+}
+.help-banner {
+    border-radius: 17px; box-shadow: 0 3px 14px #364b8b08;
+    border: 1px solid color-mix(in srgb,var(--accent) 12%,transparent);
+}
+:is(.help-banner,.help-chat-heading) .todo-sky {
+    position: absolute; inset: 0; z-index: -1; pointer-events: none;
+}
+:is(.help-banner,.help-chat-heading) .todo-sky > svg { display: block; }
+.help-copy { padding: 16px 48% 16px 22px; display: grid; gap: 3px; align-content: center; min-height: 110px; }
+.workspace-view .help-copy h2 {
+    display: flex; align-items: center; gap: 6px; margin: 0; padding: 0;
+    color: var(--accent); font-size: 13px; line-height: 1.4;
+}
+.help-copy strong { font-size: clamp(18px,2.4cqi,24px); font-weight: 650; line-height: 1.45; text-wrap: balance; }
+.help-hint { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.help-symbol {
+    display: block; flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor;
+    stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; order: -1;
+}
+.help-toolbar, .help-filters, .help-actions, .help-title, .help-meta,
+.help-state, .help-date, .help-grants-title {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0;
+}
+.help-toolbar { margin-block: 13px; }
+.help-filters { gap: 3px; margin-right: auto; }
+.workspace-view :is(.help-toolbar,.help-actions,.help-filters) > button {
+    margin: 0; width: auto; min-width: 0; max-width: 100%;
+    border-radius: 9px; box-shadow: none; line-height: 1.4; font-size: 13px;
+    font-weight: 550; min-height: 34px; padding: 6px 11px; gap: 5px;
+    display: inline-flex; align-items: center; justify-content: center;
+    overflow-wrap: anywhere; white-space: normal;
+    color: var(--muted); background: var(--surface); border: 1px solid var(--line);
+}
+.workspace-view .help-filters > button {
+    padding-inline: 12px; background: transparent; border-color: transparent;
+}
+.help-filters button:not([data-total="0"])::after {
+    content: attr(data-total); font-size: 12px; line-height: 1.4; font-weight: 600;
+    min-width: 17px; padding: 0 3px; border-radius: 6px; background: color-mix(in srgb,currentColor 8%,transparent);
+}
+.workspace-view .help-filters > button[aria-pressed="true"] {
+    background: var(--surface); color: var(--accent); border-color: var(--line);
+    box-shadow: 0 1px 4px #25398f0e; font-weight: 650;
+}
+.help-list { display: grid; gap: 11px; grid-template-columns: minmax(0,1fr); }
+.help-card {
+    --tone: var(--accent); --signal: var(--accent);
+    display: grid; align-content: start; align-items: center; min-width: 0;
+    grid-template-columns: 42px minmax(0,1fr) auto;
+    grid-template-areas: "badge title meta" "badge copy actions";
+    column-gap: 14px; row-gap: 7px;
+    padding: 17px 19px; border: 1px solid var(--line); border-radius: var(--radius-lg);
+    background: var(--surface); box-shadow: 0 2px 6px #24357906;
+}
+.help-card[data-category="account"] { --tone: var(--violet); }
+.help-card:is([data-category="resource"],[data-category="granted"]) { --tone: var(--success); }
+.help-card:is([data-category="payment"],[data-category="system"]) { --tone: var(--warning); }
+.help-card:is([data-status="snoozed"],[data-status="checking"]) { --signal: var(--warning); }
+.help-card:is([data-status="granted"],[data-status="resolved"]) { --signal: var(--success); }
+.help-card:is([data-status="rejected"],[data-status="expired"]) { --signal: var(--muted); }
+.help-card:focus, .workspace-view :is(.help-center,.help-chat) button:focus-visible {
+    outline: 2px solid var(--focus); outline-offset: 2px;
+}
+.help-emblem {
+    grid-area: badge; align-self: start; width: 42px; height: 42px; border-radius: 14px;
+    display: grid; place-items: center; color: var(--tone); background: color-mix(in srgb,var(--tone) 10%,transparent);
+}
+.help-emblem .help-symbol { width: 24px; height: 24px; }
+.help-title { grid-area: title; align-self: start; gap: 5px 10px; }
+.workspace-view .help-title h3 {
+    margin: 0; font-size: 17px; font-weight: 650; line-height: 1.45; color: var(--ink);
+}
+.help-kind { color: var(--tone); font-size: 12px; font-weight: 550; }
+.help-meta { grid-area: meta; justify-self: end; justify-content: flex-end; font-size: 12px; gap: 5px 14px; }
+.help-state, .help-date { gap: 5px; font-size: 12px; line-height: 1.5; }
+.help-state {
+    padding: 3px 9px; color: var(--signal); background: color-mix(in srgb,var(--signal) 9%,transparent);
+    border-radius: 20px; font-weight: 550;
+}
+.help-state::before { content: ''; border-radius: 50%; width: 6px; height: 6px; background: currentColor; }
+.workspace-view .help-card small.help-date { margin: 0; color: var(--muted); display: inline-flex; }
+.workspace-view .help-card .help-date[data-urgent] { color: var(--warning); font-weight: 600; }
+.help-date .help-symbol { width: 14px; height: 14px; }
+.help-description { grid-area: copy; display: grid; min-width: 0; gap: 3px; }
+.workspace-view .help-card p { margin: 0; line-height: 1.55; font-size: 14px; color: var(--ink); }
+.workspace-view .help-card .help-detail { color: var(--muted); font-size: 13px; }
+.workspace-view .help-card .help-safe { font-size: 13px; color: var(--warning); }
+.workspace-view .help-card .help-outcome {
+    padding: 6px 9px; border-radius: 7px; margin-top: 3px;
+    background: var(--accent-soft); color: var(--accent); font-size: 13px;
+}
+.help-actions { grid-area: actions; justify-content: flex-end; align-self: end; gap: 7px; }
+.help-actions.help-options { grid-area: auto; justify-content: flex-start; margin-top: 6px; }
+.workspace-view .help-actions .button-primary {
+    color: var(--on-accent); border-color: transparent; background: var(--action);
+}
+.workspace-view .help-actions [data-choice="allow_always"] {
+    color: var(--accent); border-color: transparent; background: var(--accent-soft);
+}
+.workspace-view .help-actions .button-danger { border-color: transparent; color: var(--danger); background: transparent; }
+.workspace-view .help-options .button-secondary {
+    border-color: color-mix(in srgb,var(--tone) 20%, transparent);
+    background: var(--violet-soft); color: var(--violet);
+}
+.help-grants { padding-top: 16px; }
+.workspace-view .help-grants-title { margin: 0 0 9px 3px; color: var(--ink); font-size: 15px; }
+.help-grants-title span { font-size: 12px; color: var(--muted); }
+.help-grants .help-card {
+    grid-template-areas: "badge title copy meta actions"; grid-template-columns: 36px auto minmax(0,1fr) auto auto;
+    padding-block: 11px;
+}
+.help-grants .help-title, .help-grants .help-actions { align-self: center; }
+.help-grants .help-emblem { width: 36px; height: 36px; border-radius: 12px; }
+.help-grants .help-emblem .help-symbol { width: 20px; height: 20px; }
+.workspace-view .help-grants .help-title h3 { font-size: 15px; }
+.help-empty { margin: 0; text-align: center; padding: 10px; color: var(--muted); font-size: 14px; }
+
+/* Chat uses a self-contained, compact copy of the same ticket. */
+.workspace-view .help-chat {
+    display: flex; flex-direction: column; align-items: stretch; padding: 0 15px 12px;
+    gap: 10px; max-width: min(100%,26rem); border-radius: 17px; overflow: hidden;
+}
+.help-chat-heading { margin: 0 -15px; padding: 12px 35% 12px 15px; min-height: 80px; display: grid; align-items: center; }
+.help-chat-heading .help-title { display: grid; grid-area: auto; align-self: center; gap: 2px; }
+.help-chat .help-kind { order: -1; color: var(--accent); }
+.help-chat .help-meta { justify-content: space-between; }
+.help-chat > .help-actions { border-top: 1px solid var(--line); padding-top: 10px; align-self: stretch; justify-content: flex-start; }
+.conversation .help-link { width: fit-content; font-size: 13px; }
+@media (hover:hover) {
+    .workspace-view :is(.help-toolbar,.help-filters,.help-actions) button:hover:not(:disabled) {
+        box-shadow: inset 0 0 0 1px currentColor; filter: brightness(.97);
+    }
+    .workspace-view .help-actions .button-primary:hover:not(:disabled) { background: var(--action-hover); }
+}
+@container requests (max-width: 830px) {
+    .help-list .help-card {
+        grid-template-columns: 40px minmax(0,1fr);
+        grid-template-areas: "badge title" "badge meta" ". copy" ". actions"; gap: 6px 12px;
+    }
+    .help-list .help-meta { justify-self: start; justify-content: flex-start; }
+    .help-list .help-actions { justify-content: flex-start; }
+    .help-list .help-grants-title { font-size: 14px; }
+    .help-grants .help-card {
+        grid-template-columns: 40px minmax(0,1fr) auto;
+        grid-template-areas: "badge title actions" "badge copy actions" "badge meta actions";
+    }
+    .help-copy { padding-inline-end: 38%; }
+}
+@container requests (max-width: 510px) {
+    .help-list .help-card {
+        padding: 13px; gap: 9px 10px; grid-template-columns: 36px minmax(0,1fr);
+        grid-template-areas: "badge title" "meta meta" "copy copy" "actions actions";
+    }
+    .help-emblem { width: 36px; height: 36px; border-radius: 11px; }
+    .help-copy { padding: 13px 35% 13px 14px; min-height: 94px; }
+    .help-copy strong { font-size: 17px; }
+    .help-toolbar { margin-block: 9px; }
+    .help-filters { width: 100%; }
+    .workspace-view .help-filters > button { padding-inline: 8px; }
+    .help-hint { font-size: 12px; }
+    .help-banner .sky-trail { display: none; }
+}
+@container workspace (max-width: 510px) {
+    .help-actions:has(> button:nth-child(4)) {
+        display: grid; grid-template-columns: repeat(2,minmax(0,1fr));
+    }
+    .workspace-view .help-actions > button { padding-inline: 7px; }
+}
+@media (pointer:coarse) {
+    .workspace-view :is(.help-toolbar,.help-actions,.help-filters) > button { min-height: 44px; }
+}
+@media (prefers-color-scheme:dark) {
+    .workspace-view > .panel.help-center, .help-card, .help-grants {
+        --sky-start: #222e4f; --sky-end: #364888; --sky-far: #4359a0; --sky-near: #5875bf; --sky-halo: #ab96ff;
+    }
+}
+@media (forced-colors:active) {
+    .help-center .todo-sky, .help-chat .todo-sky { display: none; }
+    .help-card, .help-state, .help-filters [aria-pressed="true"] { outline: 1px solid CanvasText; }
+}

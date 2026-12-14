@@ -299,9 +299,9 @@ def _plan(s, current, data, feedback):
         return plan
     prefs, _ = preferences(s)
     plan["automatic"] = prefs.autonomous and prefs.daily_limit > 0
-    blocked = {
-        view(r)["activity"] for r in s.scalars(_rows("home_help", "active").limit(32))
-    }
+    from .home_requests import blockers
+
+    blocked = blockers(s)
     if "import" not in home_spaces.policy(s, "life")["tools"] or has_direction(s):
         blocked.add("read")
     # This is a suggestion, not an appointment. No reservations, tools or actions.

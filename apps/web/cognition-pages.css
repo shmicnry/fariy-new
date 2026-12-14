@@ -118,16 +118,16 @@
 
 /* The selected object leads each reading surface. Metadata and secondary commands share the text baseline. */
 main[data-route="mind"] .workspace-view .cognition-node {
-    background: #1d3430;
-    border-color: #56776d;
-    color: #d7e6df;
+    background: #222e52;
+    border-color: #6678ac;
+    color: #e2e9ff;
     font-weight: 500;
 }
-main[data-route="mind"] .workspace-view .cognition-node:hover { border-color: #b0cdc0; color: white; }
+main[data-route="mind"] .workspace-view .cognition-node:hover { border-color: #b7bfff; color: white; }
 main[data-route="mind"] .workspace-view .cognition-node[aria-pressed="true"] {
-    background: #d9f5e9;
+    background: #e3e8ff;
     border-color: white;
-    color: #122f25;
+    color: #182454;
     font-weight: 650;
 }
 main[data-route="mind"] .explorer-inspector .inspection-entry:first-of-type p {
@@ -254,7 +254,7 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
 .mind-flow-evidence h3 { width:100%; margin:0; }
 .mind-flow-step :is(button,a) { margin:2px 5px 4px 0; }
 .mind-seed-mark { display:inline-block; margin-inline-end:5px; padding:1px 4px; border:1px solid currentColor; border-radius:4px; font-size:11px; }
-.mind-seed-count { display:block; margin-top:4px; color:#bddecf; }
+.mind-seed-count { display:block; margin-top:4px; color:#d0c4ff; }
 @container workspace (max-width:720px) {
     .mind-flow { grid-template-columns:minmax(0,1fr); gap:10px; }
     .mind-flow-step :is(button,a), .mind-flow-evidence button { min-height:44px; }

@@ -1,6 +1,7 @@
 import {distribution, facts, sectionNav, panelPair} from './workspace.js';
 
 import {homePanel} from './home.js';
+import {requestPanel} from './home_requests.js';
 
 export async function renderSkills(ui) {
     const {el, api, panel, button, controlLabel, validateFields, confirmButton} = ui;
@@ -363,7 +364,11 @@ export async function renderMac(ui) {
         await ui.refresh();
         })
     );
+    const requests = await requestPanel(ui);
+    const home = await homePanel({...ui, requests}, config);
     sectionNav(ui, 'mac', [
-        ['权限检测', statusPanel], ['授权范围', scope], ['资源浏览', resources], ['Fairy 的家', await homePanel(ui, config)]
+        ['权限检测', statusPanel], ['授权范围', scope], ['资源浏览', resources], ['Fairy 的家', home],
+        ['求助与授权', requests.panel]
     ]);
+    requests.attach(ui.view.querySelector('[aria-controls="' + requests.panel.id + '"]'));
 }
