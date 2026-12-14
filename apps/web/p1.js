@@ -643,7 +643,7 @@ function showTurnReceipt(ui, id) {
         row('长期记忆', states.join(' · ') || (receipt.memory.status === 'not_written' ? '本轮未写入长期记忆' : '暂无可核对的记录'));
         const actions = {note_created:'便笺已保存', approval_proposed:'已提交确认请求', todo_created:'待办已创建',
             reminder_created:'提醒已创建', anniversary_created:'纪念日已创建', todo_rescheduled:'待办时间已修改',
-            todo_completed:'待办已完成', reminder_completed:'提醒已完成', anniversary_acknowledged:'纪念日已知晓',
+            todo_completed:'待办已完成', todo_updated:'待办已更新', reminder_completed:'提醒已完成', anniversary_acknowledged:'纪念日已知晓',
             reminder_rescheduled:'提醒时间已修改', todo_cancelled:'待办已取消', reminder_cancelled:'提醒已取消'};
         row('动作执行', actions[receipt.execution?.status] || '暂无与本轮关联的执行回执');
         return list;
@@ -710,6 +710,7 @@ export async function renderConversation(ui) {
     let latestTurns = [];
     let latestCards = [];
     const visibleTasks = new Map();
+    const expandedGroups = new Set();
     let approvalExpiry;
     let pendingPreview = null;
     let readSequence = 0;
@@ -1068,14 +1069,21 @@ export async function renderConversation(ui) {
         drawTurns();
     }
     function updateCard(updated) {
-        const index = latestCards.findIndex(card => card.id === updated.id);
-        if (disposed || index < 0 || latestCards[index].revision >= updated.revision) return;
-        latestCards[index] = updated;
-        const current = visibleTasks.get(updated.id);
-        if (!current) return;
-        if (conversationCards([current.turn], [updated]).has(current.turn.id)) {
-            renderTaskCard(ui, updated, current.target, updateCard, {inChat:true});
-        } else drawTurns();
+        if (disposed) return;
+        const changed = new Set();
+        for (const item of Array.isArray(updated) ? updated : [updated]) {
+            const index = latestCards.findIndex(card => card.id === item.id);
+            if (index < 0 || latestCards[index].revision >= item.revision) continue;
+            latestCards[index] = item;
+            changed.add(item.id);
+        }
+        // A list query and a delivery may both display the same task.
+        for (const {turn, target, ids} of visibleTasks.values()) {
+            if (!ids.some(id => changed.has(id))) continue;
+            const current = conversationCards([turn], latestCards).get(turn.id);
+            if (!current) return drawTurns();
+            renderTaskCard(ui, current, target, updateCard, {inChat:true, expandedGroups});
+        }
     }
     function drawTurns(prepending = false) {
         if (!output.isConnected) return;
@@ -1099,15 +1107,19 @@ export async function renderConversation(ui) {
             const card = cards.get(t.id);
             if (card) {
                 const target = ui.el('section');
-                visibleTasks.set(card.id, {turn:t, target});
-                renderTaskCard(ui, card, target, updateCard, {inChat:true});
+                if (card.rows && t.model_route?.provider === 'initiative' && t.reply) {
+                    article.append(ui.el('p', t.reply, 'assistant-message'));
+                }
+                const ids = card.rows ? card.rows.map(row => row.card.id) : [card.id];
+                visibleTasks.set(t.id, {turn:t, target, ids});
+                renderTaskCard(ui, card, target, updateCard, {inChat:true, expandedGroups});
                 article.append(target);
                 output.append(article);
                 continue;
             }
             article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
             const r = t.model_route;
-            if (isReminderDelivery(t) || t.reminder?.card_id || t.reminder?.approval_id || t.card_reminder) {
+            if (isReminderDelivery(t) || t.reminder?.card_id || t.reminder?.approval_id || t.reminder?.items || t.card_reminder) {
                 output.append(article);
                 continue;
             }

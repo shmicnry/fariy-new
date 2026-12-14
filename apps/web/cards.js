@@ -1,5 +1,6 @@
 import {linkMindRecord, linkSection} from './workspace.js';
 import {cardGraphic} from './card-art.js';
+import {todoItems, todoGroup, renderTodoGroup} from './todo-group.js';
 
 export const cardTypes = {note: '便笺', todo: '待办', reminder: '提醒', anniversary: '纪念日', approval: '事项确认'};
 
@@ -71,8 +72,9 @@ function immediateReceipt(receipt) {
 export async function readChatCards(ui, turns) {
     const cardIDs = new Set(), approvalIDs = new Set();
     for (const turn of turns) {
-        if (turn.hidden_roles?.includes('assistant')) continue;
+        if (turn.role === 'user' || turn.hidden_roles?.includes('assistant')) continue;
         const receipt = turn.card_reminder ?? turn.reminder;
+        for (const item of todoItems(receipt)) cardIDs.add(item.card_id);
         if (turn.card_response?.card_id) cardIDs.add(turn.card_response.card_id);
         if (receipt?.approval_id && receipt.state === 'proposed') approvalIDs.add(receipt.approval_id);
         if (receipt?.card_id && (isReminderDelivery(turn) || immediateReceipt(receipt))) cardIDs.add(receipt.card_id);
@@ -87,11 +89,16 @@ export async function readChatCards(ui, turns) {
 // Timed creation and edit receipts stay plain text. Only a delivery can offer their actions.
 export function conversationCards(turns, cards) {
     const byId = new Map(cards.map(card => [card.id, card]));
-    const owners = new Map();
+    const owners = new Map(), presented = new Map();
     for (const turn of turns) {
-        if (turn.hidden_roles?.includes('assistant')) continue;
+        if (turn.role === 'user' || turn.hidden_roles?.includes('assistant')) continue;
         const receipt = turn.card_reminder ?? turn.reminder;
         if (!receipt) continue;
+        if (receipt.items) {
+            const group = todoGroup(turn, receipt, byId);
+            if (group) presented.set(turn.id, group);
+            continue;
+        }
         const card = byId.get(receipt.card_id ?? receipt.approval_id);
         if (!card) continue;
         if (card.subtype === 'approval') {
@@ -110,7 +117,8 @@ export function conversationCards(turns, cards) {
         }
         owners.set(card.id, turn.id);
     }
-    return new Map(Array.from(owners, ([id, turn]) => [turn, byId.get(id)]));
+    for (const [id, turn] of owners) presented.set(turn, byId.get(id));
+    return presented;
 }
 
 export function renderCardActions(ui, card, preview, onUpdate, now = Date.now()) {
@@ -155,7 +163,8 @@ export function renderCardActions(ui, card, preview, onUpdate, now = Date.now())
     if (actions.children.length) preview.append(actions);
 }
 
-export function renderTaskCard(ui, card, target, onUpdate, {inChat = false} = {}) {
+export function renderTaskCard(ui, card, target, onUpdate, {inChat = false, expandedGroups} = {}) {
+    if (inChat && card.rows) return renderTodoGroup(ui, card, target, onUpdate, displayDate, expandedGroups);
     const now = Date.now();
     const state = taskState(card, now);
     const type = card.wake_up ? '叫醒' : card.repeat_yearly ? '纪念日 · 每年' : cardTypes[card.subtype];

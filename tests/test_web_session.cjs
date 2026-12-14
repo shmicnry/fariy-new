@@ -29,7 +29,7 @@ class Element extends EventTarget {
     remove() {}
 }
 
-async function consolePage() {
+async function consolePage(cards = []) {
     const nodes = new Map();
     const element = name => {
         if (!nodes.has(name)) nodes.set(name, new Element());
@@ -45,17 +45,18 @@ async function consolePage() {
     const location = {hash: '#mac'};
     let deliver;
     const fetch = async url => Response.json(url === '/auth/session' ? {authenticated: true}
-        : url === '/v2/cards' ? [] : {});
-    vm.runInNewContext(source, {
+        : url === '/v2/cards' ? cards : {});
+    const context = vm.createContext({
         fetch, AbortController, AbortSignal, Blob, document, window, location, navigator: {},
         setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame() {},
-        takeMindDestination() {}, clearConversationDraft() {}, watchEvents(callback) { deliver = callback; },
+        scheduledAt: item => item.remind_at, takeMindDestination() {}, clearConversationDraft() {}, watchEvents(callback) { deliver = callback; },
         resumeEventCursor: () => 0, renderMac: ui => panels.push(ui),
         explain: message => message,
     });
+    vm.runInContext(source, context);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(panels.length, 1, element('accessError').textContent);
-    return {element, panels, window, deliver};
+    return {element, panels, window, deliver, timers: vm.runInContext('reminderTimers',context)};
 }
 
 test('a due turn, event replay and confirmation yield only one reminder notification', async () => {
@@ -117,4 +118,17 @@ test('an older view cannot replace the active drawer after refreshing the same r
     panels[1].openDialog('当前专题', new Element());
     panels[0].openDialog('旧专题', new Element());
     assert.equal(element('dialogTitle').textContent, '当前专题');
+});
+
+test('when several tasks share a minute only the server announces them, with separate alarm timers intact', async () => {
+    const at = '2099-12-14T07:00:00+08:00';
+    const cards = ['a','b','c','alarm'].map(id => ({id,subtype:id==='alarm'?'reminder':'todo',remind_at:at}));
+    cards[1].remind_at = '2099-12-13T23:00:05Z';
+    cards[2].remind_at = '2099-12-14T07:01:00+08:00';
+    const {element,deliver,timers} = await consolePage(cards);
+    assert.deepEqual([...timers.keys()], ['c:'+cards[2].remind_at,'alarm:'+at]);
+    const payload = {id:'a',ids:['a','b'],title:'两项待办',remind_at:at};
+    deliver({seq:1,type:'card.reminder_due',payload});
+    deliver({seq:2,type:'card.reminder_due',payload});
+    assert.equal(element('notificationBadge').textContent, '1');
 });

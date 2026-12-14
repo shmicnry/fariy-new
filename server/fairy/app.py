@@ -43,7 +43,7 @@ from .assessments import (
 from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
-from . import chat_cards, chat_douyin, chat_reminder_list
+from . import chat_cards, chat_douyin, chat_reminder_list, todo_groups, todo_intent, todo_review
 from .card_intent import personal_todo
 from .card_feedback import feedback
 from .chat_reminders import finish_chat_reminder, reminder_input, unparsed_wake_request
@@ -130,7 +130,7 @@ class ReceiptExecution(Strict):
     status: Literal["no_receipt", "reminder_created", "reminder_rescheduled", "reminder_cancelled",
                     "todo_created", "todo_rescheduled", "todo_cancelled",
                     "note_created", "anniversary_created", "approval_proposed",
-                    "todo_completed", "reminder_completed", "anniversary_acknowledged"]
+                    "todo_completed", "todo_updated", "reminder_completed", "anniversary_acknowledged"]
 
 
 class TurnReceipt(Strict):
@@ -214,6 +214,16 @@ class Card(Text):
     timezone: str | None = Field(default=None, min_length=1, max_length=128)
     template_id: str | None = Field(default=None, max_length=100)
     template_revision: int | None = Field(default=None, ge=1)
+
+
+class TodoReference(Strict):
+    id: str = Field(min_length=1, max_length=100)
+    revision: int = Field(ge=1, strict=True)
+
+
+class SnoozeTodoGroup(Strict):
+    items: list[TodoReference] = Field(min_length=1, max_length=todo_groups.LIMIT)
+    minutes: int = Field(ge=1, le=1440, strict=True)
 
 
 class CardResponse(Strict):
@@ -583,11 +593,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 saved = chat_cards.answer_if_requested(service, {**r, "text": reminder_text}, timezone_name)
                 if saved is not None:
                     return saved
-                if reply := feedback(reminder_text):
+                if reply := feedback(reminder_text, timezone_name):
                     response = service.finish_turn(r["id"], card_feedback=reply)
                     if response is not None:
                         return response
                 reminder_text = personal_todo(reminder_text) or reminder_text
+                tasks = todo_intent.answer_if_requested(service, r, reminder_text, timezone_name)
+                if tasks is not None:
+                    return tasks
             feature = chat_capabilities.feature_inquiry(reminder_text) if conversational else None
             if feature == "initiative" and owner_chat:
                 return service.finish_turn(r["id"], text=contact_answer(),
@@ -624,10 +637,15 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if asks_current_position(text):
                     return service.finish_turn(r["id"], text="我这次还没收到你手机的定位。请在 iPhone 聊天里点「＋ → 位置」，我会用这次的位置回答。",
                                                metadata={"provider": "iphone_location", "cloud_used": False})
+                review = todo_review.answer_if_requested(service, reminder_text, timezone_name, r.get("session_id"))
+                if review is not None:
+                    reply, sources = review
+                    return service.finish_turn(r["id"], text=reply, snapshot=sources,
+                                               metadata={"provider": "reminders", "cloud_used": False})
                 schedule = chat_reminder_list.answer_if_requested(service, reminder_text, timezone_name)
                 if schedule is not None:
-                    reply, sources = schedule
-                    return service.finish_turn(r["id"], text=reply, snapshot=sources,
+                    reply, sources, group = schedule
+                    return service.finish_turn(r["id"], text=reply, snapshot=sources, reminder=group,
                                                metadata={"provider": "reminders", "cloud_used": False})
                 reminder = finish_chat_reminder(service, {**r, "text": reminder_text}, timezone_name=timezone_name)
                 if reminder is not None:
@@ -1425,6 +1443,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @api.get("/cards", dependencies=[Depends(file_owner)])
     def cards():
         return service.list("card")
+
+    @api.post("/cards/todos/snooze", dependencies=[Depends(file_owner)])
+    def snooze_todos(body: SnoozeTodoGroup, k=Depends(key)) -> list[dict]:
+        return todo_groups.snooze(service, [item.model_dump() for item in body.items], body.minutes, k)
 
     @api.post("/cards/{id}/respond")
     def respond_card(id: str, body: CardResponse, principal=Depends(auth), k=Depends(key)):

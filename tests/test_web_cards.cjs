@@ -68,7 +68,7 @@ function cardUI() {
         replaceChildren(...items) { this.children = items; }, setAttribute() {},
     });
     return {
-        el, button: (name, click, variant) => ({name, click, variant}),
+        el, button: (name, click, variant) => Object.assign(el('button'),{name, click, variant}),
         confirmButton: (name, title, description, click, variant) => ({name, click, variant, confirm: true}),
     };
 }
@@ -137,8 +137,7 @@ test('only the latest assistant delivery owns the live chat card after a move or
     assert.deepEqual(keys(turns, {...card, id:'other'}), []);
 });
 
-test('chat shows a single assistant-only alarm and completes it without replacing the timeline', async t => {
-    const {renderConversation} = await import('../apps/web/p1.js');
+function conversationMock(t) {
     for (const [key, value] of Object.entries({location:{protocol:'file:'}, document:{body:{}}, requestAnimationFrame: fn => fn()})) {
         const original = globalThis[key];
         globalThis[key] = value;
@@ -156,6 +155,12 @@ test('chat shows a single assistant-only alarm and completes it without replacin
     };
     ui.panel = title => ui.el('section', title);
     ui.controlLabel = (_, field) => field;
+    return {ui, timeline:() => scroll};
+}
+
+test('chat shows a single assistant-only alarm and completes it without replacing the timeline', async t => {
+    const {renderConversation} = await import('../apps/web/p1.js');
+    const {ui, timeline} = conversationMock(t);
     const alarm = {...todo, title:'起床', subtype:'reminder', wake_up:true, reminded_at:todo.remind_at, due_turn_id:'arrival'};
     const origin = {id:'original', text:'明早七点叫我起床', reply:'好，已设好。', reminder:{card_id:todo.id, card_revision:4, state:'created'}};
     const arrival = {id:'arrival', text:'', reply:'到点啦，该起床了。', hidden_roles:['user'],
@@ -169,6 +174,7 @@ test('chat shows a single assistant-only alarm and completes it without replacin
     };
     const chat = await renderConversation(ui);
     t.after(chat.dispose);
+    const scroll = timeline();
     assert.equal(scroll.children.length, 1);
     assert.deepEqual(scroll.children[0].children.map(child => child.text), [origin.text, origin.reply]);
     turns.push(arrival);
@@ -196,7 +202,7 @@ test('chat shows a single assistant-only alarm and completes it without replacin
     let drawer;
     ui.openDialog = (_, body) => { drawer = body; body.closest = () => ({open:true}); };
     for (const [status, label] of Object.entries({
-        todo_completed:'待办已完成', reminder_completed:'提醒已完成', anniversary_acknowledged:'纪念日已知晓',
+        todo_completed:'待办已完成', todo_updated:'待办已更新', reminder_completed:'提醒已完成', anniversary_acknowledged:'纪念日已知晓',
         todo_rescheduled:'待办时间已修改', reminder_rescheduled:'提醒时间已修改',
     })) {
         ui.api = async path => {
@@ -206,4 +212,39 @@ test('chat shows a single assistant-only alarm and completes it without replacin
         await reply.children.at(-1).click();
         assert.equal(drawer.children[0].children.at(-1).text, label);
     }
+});
+
+test('checklist refreshes all visible instances in place on cross-device and grouped updates', async t => {
+    const {renderConversation} = await import('../apps/web/p1.js');
+    const {ui, timeline} = conversationMock(t);
+    const cards = ['取快递','交报告','开会'].map((title, i) =>
+        ({...todo,id:'item'+i,title,reminded_at:todo.remind_at,due_turn_id:'due'}));
+    const reminder = state => ({state,subtype:'todo', items:cards.map(c => ({
+        card_id:c.id,card_revision:c.revision,subtype:'todo',state,title:c.title,remind_at:c.remind_at,
+    }))});
+    const turns = [
+        {id:'created',reply:'三件已记好。',reminder:reminder('created'),model_route:{provider:'reminders'}},
+        {id:'due',reply:'三件待办到了。',reminder:reminder('due'),hidden_roles:['user']},
+        {id:'summary',hidden_roles:['user'],reply:'要一起看看余下的安排吗？',reminder:{...reminder('list'),text:'要一起看看余下的安排吗？'},model_route:{provider:'initiative'}},
+        {id:'feedback',text:'做完了',reply:'请点卡片。',reminder:reminder('updated'),model_route:{provider:'reminders'}},
+    ];
+    ui.api = async path => path === 'turns' ? turns : path === 'cards' ? cards : [];
+    const chat = await renderConversation(ui);
+    t.after(chat.dispose);
+    const scroll = timeline(), articles = scroll.children;
+    assert.deepEqual(articles[0].children.map(n => n.text), [turns[0].reply]);
+    assert.equal(articles[2].children[0].text,turns[2].reply);
+    const mentions = node => Number(node.text === turns[2].reply) + (node.children ?? []).reduce((n,c) => n + mentions(c),0);
+    assert.equal(mentions(articles[2]), 1);
+    assert.deepEqual(articles[3].children.map(n => n.text), [turns[3].text,turns[3].reply]);
+    const progress = node => node.tag === 'progress' ? node.value : node.children?.map(progress).find(v => v != null);
+    const counters = () => articles.slice(1,3).map(progress);
+    assert.deepEqual(counters(), [0,0]);
+    chat.updateCard({...cards[1],status:'completed',revision:5});
+    assert.equal(scroll.children, articles);
+    assert.deepEqual(counters(), [1,1]);
+    chat.updateCard(cards[1]);
+    assert.deepEqual(counters(), [1,1]);
+    await chat.refresh();
+    assert.deepEqual(scroll.children.slice(1,3).map(progress), [1,1]);
 });

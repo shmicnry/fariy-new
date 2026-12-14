@@ -15,6 +15,7 @@ from .store import Record
 
 
 _REASONS = {"life_share": "有一件验证过的生活经历", "open_loop": "有个之前约好再聊的话题",
+            "todo_plan": "今天有多项待办，可以帮忙理顺时间", "todo_followup": "可以询问待办进展",
             "relationship_gap": "隔了一段时间没聊了"}
 # The model can write a neutral invitation, never introduce a new claim or a tool request.
 _INVITATION = re.compile(

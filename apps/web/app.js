@@ -503,11 +503,19 @@ function showSyncNotice(event, meta) {
 function scheduleReminders(cards, session = reminderSession) {
     if (!connected || session !== reminderSession) return;
     const active = new Set();
+    // Multi-task notifications need the server's session boundaries. Leave those to SSE.
+    const todoCounts = new Map();
+    for (const card of cards) {
+        if (card.subtype !== 'todo') continue;
+        const minute = Math.floor(Date.parse(scheduledAt(card)) / 60000);
+        if (Number.isFinite(minute)) todoCounts.set(minute, (todoCounts.get(minute) || 0) + 1);
+    }
     for (const card of cards) {
         const instant = scheduledAt(card);
         if (!instant) continue;
         const at = Date.parse(instant);
         if (at <= Date.now()) continue;
+        if (card.subtype === 'todo' && todoCounts.get(Math.floor(at / 60000)) > 1) continue;
         const key = `${card.id}:${instant}`;
         active.add(key);
         if (reminderTimers.has(key)) continue;
@@ -1569,6 +1577,13 @@ async function startSession() {
             api(approval ? 'approvals' : 'cards').then(records => {
                 if (!connected || session !== reminderSession) return;
                 if (!approval) scheduleReminders(records, session);
+                if (event.type === 'card.reminder_due' && Array.isArray(event.payload.ids)) {
+                    const ids = new Set(event.payload.ids);
+                    const tasks = records.filter(item => ids.has(item.id));
+                    if (update) tasks.forEach(item => update(item));
+                    conversation?.updateCard?.(tasks);
+                    return;
+                }
                 const row = records.find(item => item.id === event.payload.id);
                 if (!row) return;
                 const updated = approval ? approvalCard(row) : row;

@@ -276,19 +276,16 @@ def dispatch_due_reminders(db):
                 continue
             if prepare_delivery(row, data, current):
                 schedules.append((row, data))
-        deliver_chat_reminders(service, session, schedules, current.isoformat())
+        grouped = deliver_chat_reminders(service, session, schedules, current.isoformat())
         for row, data in schedules:
             row.payload = json.dumps(data, ensure_ascii=False)
-            db.emit(
-                session,
-                "owner",
-                "card.reminder_due",
-                {
-                    "id": row.id,
-                    "title": data.get("title", ""),
-                    "remind_at": data["remind_at"],
-                },
-            )
+            ids = grouped.get(data.get("due_turn_id"))
+            if ids and ids[0] != row.id:
+                continue
+            event = {"id": row.id, "title": data.get("title", ""), "remind_at": data["remind_at"]}
+            if ids:
+                event.update(ids=ids, title=f"有 {len(ids)} 件待办到时间了")
+            db.emit(session, "owner", "card.reminder_due", event)
     return [row.id for row, _ in schedules]
 
 

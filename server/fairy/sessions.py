@@ -129,6 +129,26 @@ TURN_DETAILS = """
               AND a.scope='owner' AND a.kind='approval' AND a.status='active'
               AND a.payload::jsonb->>'action'='save_note'
          )
+         WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,subtype}'='todo'
+              AND jsonb_typeof(r.payload::jsonb#>'{reminder,items}')='array'
+              AND (coalesce(r.payload::jsonb->'hidden_roles','[]'::jsonb)='[]'::jsonb
+                   OR (r.payload::jsonb->'hidden_roles'='["user"]'::jsonb AND
+                       (r.payload::jsonb#>>'{model_route,provider}'='reminder_due'
+                        OR (r.payload::jsonb#>>'{model_route,provider}'='initiative'
+                            AND r.payload::jsonb#>>'{model_route,trigger}'='todo_followup'))))
+         THEN (
+            SELECT jsonb_build_object('subtype','todo','state',r.payload::jsonb#>>'{reminder,state}',
+                       'text',r.payload::jsonb#>>'{reminder,text}',
+                       'truncated',r.payload::jsonb#>'{reminder,truncated}',
+                       'items',jsonb_agg(entry || jsonb_build_object(
+                           'original_revision',entry->'card_revision', 'original_remind_at',entry->'remind_at',
+                           'status',c.status, 'card_revision',c.revision,
+                           'remind_at',c.payload::jsonb->>'remind_at') ORDER BY ordinal))
+            FROM jsonb_array_elements(r.payload::jsonb#>'{reminder,items}') WITH ORDINALITY AS refs(entry,ordinal)
+            JOIN records c ON c.id=entry->>'card_id' AND c.kind='card' AND c.scope='owner'
+              AND c.payload::jsonb->>'subtype'='todo' AND c.status IN ('active','completed','cancelled')
+            HAVING count(*)=jsonb_array_length(r.payload::jsonb#>'{reminder,items}')
+         )
          WHEN page.role='assistant' AND r.payload::jsonb#>>'{reminder,card_id}' IS NOT NULL
               AND (coalesce(r.payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb
                    OR (r.payload::jsonb#>>'{model_route,provider}'='reminder_due'

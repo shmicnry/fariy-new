@@ -186,15 +186,23 @@ def _suppressed(s):
     return set(json.loads(policy.payload).get("suppressed_source_ids", [])) if policy else set()
 
 
-def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=200):
+def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=200, allow_todo=False):
     if not turn or turn.kind != "turn" or turn.scope != "owner" or turn.status != "completed" or turn.id in suppressed:
         return None
     data = json.loads(turn.payload)
+    receipt = data.get("reminder") or {}
+    todo = (allow_todo and receipt.get("subtype") == "todo"
+            and receipt.get("state") in ("created", "rescheduled"))
+    provider = (data.get("model_route") or {}).get("provider")
+    words = data.get("text")
+    if todo and isinstance(words, str):
+        # Digital clock punctuation in an explicit schedule is not a URL.
+        words = re.sub(r"(?<=\d):(?=\d{2}(?!\d))", "时", words).replace("待办:", "待办，")
     if (data.get("owner_chat") is not True or data.get("hidden_roles") or _private(data)
-            or data.get("media_type", "text") not in (("text", "audio") if allow_audio else ("text",))
-            or data.get("reminder") or data.get("practice")
-            or (data.get("model_route") or {}).get("provider") in ("initiative", "home", "cards", "reminders")
-            or not safe_topic_query(data.get("text"), limit)):
+            or data.get("media_type", "text") not in (("text", "audio") if allow_audio or todo else ("text",))
+            or data.get("practice") or provider in ("initiative", "home")
+            or (not todo and (receipt or provider in ("cards", "reminders")))
+            or not safe_topic_query(words, limit)):
         return None
     sid = data.get("session_id") or "legacy"
     topic = s.get(Record, sid)
@@ -709,7 +717,13 @@ def _plan_followup(data, source, today):
 
 
 def _suggestion(s, current, last_owner, suppressed, prefs):
-    sid = json.loads(last_owner.payload).get("session_id") or "legacy"
+    from . import todo_planning
+
+    owner_data = json.loads(last_owner.payload)
+    if owner_data.get("reminder"):
+        # A private task receipt must never unlock unrelated contact or reflection.
+        return todo_planning.suggest(s, current, last_owner, suppressed)
+    sid = owner_data.get("session_id") or "legacy"
     today = current.astimezone(ZONE).date()
     # Home requests never include the observed screen, filenames or supplied credentials.
     for issue in s.scalars(_latest(_records("home_help", Record.status == "active")).limit(6)):
@@ -740,6 +754,9 @@ def _suggestion(s, current, last_owner, suppressed, prefs):
         if source and eligible_owner_statement(s, source, suppressed) and _unused(s, key):
             return source, dict(key=key, trigger="anniversary", source_id=card.id, reason="你设的纪念日是今天。",
                                 reply=f"今天是你记下的「{title}」。想聊聊这个日子吗？", refs=[card.id])
+    if prefs["contact_mode"] == "adaptive":
+        if plan := todo_planning.suggest(s, current, last_owner, suppressed):
+            return plan
     query = _latest(_records("chat_reflection", Record.status == "active",
                     DATA["category"].astext.is_distinct_from("experience"),
                     DATA["reflected_at"].astext >= (current - timedelta(days=7)).isoformat())).limit(24)
@@ -794,7 +811,9 @@ def publish_due(db, now=None, voice=None):
             return None
         owner = s.scalar(_chat_turns().limit(1))
         suppressed = _suppressed(s)
-        if not eligible_owner_statement(s, owner, suppressed) or not _budget(s, prefs, current, owner):
+        if not eligible_owner_statement(s, owner, suppressed, allow_todo=prefs["contact_mode"] == "adaptive"):
+            return None
+        if not _budget(s, prefs, current, owner):
             return None
         proposal = _suggestion(s, current, owner, suppressed, prefs)
         if not proposal:
@@ -807,12 +826,19 @@ def publish_due(db, now=None, voice=None):
         source_ids = list(dict.fromkeys([origin.id, data["evidence_id"], *item["refs"]]))
         route = dict(provider="initiative", trigger=item["trigger"], source_turn_id=origin.id,
                      source_id=item["source_id"], reason=item["reason"])
-        turn = db.add(s, "owner", "turn", dict(text="", reply=item["reply"], session_id=sid,
-                      hidden_roles=["user"], routing="local_only", generation=1,
-                      source_ids=source_ids, model_route=route, finished_at=current.isoformat()), "completed")
+        payload = dict(text="", reply=item["reply"], session_id=sid,
+                       hidden_roles=["user"], routing="local_only", generation=1,
+                       source_ids=source_ids, model_route=route, finished_at=current.isoformat())
+        ledger = {"key": item["key"]}
+        if "todo_revisions" in item:
+            payload["todo_revisions"] = item["todo_revisions"]
+            if "reminder" in item:
+                payload["reminder"] = {**item["reminder"], "text": item["reply"]}
+                ledger["todo_ids"] = list(item["todo_revisions"])
+        turn = db.add(s, "owner", "turn", payload, "completed")
         turn.created_at = current.isoformat()
         # Keep a content-free dispatch ledger when a message is hidden or evidence is erased.
-        attempt = db.add(s, "owner", "initiative_attempt", {"key":item["key"]})
+        attempt = db.add(s, "owner", "initiative_attempt", ledger)
         attempt.created_at = current.isoformat()
         delivery = db.add(s, "owner", "initiative_delivery", {"turn_id":turn.id,
                           "session_id":sid, "source_ids":[turn.id]}, "queued")
@@ -830,7 +856,8 @@ def _visible_contact(s, row):
     suppressed = _suppressed(s)
     if (route.get("provider") != "initiative" or "assistant" in data.get("hidden_roles", [])
             or not _live_refs(s, data.get("source_ids"), suppressed, for_chat=True)
-            or not eligible_owner_statement(s, s.get(Record, route["source_turn_id"]), suppressed)):
+            or not eligible_owner_statement(s, s.get(Record, route["source_turn_id"]), suppressed,
+                                            allow_todo=route.get("trigger") in ("todo_plan", "todo_followup"))):
         return None
     if route.get("trigger") == "life_share":
         from .home_sharing import live
@@ -858,6 +885,14 @@ def deliverable(s, turn_id, *, now=None):
         return False
     if _occupied(s, current):
         return False
+    data = json.loads(row.payload)
+    if data.get("todo_revisions"):
+        if _prefs(s)["contact_mode"] != "adaptive":
+            return False
+        for card_id, revision in data["todo_revisions"].items():
+            card = s.get(Record, card_id)
+            if not card or card.status != "active" or card.revision != revision:
+                return False
     latest = s.scalar(_owner_turns().limit(1))
     return bool(latest and _instant(latest.created_at) <= _instant(row.created_at))
 
@@ -868,7 +903,8 @@ def today_summary(db):
     today = current.astimezone(ZONE).date()
     start = datetime.combine(today, time.min, ZONE).astimezone(timezone.utc)
     names = {"home_help": "居家求助", "anniversary": "纪念日", "open_loop": "话题跟进",
-             "relationship_gap": "近况问候", "life_share": "生活分享"}
+             "relationship_gap": "近况问候", "life_share": "生活分享",
+             "todo_plan": "待办规划", "todo_followup": "待办跟进"}
     with db.sessions() as s:
         rows = _latest(_records("turn", Record.status == "completed",
                                 DATA["model_route"]["provider"].astext == "initiative",

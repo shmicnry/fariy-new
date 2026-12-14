@@ -18,10 +18,14 @@ _AWAKE = re.compile(r"我(?:已经|刚刚|刚)?(?:起床|起|醒)(?:了|啦)")
 _SEEN = re.compile(r"(?:我)?(?:知道|收到|看见)(?:了|啦)")
 
 
-def feedback(text):
-    if len(text) > 50:
+def feedback(text, timezone_name=None):
+    if len(text) > 200:
         return None
     words = unicodedata.normalize("NFKC", text).strip().rstrip("。!").strip()
+    from .todo_feedback import group_request
+
+    if group_request(words):
+        return "selection", (words, timezone_name)
     if match := _DELAY.fullmatch(words):
         minutes = number(match[1])
         if 1 <= minutes <= 1440:
@@ -47,6 +51,12 @@ def respond(service, session, turn, data, intent):
         return None
     latest = previous[0]
     source = json.loads(latest.payload)
+    if (source.get("reminder") or {}).get("items"):
+        from .todo_feedback import respond_group
+
+        return respond_group(service, session, turn, data, latest, source, intent)
+    if intent[0] == "selection":
+        return None
     if (latest.status != "completed" or source.get("hidden_roles") != ["user"]
             or (source.get("model_route") or {}).get("provider") != "reminder_due"
             or aware_time(turn.created_at) - aware_time(latest.created_at) > timedelta(hours=12)):

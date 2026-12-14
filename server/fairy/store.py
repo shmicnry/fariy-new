@@ -76,7 +76,10 @@ def view(r):
     result.update(json.loads(r.payload))
     if r.kind == "turn":
         hidden = result.get("hidden_roles", [])
-        delivery = (result.get("model_route") or {}).get("provider") == "reminder_due"
+        route = result.get("model_route") or {}
+        delivery = route.get("provider") == "reminder_due" or (
+            route.get("provider") == "initiative" and route.get("trigger") == "todo_followup"
+        )
         if hidden and not (delivery and hidden == ["user"]):
             result.pop("reminder", None)
             result.pop("card_response", None)

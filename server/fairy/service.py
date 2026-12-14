@@ -631,6 +631,7 @@ class Service:
         study_topic=None,
         approval_request=None,
         card_feedback=None,
+        todo_batch=None,
     ):
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
@@ -670,7 +671,7 @@ class Service:
             if (metadata or {}).get("attachment_source_turn_id") == id and "user" in data.get("hidden_roles", []):
                 error = "context_snapshot_invalidated"
                 text = None
-            if (approval_request or reminder) and data.get("hidden_roles"):
+            if (approval_request or reminder or todo_batch) and data.get("hidden_roles"):
                 error = "context_snapshot_invalidated"
                 text = None
             if reminder_draft_id and not error:
@@ -699,9 +700,15 @@ class Service:
                                                          "text": approval_request["text"], "action": "save_note"})
                     reminder = {"state": "proposed", "subtype": "approval",
                                 "approval_id": proposal.id, "title": approval_request["title"]}
+                if todo_batch:
+                    from .todo_groups import create
+
+                    if not data.get("owner_chat") or data.get("call_only") or reminder:
+                        fail(403, "owner_chat_required")
+                    reminder = create(self, s, todo_batch)
                 if reminder:
                     data["reminder"] = dict(reminder)
-                    if reminder["state"] == "created":
+                    if reminder["state"] == "created" and not todo_batch:
                         payload = self.card_payload(
                             reminder["title"][:160], reminder.get("body") or reminder["title"],
                             reminder.get("subtype", "reminder"), reminder["remind_at"],
@@ -770,7 +777,8 @@ class Service:
                 "owner",
                 "turn." + r.status,
                 {"turn_id": id, "action_executed": bool(
-                    (data.get("reminder") or {}).get("card_id") or data.get("card_response"))},
+                    (data.get("reminder") or {}).get("card_id") or data.get("card_response")
+                    or todo_batch or (data.get("reminder") or {}).get("state") == "updated")},
             )
             return view(r)
 
@@ -871,10 +879,13 @@ class Service:
             self.remember_result(s, key, body, result)
             return result
 
-    def _apply_response(self, s, id, revision, action, minutes=None):
+    def _apply_response(self, s, id, revision, action, minutes=None, *, scheduled_at=None):
         """Mutate the original card inside the caller's owner transaction."""
         if action == "snooze":
-            if type(minutes) is not int or not 1 <= minutes <= 1440:
+            if scheduled_at is not None:
+                if not aware_time(scheduled_at.isoformat()):
+                    fail(422, "invalid_snooze_time")
+            elif type(minutes) is not int or not 1 <= minutes <= 1440:
                 fail(422, "invalid_snooze_minutes")
         elif action not in ("complete", "cancel", "acknowledge") or minutes is not None:
             fail(422, "invalid_card_response")
@@ -895,7 +906,7 @@ class Service:
         payload.setdefault("chat_revision", card.revision)
         payload.pop("snoozed_turn_id", None)
         if action == "snooze":
-            payload["remind_at"] = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+            payload["remind_at"] = (scheduled_at or datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
             payload.pop("reminded_at", None)
             if delivery_id := payload.pop("due_turn_id", None):
                 payload["snoozed_turn_id"] = delivery_id

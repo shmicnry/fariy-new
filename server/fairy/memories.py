@@ -61,7 +61,10 @@ class MemoryService(Service):
                 memory_status = "not_written"
             reminder = data.get("reminder") or {}
             execution = (data.get("card_response") or {}).get("execution", "no_receipt")
-            if reminder.get("approval_id") and reminder.get("state") == "proposed":
+            if (reminder.get("items") and reminder.get("subtype") == "todo"
+                    and reminder.get("state") in ("created", "updated")):
+                execution = "todo_" + reminder["state"]
+            elif reminder.get("approval_id") and reminder.get("state") == "proposed":
                 execution = "approval_proposed"
             elif (reminder.get("card_id") and reminder.get("state") == "created"
                   and reminder.get("subtype") in ("note", "anniversary")):

@@ -395,7 +395,7 @@ def finish_chat_reminder(service, turn, timezone_name=None):
     if parts is not None:
         task, expression = parts
         if (not todo and task in REFERENCE and expression and previous.get("subtype") == "todo"
-                and previous.get("state") == "created" and not previous.get("remind_at")):
+                and previous.get("state") == "created" and previous.get("card_id") and not previous.get("remind_at")):
             # The very next "明早九点提醒我" schedules the undated card in place.
             subtype, task, edit = "todo", previous["title"], prior["id"]
             timezone_name = previous.get("timezone") or timezone_name

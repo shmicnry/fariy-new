@@ -3731,6 +3731,72 @@
         }
       }
     },
+    "/cards/todos/snooze": {
+      "post": {
+        "summary": "Snooze Todos",
+        "operationId": "snooze_todos_cards_todos_snooze_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SnoozeTodoGroup"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response Snooze Todos Cards Todos Snooze Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/cards/{id}/respond": {
       "post": {
         "summary": "Respond Card",
@@ -15592,6 +15658,7 @@
               "anniversary_created",
               "approval_proposed",
               "todo_completed",
+              "todo_updated",
               "reminder_completed",
               "anniversary_acknowledged"
             ],
@@ -16099,6 +16166,32 @@
         "type": "object",
         "title": "SkillInvokeInput"
       },
+      "SnoozeTodoGroup": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TodoReference"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Items"
+          },
+          "minutes": {
+            "type": "integer",
+            "maximum": 1440.0,
+            "minimum": 1.0,
+            "title": "Minutes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "items",
+          "minutes"
+        ],
+        "title": "SnoozeTodoGroup"
+      },
       "SourceRefresh": {
         "properties": {
           "revision": {
@@ -16274,6 +16367,28 @@
           "source_ids"
         ],
         "title": "TendencySeed"
+      },
+      "TodoReference": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "revision"
+        ],
+        "title": "TodoReference"
       },
       "TopicNotes": {
         "properties": {

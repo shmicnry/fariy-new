@@ -30,7 +30,9 @@ test('only public shell requests enter the offline handler', () => {
     for (const path of ['/api/v1/health', '/auth/session', '/v2/cards', '/custom-page', '/?preview=1']) {
         assert.equal(handled(path), false, path);
     }
-    for (const path of ['/', '/assets/app.js']) assert.equal(handled(path), true, path);
+    for (const path of ['/', '/assets/app.js', '/assets/todo-group.js', '/assets/todo-sky.js']) {
+        assert.equal(handled(path), true, path);
+    }
 });
 
 test('activation removes only previous Fairy shell caches', async () => {

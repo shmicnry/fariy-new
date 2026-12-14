@@ -224,3 +224,259 @@ test('manual and template creation use the appropriate endpoint and isolate stal
     }
     assert.equal(writes.length, 5);
 });
+
+const scheduledTodo = (id, title) => ({
+    ...task, id, title, subtype:'todo', due_turn_id:'group', reminded_at:due, todo_reminder:true,
+});
+const pair = [scheduledTodo('A','交报告'), scheduledTodo('B','取快递')];
+const receipt = (cards, state = 'due') => ({
+    subtype:'todo', state,
+    items: cards.map(c => ({
+        subtype:'todo', state, card_id:c.id, card_revision:c.revision,
+        status:c.status, title:c.title, remind_at:c.remind_at,
+    })),
+});
+const group = {id:'group', hidden_roles:['user'], reminder:receipt(pair), reply:'两件待办到了。'};
+
+async function drawChecklist(cards, state='due', original=cards) {
+    const {conversationCards, renderTaskCard} = await import('../apps/web/cards.js');
+    const view = conversationCards([{...group, reminder:receipt(original, state)}], cards).get('group');
+    const target = new Node('article');
+    renderTaskCard({...ui,confirmButton:name=>new Node('button',name)}, view, target, () => assert.fail(), {inChat:true});
+    return {target, title:target.all.find(n => n.className === 'todo-heading').words,
+        rows:target.all.filter(n => n.tag === 'li')};
+}
+
+test('Fairy explains a priority without reordering or interpreting task text as commands', async () => {
+    const cards = [pair[0], scheduledTodo('B','【重要】交申请'), scheduledTodo('C','讨论重要性')];
+    const {title, rows, target} = await drawChecklist(cards);
+    assert.match(title, /先做第 2 件吧.*这件标了「重要」/);
+    assert.ok(rows[1].className.includes('todo-focus'));
+    assert.match(rows[0].words,/1\. 交报告/);
+    assert.match(rows[1].words,/2\. 【重要】交申请/);
+    assert.equal(rows.filter(row => row.className.includes('todo-focus')).length,1);
+    assert.ok(target.all.some(node => node.className === 'todo-sky'));
+    const delay = rows[1].all.find(n=>n.attrs['aria-label'] === '10 分钟后提醒第 2 项 【重要】交申请');
+    assert.equal(delay.textContent,'');
+    assert.ok(delay.all.some(n=>n.tag === 'svg'));
+    const finished = {...cards[1], status:'completed', revision:2};
+    const next = await drawChecklist([cards[0], finished, cards[2]], 'due', cards);
+    assert.match(next.title, /先做第 1 件吧.*同时到点，按清单顺序来/);
+    assert.match(next.target.words, /已完成 1\s*\/\s*3.*其余延后 10 分钟/);
+    assert.match((await drawChecklist([cards[0], finished])).title,/只剩第 1 件了/);
+    assert.match((await drawChecklist([cards[0]])).title,/这件办好了吗.*做完了就勾一下吧/);
+});
+
+test('only actionable rows count for advice and completed, rescheduled or cancelled groups stay distinct', async () => {
+    const finished = pair.map(c=>({...c, revision:2, status:'completed'}));
+    const moved = {...pair[0], revision:2, reminded_at:null, due_turn_id:null, remind_at:'2099-01-05T06:30Z'};
+    const cancelled = {...pair[1],revision:2,status:'cancelled'};
+    const another = scheduledTodo('C','买菜');
+    const partial = await drawChecklist([...pair,{...another,revision:2,due_turn_id:null,reminded_at:null}], 'due', [...pair,another]);
+    assert.match(partial.target.words,/2 项延后 10 分钟/);
+    const done = await drawChecklist(finished, 'due', pair);
+    assert.match(done.title,/都完成啦.*辛苦了，歇一会儿吧/);
+    const closed = await drawChecklist([moved,cancelled], 'due', pair);
+    assert.match(closed.title,/这组已处理.*1 件改期，1 件已取消/);
+    for (const card of [done,closed]) {
+        assert.equal(card.rows.some(row=>row.className.includes('todo-focus')),false);
+        assert.equal(card.target.all.some(n=>n.tag==='button'),false);
+    }
+});
+
+test('due beats future, future beats unscheduled and cross-day hints include the date', async t => {
+    t.mock.method(Date, 'now', () => now);
+    const open = pair.map(c=>({...c, timezone:'Asia/Shanghai', due_turn_id:null, reminded_at:null, remind_at:null}));
+    assert.match((await drawChecklist(open,'created')).title, /想先做哪件？.*还有 2 件没定时间/);
+    const future = {...open[1], title:'紧急：提交', remind_at:due};
+    const tomorrow = {...open[0], remind_at:'2026-12-15T08:00:00+08:00'};
+    assert.match((await drawChecklist([open[0],future],'list')).title,/下一件在 07:00.*第 2 件 · 紧急：提交/);
+    assert.match((await drawChecklist([tomorrow,future],'list')).title,/下一件在 07:00/);
+    assert.match((await drawChecklist([tomorrow,open[1]],'list')).title,/(明天|12月15日).*08:00/);
+    const overdue = {...open[0], remind_at:new Date(now).toISOString()};
+    assert.match((await drawChecklist([overdue,future],'list')).title,/先做第 1 件吧.*这件已经到点了/);
+    const earlier = {...open[1], remind_at:new Date(now-60000).toISOString()};
+    assert.match((await drawChecklist([overdue,earlier],'list')).title,/先做第 2 件吧.*最早到点/);
+    const sameMinute = {...earlier, id:'C', remind_at:new Date(now-12000).toISOString()};
+    assert.match((await drawChecklist([overdue,sameMinute,earlier],'list')).title,/先做第 2 件吧.*同时到点/);
+    const deadline = {...overdue, title:'投标截止'};
+    assert.match((await drawChecklist([deadline,earlier],'list')).title,/先做第 1 件吧.*截止/);
+});
+
+test('a recommendation below the fold keeps its original position and is easy to reveal', async () => {
+    const cards = ['收邮件','买菜','看书','洗衣','重要：带资料','理发'].map((title,i) => scheduledTodo(String(i),title));
+    const {target, rows} = await drawChecklist(cards);
+    const fold = target.all.find(n => n.className === 'todo-fold');
+    assert.equal(fold.textContent,'展开查看第 5 件');
+    assert.match(fold.attrs['aria-label'],/剩余 2 项/);
+    assert.equal(rows[4].hidden,true);
+    await fold.click();
+    assert.equal(fold.attrs['aria-label'],'收起');
+    assert.equal(rows[4].hidden,false);
+    assert.ok(rows[4].className.includes('todo-focus'));
+});
+
+test('one checklist per chat delivery, in receipt order, with current completion and no early reminder', async () => {
+    const {conversationCards, readChatCards, renderTaskCard} = await import('../apps/web/cards.js');
+    const created = {id:'created', reminder:receipt(pair,'created')};
+    const done = {...pair[0], revision:2, status:'completed', remind_at:null};
+    const current = [pair[1], done];
+    const reads = [];
+    const api = async path => { reads.push(path); return [...current, scheduledTodo('C','无关')]; };
+    assert.deepEqual(await readChatCards({api}, [created]), []);
+    assert.deepEqual(reads, []);
+    const cards = await readChatCards({api}, [created, group]);
+    assert.deepEqual(cards, current);
+    assert.deepEqual(reads, ['cards']);
+    const timeline = conversationCards([created, group], cards);
+    assert.deepEqual([...timeline.keys()], ['group']);
+    const target = new Node('article');
+    renderTaskCard(ui, timeline.get('group'), target, () => assert.fail(), {inChat:true});
+    assert.match(target.words, /1\s*\/\s*2/);
+    assert.match(target.words, /交报告.*取快递/);
+    assert.equal(target.all.filter(n => n.tag === 'ol').length, 1);
+    assert.equal(target.all.filter(n => n.tag === 'li').length, 2);
+    assert.equal(target.all.filter(n => n.tag === 'button').length, 2);
+    assert.equal(target.all.find(n => n.tag === 'progress').value, 1);
+    assert.deepEqual(await readChatCards({api}, [{id:'feedback', reminder:receipt(pair,'updated')}]), current);
+    assert.equal(conversationCards([{id:'feedback', reminder:receipt(pair,'updated')}], current).size, 0);
+});
+
+test('missing, hidden, mismatched or malformed checklist receipts fall back to text', async () => {
+    const {conversationCards, readChatCards} = await import('../apps/web/cards.js');
+    for (const [turn, cards] of [
+        [{...group, hidden_roles:['assistant']}, pair],
+        [{...group, role:'user'}, pair],
+        [{...group, reminder:receipt([pair[0],pair[0]])}, pair],
+        [{...group, reminder:{...receipt(pair),items:[null]}}, pair],
+        [{...group, reminder:receipt([{...pair[0],title:null}])}, [{...pair[0],title:null}]],
+        [group, [pair[0]]],
+        [group, [{...pair[0],subtype:'note'},pair[1]]],
+        [group, [{...pair[0],revision:0},pair[1]]],
+    ]) assert.equal(conversationCards([turn], cards).size, 0);
+    const api = async () => { throw Error('unavailable'); };
+    assert.deepEqual(await readChatCards({api}, [group]), []);
+});
+
+test('an owner list or untimed creation can be completed without snoozing future appointments early', async () => {
+    const {conversationCards, renderTaskCard} = await import('../apps/web/cards.js');
+    for (const state of ['created','list']) {
+        const cards = pair.map(item => ({...item, remind_at:null, due_turn_id:null, reminded_at:null}));
+        if (state === 'list') cards[1].remind_at = '2099-12-15T07:00:00+08:00';
+        const turn = {role:'assistant', turn_id:'result', id:'msg', card_reminder:receipt(cards,state)};
+        const preview = new Node('article'), calls = [], updates = [];
+        const api = async (...args) => {
+            calls.push(args);
+            return {...cards[0],revision:2,status:'completed'};
+        };
+        const view = conversationCards([turn], cards).get('msg');
+        assert.ok(view);
+        renderTaskCard({...ui, api}, view, preview, row => updates.push(row), {inChat:true});
+        const rows = preview.all.filter(n => n.tag === 'li');
+        assert.equal(rows[1].all.filter(n => n.tag === 'button').length, state === 'list' ? 1 : 2);
+        const complete = rows[0].all.find(n => n.tag === 'button' && n.attrs['aria-label']?.includes('完成'));
+        await Promise.all([complete.click(), complete.click()]);
+        assert.deepEqual(calls, [['cards/A/respond','POST',{revision:1,action:'complete'}]]);
+        assert.equal(updates.length, 1);
+    }
+});
+
+test('a moved row stays in place but cannot be edited again from a stale group', async () => {
+    const {conversationCards, renderTaskCard} = await import('../apps/web/cards.js');
+    const postponed = {...pair[1], revision:2, reminded_at:null, due_turn_id:null,
+        snoozed_turn_id:'group', remind_at:'2099-12-14T07:10:00+08:00'};
+    for (const item of [postponed, {...postponed,due_turn_id:'new',reminded_at:postponed.remind_at}]) {
+        const cards = [pair[0], item];
+        const view = conversationCards([group], cards).get('group');
+        assert.ok(view);
+        const target = new Node('article'), requests = [];
+        const api = async (...args) => {
+            requests.push(args);
+            return {...postponed,id:'A'};
+        };
+        renderTaskCard({...ui, api}, view, target, () => {}, {inChat:true});
+        const rows = target.all.filter(n => n.tag === 'li');
+        assert.ok(!rows[1].all.some(n => n.tag === 'button'));
+        assert.ok(!target.all.some(n => n.className === 'todo-bulk'));
+        await rows[0].all.find(n => n.tag === 'button' && n.attrs['aria-label']?.startsWith('10 分钟后提醒')).click();
+        assert.deepEqual(requests, [['cards/A/respond','POST',{revision:1,action:'snooze',minutes:10}]]);
+    }
+});
+
+test('all eligible tasks snooze together after confirmation with one revision-checked request', async () => {
+    const {conversationCards, renderTaskCard} = await import('../apps/web/cards.js');
+    for (const conflict of [true,false]) {
+        const requests = [], updates = [];
+        const cards = [...pair, {...scheduledTodo('C','已取消'),status:'cancelled',revision:2}];
+        const latest = pair.map(item => ({...item, revision:2, due_turn_id:null}));
+        const api = async (...args) => {
+            requests.push(args);
+            if (conflict && args[1] === 'POST') throw Error('409 "revision_conflict"');
+            return args[1] === 'POST' ? latest : [...latest, scheduledTodo('D','无关待办')];
+        };
+        const confirmButton = (label,title,message,click) => Object.assign(
+            new Node('button',label), {message,click,confirmed:true});
+        const target = new Node('article');
+        const view = conversationCards([{...group,reminder:receipt(cards)}], cards).get('group');
+        assert.ok(view);
+        renderTaskCard({...ui,api,confirmButton}, view, target, data => updates.push(...[data].flat()), {inChat:true});
+        const confirm = target.all.find(n => n.confirmed);
+        assert.equal(confirm.textContent,'2 项延后 10 分钟');
+        assert.match(confirm.message,/2 项/);
+        if (conflict) await assert.rejects(confirm.click(),/revision_conflict/);
+        else await Promise.all([confirm.click(),confirm.click()]);
+        assert.deepEqual(requests[0], ['cards/todos/snooze','POST',{
+            items:[{id:'A',revision:1},{id:'B',revision:1}],minutes:10,
+        }]);
+        assert.deepEqual(requests.slice(1),conflict ? [['cards']] : []);
+        assert.deepEqual(updates, latest);
+    }
+});
+
+test('long checklists disclose four items first, keep ordinals, and require expanding before bulk changes', async () => {
+    const {conversationCards, renderTaskCard} = await import('../apps/web/cards.js');
+    const cards = ['一','二','三','四','五','六'].map(id => scheduledTodo(id, '事项'+id));
+    const make = changes => conversationCards([{...group, reminder:{...receipt(cards),...changes}}],cards).get('group');
+    const target = new Node('article'), expandedGroups = new Set();
+    const confirmButton = name => new Node('button',name);
+    const draw = (data, node) => renderTaskCard({...ui,confirmButton}, data, node, () => {}, {inChat:true, expandedGroups});
+    draw(make(), target);
+    const visible = node => node.all.filter(n => n.tag === 'li' && !n.hidden);
+    assert.equal(visible(target).length, 4);
+    const all = target.all.find(n => n.textContent.includes('全部延后'));
+    const fold = target.all.find(n => n.textContent.includes('展开剩余 2 项'));
+    assert.equal(fold.attrs['aria-expanded'],'false');
+    assert.equal(all.hidden,true);
+    await fold.click();
+    assert.equal(visible(target).length, 6);
+    assert.equal(all.hidden,false);
+    assert.equal(fold.attrs['aria-expanded'],'true');
+    const newer = new Node('article');
+    draw(make(), newer);
+    assert.equal(visible(newer).length, 6);
+    assert.match(visible(newer).at(-1).words, /6\. 事项六/);
+    const note = '只显示前 10 项，可在卡片收件箱查看全部。';
+    draw(make({state:'list',truncated:true,text:note}),newer);
+    assert.ok(newer.words.includes(note));
+});
+
+test('a card title that no longer matches a numbered item retires the whole group', async () => {
+    const {conversationCards} = await import('../apps/web/cards.js');
+    assert.equal(conversationCards([group], [{...pair[0],title:'其他事项'},pair[1]]).size,0);
+});
+
+test('the message projection cannot re-enable a moved list item or turn an old timer into an untimed creation', async () => {
+    const {conversationCards, renderTaskCard} = await import('../apps/web/cards.js');
+    const card = {...pair[0], revision:2, reminded_at:null, due_turn_id:null, remind_at:'2099-12-14T09:30:00Z'};
+    const message = (state, row) => {
+        const reminder = receipt([row],state);
+        Object.assign(reminder.items[0], {original_revision:1, original_remind_at:due});
+        return {role:'assistant',turn_id:'turn',id:'msg',card_reminder:reminder};
+    };
+    const target = new Node('article');
+    const view = conversationCards([message('list',card)], [card]).get('msg');
+    renderTaskCard(ui, view, target, () => assert.fail(), {inChat:true});
+    assert.equal(target.all.filter(n => n.tag === 'button').length,0);
+    const done = {...card,status:'completed',remind_at:null};
+    assert.equal(conversationCards([message('created',done)],[done]).size,0);
+});
