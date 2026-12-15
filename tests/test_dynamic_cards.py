@@ -259,3 +259,32 @@ def test_deleted_topic_revokes_card_everywhere(owner_app):
     assert not c.get("/v2/conversation/messages").json()["messages"]
     assert feedback(c, first, "compact").status_code == 410
     assert c.post("/v2/turns/" + first["id"] + "/cancel").status_code == 410
+
+
+@pytest.mark.parametrize("hint", ["cycling|list:3", "cycling|list:4", None])
+def test_ollama_can_flatten_numbered_card_lines(factory, hint):
+    title = "骑行准备 🚴‍♀️"
+    items = ["查路线和天气：核对路线", "检查车况：检查刹车", "带齐补给：1.5 升水"]
+    reply = "# " + title + " " + " ".join(f"{i}. {s}" for i, s in enumerate(items, 1))
+    _, c = factory(lambda req: model_reply(reply, hint))
+    turn = post(c, "turns", {"text": "周末城市骑行前，需要做哪三项准备？请用一张卡片列出三点，标题为骑行准备。"}).json()
+    assert turn["reply"] == reply
+    assert turn["dynamic_card"]["title"] == title
+    if hint == "cycling|list:3":
+        assert turn["dynamic_card"]["family"] == "custom_cycling"
+    assert turn["dynamic_card"]["blocks"] == [dict(kind="list", items=items)]
+    assert history(c)[-1]["dynamic_card"] == turn["dynamic_card"]
+
+
+def test_uncertain_inline_numbers_do_not_form_a_list():
+    from fairy.card_layout import build
+    for reply in ("距离 1.5 千米 2.5 千米", "共 1. 示例 3. 非连续", "版本 1.0.2 到 2.0.0", "准备 1. 路线 2."):
+        card = build("用一张卡片", reply, {"provider": "ollama"}, force=True)
+        assert card["blocks"] == [dict(kind="text", text=reply)]
+
+
+def test_flattened_list_preserves_first_item_without_a_title(factory):
+    reply = "1、查天气 2、带水 3、检查车况"
+    _, c = factory(lambda req: model_reply(reply, "cycling|list:2"))
+    turn = post(c, "turns", {"text": "用卡片列出准备事项"}).json()
+    assert turn["dynamic_card"]["blocks"] == [dict(kind="list", items=["查天气", "带水", "检查车况"])]

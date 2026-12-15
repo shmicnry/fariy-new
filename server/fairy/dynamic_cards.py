@@ -49,6 +49,8 @@ def _model_layout(reply, hint):
     if not re.fullmatch("[a-z][a-z0-9_]{0,23}", family):
         return
     lines = [line.strip() for line in reply.splitlines() if line.strip()]
+    if len(lines) == 1 and layout.startswith("list:"):
+        return card_layout.numbered_list(lines[0], "custom_" + family, layout)
     if len(lines) < 2:
         return
     offset = 1
@@ -123,8 +125,10 @@ def attach(s, data, hint=None):
     if chat_voice.voice_answer_question(words) or (provider != "card_layout" and _PLAIN.search(words)):
         return
     force = provider == "card_layout" or bool(_REQUEST.search(words))
-    if hint is not None and provider == "ollama" and not (force and hint == "text"):
+    if hint is not None and provider == "ollama":
         card = _model_layout(reply, hint)
+        if not card and force:
+            card = card_layout.build(words, reply, route, force=True)
     else:
         card = card_layout.build(words, reply, route, force=force)
     if not card:
