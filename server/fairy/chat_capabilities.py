@@ -196,6 +196,8 @@ def feature_inquiry(text):
 def available_actions(*, owner, voice, search, reviewed_memory, voice_call=False, video_call=False, study=False):
     actions = {}
     if owner:
+        actions["research"] = ("试试「科技简报」「调研工作知识库：项目预算；交付时间」或「重新执行上次调研」。"
+                               "发送「分析K线」可查看日线格式，发「本机能跑什么模型」可检查后端选模配置。")
         actions["documents"] = "发来表格或文档，然后在这个话题里追问。比如发一张 Excel 表，再问「帮我分析这个文档」。"
         actions["reminders"] = ("我可以设置定时提醒，到点在聊天里发卡片，也能记待办。比如「明天七点叫我起床」或"
                                 "「记个待办，明天下午三点提醒我交报告」。你可以在卡片上确认完成或稍后提醒。"

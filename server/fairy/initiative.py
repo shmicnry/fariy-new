@@ -188,7 +188,7 @@ def _suppressed(s):
     return set(json.loads(policy.payload).get("suppressed_source_ids", [])) if policy else set()
 
 
-def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=200, allow_todo=False):
+def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=200, allow_todo=False, allow_brief=False):
     if not turn or turn.kind != "turn" or turn.scope != "owner" or turn.status != "completed" or turn.id in suppressed:
         return None
     data = json.loads(turn.payload)
@@ -197,12 +197,13 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
             and receipt.get("state") in ("created", "rescheduled"))
     provider = (data.get("model_route") or {}).get("provider")
     words = data.get("text")
-    if todo and isinstance(words, str):
+    brief = allow_brief and provider == "home" and (data.get("model_route") or {}).get("brief_request") is True
+    if (todo or brief) and isinstance(words, str):
         # Digital clock punctuation in an explicit schedule is not a URL.
         words = re.sub(r"(?<=\d):(?=\d{2}(?!\d))", "时", words).replace("待办:", "待办，")
     if (data.get("owner_chat") is not True or data.get("hidden_roles") or _private(data)
             or data.get("media_type", "text") not in (("text", "audio") if allow_audio or todo else ("text",))
-            or data.get("practice") or provider in ("initiative", "home")
+            or data.get("practice") or provider == "initiative" or (provider == "home" and not brief)
             or (not todo and (receipt or provider in ("cards", "reminders")))
             or not safe_topic_query(words, limit)):
         return None
@@ -832,11 +833,17 @@ def publish_due(db, now=None, voice=None):
             return None
         owner = s.scalar(_chat_turns().limit(1))
         suppressed = _suppressed(s)
-        if not eligible_owner_statement(s, owner, suppressed, allow_todo=prefs["contact_mode"] == "adaptive"):
+        from . import briefings
+
+        adaptive = prefs["contact_mode"] == "adaptive"
+        ordinary = eligible_owner_statement(s, owner, suppressed, allow_todo=adaptive)
+        if not ordinary and not eligible_owner_statement(s, owner, suppressed, allow_brief=True):
             return None
         if not _budget(s, prefs, current, owner):
             return None
-        proposal = _suggestion(s, current, owner, suppressed, prefs)
+        proposal = briefings.due(s, current) if not _quiet_window(prefs, current) else None
+        if not proposal and ordinary:
+            proposal = _suggestion(s, current, owner, suppressed, prefs)
         if not proposal:
             return None
         origin, item = proposal
@@ -874,7 +881,7 @@ def publish_due(db, now=None, voice=None):
         return turn.id
 
 
-def _visible_contact(s, row):
+def _visible_contact(s, row, *, now=None):
     if not row or row.scope != "owner" or row.kind != "turn" or row.status != "completed":
         return None
     data = json.loads(row.payload)
@@ -883,8 +890,14 @@ def _visible_contact(s, row):
     if (route.get("provider") != "initiative" or "assistant" in data.get("hidden_roles", [])
             or not _live_refs(s, data.get("source_ids"), suppressed, for_chat=True)
             or not eligible_owner_statement(s, s.get(Record, route["source_turn_id"]), suppressed,
-                                            allow_todo=route.get("trigger") in ("todo_plan", "todo_followup"))):
+                                            allow_todo=route.get("trigger") in ("todo_plan", "todo_followup"),
+                                            allow_brief=route.get("trigger") == "news_brief")):
         return None
+    if route.get("trigger") == "news_brief":
+        from . import briefings
+
+        if not briefings.live(s, data, _clock(now)):
+            return None
     if route.get("trigger") == "life_share":
         from .home_sharing import live
         if not _prefs(s)["share_experiences"] or not live(s, data, suppressed):
@@ -906,7 +919,7 @@ def _visible_contact(s, row):
 def deliverable(s, turn_id, *, now=None):
     current = _clock(now)
     row = s.get(Record, turn_id)
-    if _pause_reason(_prefs(s), current, s, allow_chat=False) or not _visible_contact(s, row):
+    if _pause_reason(_prefs(s), current, s, allow_chat=False) or not _visible_contact(s, row, now=current):
         return False
     if not timedelta(0) <= current - _instant(row.created_at) <= DELIVERY_WINDOW:
         return False
@@ -929,7 +942,7 @@ def today_summary(db):
     current = _clock()
     today = current.astimezone(ZONE).date()
     start = datetime.combine(today, time.min, ZONE).astimezone(timezone.utc)
-    names = {"home_help": "居家求助", "anniversary": "纪念日", "open_loop": "话题跟进",
+    names = {"news_brief": "每日简报", "home_help": "居家求助", "anniversary": "纪念日", "open_loop": "话题跟进",
              "relationship_gap": "近况问候", "life_share": "生活分享",
              "todo_plan": "待办规划", "todo_followup": "待办跟进"}
     with db.sessions() as s:

@@ -331,7 +331,7 @@ def _wiki(topic, space, hits, sentences):
     }
 
 
-def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
+def research(s, query, *, space="life", mode="auto", limit=5, shared=(), distinct_sources=False):
     """Return verbatim, numbered excerpts. All modes use only this space's live sources."""
     if (
         mode not in ("auto", "rag", "wiki", "sag2")
@@ -356,7 +356,7 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
     topic = _topic(question) if mode == "wiki" else question
     steps, candidates, rounds = [], [], []
     cross_check = mode == "sag2" and "交叉验证" in question
-    distinct = mode == "wiki" or cross_check
+    distinct = mode == "wiki" or cross_check or (distinct_sources and mode == "rag")
     # Only the calling service can grant access to individual external sources.
     scope = {"space": space}
     if shared:
@@ -457,6 +457,12 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
         if not matches:
             gaps.append(question if chain else target)
             continue
+        if mode == "rag":
+            matches, ambiguous = _specific_matches(matches, target)
+            if ambiguous:
+                gaps.append("资料中不同对象的答案不一致，请明确要查询的具体对象。")
+            elif not matches:
+                gaps.append(target)
         if distinct:
             seen = set()
             if selected:
@@ -471,11 +477,6 @@ def research(s, query, *, space="life", mode="auto", limit=5, shared=()):
             if cross_check and len(seen) < 2:
                 gaps.append(f"{target} 缺少第二份可对照的来源。")
         elif mode == "rag":
-            matches, ambiguous = _specific_matches(matches, target)
-            if ambiguous:
-                gaps.append("资料中不同对象的答案不一致，请明确要查询的具体对象。")
-            elif not matches:
-                gaps.append(target)
             selected.extend((hit, target) for hit in matches[:limit])
         else:
             # Prefer the strongest support for this particular facet over

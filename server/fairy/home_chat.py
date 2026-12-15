@@ -42,12 +42,19 @@ class SearchSources(dict):
         self.gaps = result["gaps"]
         self.ambiguous = result["ambiguous"]
         self.discovery = discovery
+        self.plan_id = None
+        self.is_plan = False
 
     def authorized(self, s):
         try:
             settings = check_enabled(s)
         except HTTPException:
             return False
+        if self.plan_id:
+            from .home_gaps import _visible
+
+            if not _visible(s, self.plan_id, self.space):
+                return False
         policy = home_spaces.policy(s, self.space)
         return (settings.revision == self.home_revision and policy["revision"] == self.space_revision
                 and policy["chat_search"])
@@ -62,7 +69,70 @@ class SearchSources(dict):
             })
 
 
-def _lookup(home, name, query):
+_PLAN = re.compile(r"(?:请|帮我)?调研(生活|工作|研究)?(?:空间)?知识库[ ：:，,]*(.*)", re.DOTALL)
+
+
+def _rerun(home, turn_id):
+    from .home_gaps import _visible
+
+    missing = "本话题没有可复用的调研，请确认原消息和空间授权仍然有效。"
+    with home.db.sessions() as s:
+        current = s.get(Record, turn_id)
+        sid = json.loads(current.payload).get("session_id") or "legacy"
+        plan = s.scalar(initiative._chat_turns(sid).where(
+            initiative.DATA["model_route"]["research_plan"].as_boolean().is_(True),
+            Record.created_at < current.created_at,
+        ).limit(1))
+        if not plan:
+            return missing, {}
+        request = _PLAN.fullmatch(json.loads(plan.payload)["text"].strip().rstrip("。！？?!"))
+        if not request or not _visible(s, plan.id, _SPACE_NAMES[request[1] or "生活"]):
+            return missing, {}
+        origin, version = plan.id, plan.revision
+    answer, refs = _lookup(home, request[1] or "生活", request[2], report=True)
+    if isinstance(refs, SearchSources):
+        refs.plan_id = origin
+        refs[origin] = version
+    return answer, refs
+
+
+def _report(s, name, query, revision, policy):
+    from . import home_compare, home_research
+
+    questions = list(dict.fromkeys(q.strip() for q in re.split(r"[；;\n]", query) if q.strip()))
+    if not 1 <= len(questions) <= 4 or any(len(q) > 120 or "知识库" in q for q in questions):
+        return "请指定一个知识库，用分号分隔，最多 4 个问题，每题不超过 120 字。", {}
+    lines, hits, versions = [f"【{name}空间】分题调研"], [], {}
+    for index, question in enumerate(questions, 1):
+        result = home_research.research(s, question, space=policy["space"], limit=3, distinct_sources=True)
+        lines.append(f"\n{index}. {question}")
+        if result["ambiguous"]:
+            lines.append(result["gaps"][0])
+            continue
+        if result["hits"]:
+            lines.append(result["answer"])
+            if result["mode"] == "rag":
+                topic = home_research._END.sub("", home_compare._normal(question).strip(" 。!?"))
+                checked = home_compare._live_hits(s, policy["space"], result["hits"])
+                comparisons = home_compare._compare(topic, checked)
+                if len(result["hits"]) == 1:
+                    lines.append("单一来源，尚缺独立佐证。")
+                for group in comparisons:
+                    status = "资料存在冲突，请核对原文" if group["status"] == "conflict" else "多份资料一致"
+                    lines.append(f'所引资料中，{group["subject"]}的{group["field"]} · {status}。')
+        for number, hit in enumerate(result["hits"], 1):
+            if versions.setdefault(hit["id"], hit["revision"]) != hit["revision"]:
+                return "调研期间资料已更新，请重新查询。", {}
+            lines.append(f'[{number}] 《{hit["title"]}》第 {hit["version"]} 版，{hit["location"]}')
+            hits.append(hit)
+        lines.extend("缺少证据 · " + gap for gap in result["gaps"])
+    # No unattended study from a composite query. Revalidate every cited version at commit.
+    refs = SearchSources(hits, revision, policy, query, {"gaps": [], "ambiguous": False}, None)
+    refs.is_plan = True
+    return "\n".join(lines), refs
+
+
+def _lookup(home, name, query, *, report=False):
     from .home_gaps import enabled_revision
     from .home_research import research
 
@@ -72,6 +142,8 @@ def _lookup(home, name, query):
         policy = home_spaces.policy(s, space)
         if not policy["chat_search"]:
             return f"{name}空间没有开放聊天查询。可在「空间设置」中允许检索和聊天查询。", {}
+        if report:
+            return _report(s, name, query, revision, policy)
         discovery = enabled_revision(s, space)
         result = research(s, query, space=space)
 
@@ -218,6 +290,7 @@ def answer(home, text, turn_id):
     if words in ("停止居家活动", "暂停居家活动", "Fairy，停止居家活动"):
         home.stop()
         return "已停止居家活动。已发出的操作不会自动撤销，重新启用需要在管理台确认。", {}
+    plan = _PLAN.fullmatch(words)
     query = _QUERY.fullmatch(words)
     skill = re.fullmatch(r"使用学到的技能[ ：:]+(\S{1,160})\s+(.{1,4000})", words, re.DOTALL)
     reuse = re.fullmatch(r"用已学方法处理[ ：:]+(.{1,4000})", words, re.DOTALL)
@@ -229,6 +302,12 @@ def answer(home, text, turn_id):
         "为什么选这个活动",
     )
     try:
+        if words in ("重新执行上次调研", "重做上次调研", "更新上次调研"):
+            return _rerun(home, turn_id)
+        if plan:
+            return _lookup(home, plan[1] or "生活", plan[2], report=True)
+        if re.match(r"^(?:请|帮我)?调研.{0,16}知识库", words):
+            return "请一次指定一个知识库，例如「调研工作知识库：项目预算；交付时间」。", {}
         if words in ("你最近心情怎么样", "你现在心情怎么样", "你心情怎么样", "你为什么有这种心情"):
             with home.db.sessions() as s:
                 _, life = _current_life(s)

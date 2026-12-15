@@ -635,6 +635,7 @@ class Service:
         growth_issue=None,
         growth_alias=None,
         failed_rule=None,
+        briefing=False,
     ):
         from . import growth, growth_chat
 
@@ -667,6 +668,8 @@ class Service:
                 from .home_chat import SearchSources
 
                 search = snapshot if isinstance(snapshot, SearchSources) else None
+                if search is not None and search.is_plan and not search.plan_id:
+                    metadata["research_plan"] = True
                 if search is not None and not search.authorized(s):
                     error = "context_snapshot_invalidated"
                     text = None
@@ -693,6 +696,12 @@ class Service:
             eligible = (data.get("owner_chat") and not data.get("call_only") and not data.get("hidden_roles")
                         and data.get("media_type", "text") in ("text", "audio"))
             rule = None
+            if briefing and not error:
+                from . import briefings
+
+                if not eligible or data.get("media_type", "text") != "text" or data.get("media_ref"):
+                    fail(403, "owner_chat_required")
+                text = briefings.handle(self.db, s, r, data["text"].strip().rstrip("。！!"), metadata)
             if growth_alias and not error:
                 if not eligible:
                     fail(403, "owner_chat_required")

@@ -1,5 +1,7 @@
 # Fairy · fariy-new
 
+[V15 简报与分题调研](docs/implementation/Fairy-V15-简报与分题调研.md) 包含每日订阅、调研复用、本地日线统计和模型选型的聊天示例与使用条件。
+
 [自主成长与知识空间](docs/implementation/Fairy自主成长与知识空间.md) · [Fairy 的家与换机指南](docs/implementation/Fairy的家与换机指南.md) · [本地音视频读取](docs/implementation/本地音视频读取.md)。打开网页管理台的「本机授权 → Fairy 的家」，可授权后端 Mac 自主安排日常、管理个人资料、查看求助和停止活动。
 
 手机与星图：[iPhone 对话与识海星图](docs/implementation/Fairy-iPhone与识海星图-2026-12-02.md)。iPhone 采用深蓝角色对话首页。识海星图属于网页管理后台，在「心智识海」中可切换星图与四层工作台。

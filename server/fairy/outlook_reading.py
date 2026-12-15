@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-from . import growth, home, home_explore, home_spaces, home_study, outlook, world_news
+from . import briefings, growth, home, home_explore, home_spaces, home_study, outlook, world_news
 from .store import Record, view
 
 
@@ -71,12 +71,14 @@ def _key(item):
     return hashlib.sha256(title.encode()).hexdigest()[:24]
 
 
-def _pick(rows, current, hosts, focus, seen):
+def _pick(rows, current, hosts, focus, seen, preferred=None):
     candidates = [a for a in rows if world_news.valid(a, current, hosts)]
     chosen, topics, publishers = [], set(), set()
     while candidates and len(chosen) < 6:
         section = "world" if len(chosen) % 2 else "domestic"
-        item = min(candidates, key=lambda a: (a["section"] != section, _key(a) in seen,
+        item = min(candidates, key=lambda a: (
+                   bool(preferred and not chosen and not briefings.relevant(a, preferred)),
+                   a["section"] != section, _key(a) in seen,
                    a["topic"] in topics, a["topic"] != focus, a["source"] in publishers))
         chosen.append(item)
         topics.add(item["topic"])
@@ -118,6 +120,7 @@ def read_due(db, current=None):
             return
         active = outlook._active(s, home.preferences(s)[0], start)
         focus = active["focus"] if active else ""
+        preferred = briefings.preferred_topic(s, data)
         cutoff = (today - timedelta(days=outlook._DAYS - 1)).isoformat()
         editions = [e for e in data.get("editions", []) if e["day"] >= cutoff]
         seen = {k for e in editions for k in e["keys"]}
@@ -136,7 +139,7 @@ def read_due(db, current=None):
             return valid(s, s.get(Record, rid), outlook._data(outlook._row(s)), clock())
 
     hosts = grant[0]
-    items = _pick(world_news.collect(start, hosts, check), start, hosts, focus, seen)
+    items = _pick(world_news.collect(start, hosts, check), start, hosts, focus, seen, preferred)
     leads = {}
     for item in items[:2]:
         if not check():

@@ -413,7 +413,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     autonomy = AutonomyService(db)
     evolution = EvolutionService(db)
     from .home import HomeService
-    from . import home_chat, outlook
+    from . import briefings, home_chat, market_history, outlook
     home = HomeService(db, semantic=semantic)
     db.sync_home_views = lambda: home.storage.sync(db)
     voice = VoiceService()
@@ -598,6 +598,19 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     response = service.finish_turn(r["id"], card_feedback=reply)
                     if response is not None:
                         return response
+                if media_type == "text" and not metadata.get("media_ref"):
+                    words = text.strip().rstrip("。！!")
+                    if words in ("本机能跑什么模型", "本机能跑哪些模型", "本地模型选型"):
+                        from .model_fit import recommend
+
+                        return service.finish_turn(r["id"], text=await asyncio.to_thread(recommend),
+                                                   metadata={"provider": "home", "cloud_used": False})
+                    if stats := market_history.answer(text):
+                        return service.finish_turn(r["id"], text=stats,
+                                                   metadata={"provider": "home", "cloud_used": False})
+                    if briefings.matches(words):
+                        return service.finish_turn(r["id"], briefing=True,
+                                                   metadata={"provider": "home", "cloud_used": False})
                 reminder_text = personal_todo(reminder_text) or reminder_text
                 tasks = todo_intent.answer_if_requested(service, r, reminder_text, timezone_name)
                 if tasks is not None:
