@@ -14,6 +14,112 @@ from tests.test_todo_groups import cards
 PLAN = "明天下午三点，在研发中心有个培训。然后明天11点之前我要完成项目的流程配置，记得提醒我"
 
 
+def test_departure_followup_keeps_time_and_creates_once(owner_app, monkeypatch):
+    app, client = owner_app
+    plan = send(client, "明天八点半我要出发去科技园")
+    assert plan["model_route"]["provider"] == "reminders"
+    assert plan["reminder"]["state"] == "pending"
+    assert not cards(client)
+    tomorrow = datetime.fromisoformat(plan["created_at"]).astimezone(ZoneInfo("Asia/Shanghai")).date() + timedelta(days=1)
+    prompt = send(client, "你不应该帮我建个提醒吗")
+    assert prompt["model_route"]["provider"] == "reminders"
+    assert all(x in prompt["reply"] for x in ("出发去科技园", "08:30", "20:30", "还没"))
+    assert prompt["reminder"]["options"] == [f"{tomorrow} 08:30", f"{tomorrow} 20:30"]
+    assert not cards(client) and receipt(client, prompt) == "no_receipt"
+    assert history(client)[1]["reminder_state"] == "resolved"
+    chosen = send(client, "早上", "departure")
+    assert send(client, "早上", "departure")["id"] == chosen["id"]
+    assert receipt(client, chosen) == "reminder_created"
+    item, = cards(client)
+    assert item["title"] == "出发去科技园" and item["remind_at"] == f"{tomorrow}T08:30:00+08:00"
+    assert dispatch_at(app, monkeypatch, datetime.fromisoformat(item["remind_at"])) == [item["id"]]
+    assert dispatch_at(app, monkeypatch, datetime.fromisoformat(item["remind_at"])) == []
+
+
+def test_precise_plan_is_only_a_proposal_until_confirmed(owner_app):
+    _, client = owner_app
+    draft = send(client, "我明天上午八点半要出发去公司。")
+    assert "08:30" in draft["reply"] and "确认" in draft["reply"] and not cards(client)
+    assert receipt(client, send(client, "确认")) == "reminder_created"
+    followup = send(client, "你不应该帮我建个提醒吗？")
+    assert "08:30" in followup["reply"] and len(cards(client)) == 1
+
+
+def test_repeated_followup_needs_time_choice_not_just_yes(owner_app):
+    _, client = owner_app
+    send(client, "明天八点半，我要去公司")
+    send(client, "你不应该帮我建个提醒吗？")
+    choice = send(client, "确认")
+    assert not cards(client)
+    when = choice["reminder"]["options"][1]
+    answer = send(client, when)
+    assert receipt(client, answer) == "reminder_created"
+    item, = cards(client)
+    assert item["remind_at"] == when.replace(" ", "T") + ":00+08:00"
+
+
+def test_direct_confirmation_of_precise_plan(owner_app):
+    _, client = owner_app
+    send(client, "明天08:30我要出发去公司")
+    assert "还没" in send(client, "你不应该帮我建个提醒吗？")["reply"]
+    assert not cards(client)
+    assert receipt(client, send(client, "帮我建个提醒")) == "reminder_created"
+    assert len(cards(client)) == 1
+
+
+def test_followup_preserves_explicit_reminder_and_can_be_declined(owner_app):
+    _, client = owner_app
+    initial = send(client, "明天八点半提醒我开会")
+    retry = send(client, "你不应该帮我建个提醒吗")
+    assert "开会" in retry["reply"] and retry["reminder"]["options"] == initial["reminder"]["options"]
+    assert send(client, "不用")["reminder"]["state"] == "cancelled"
+    send(client, "早上")
+    assert not cards(client)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_expired_choices_are_removed_on_followup(owner_app, index):
+    app, client = owner_app
+    first = send(client, "明天八点半我要去公司")
+    options = first["reminder"]["options"]
+    service = app.state.service
+    turn = service.start_turn("帮我建个提醒", "later", owner_chat=True)
+    at = datetime.fromisoformat(options[index]).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    turn["created_at"] = at.astimezone(ZoneInfo("UTC")).isoformat()
+    with app.state.db.tx() as session:
+        session.get(Record, turn["id"]).created_at = turn["created_at"]
+    retry = answer_if_requested(service, turn, turn["text"], "Asia/Shanghai")
+    assert retry["reminder"].get("options", []) == options[index + 1:]
+    assert "08:30" not in retry["reply"] and not cards(client)
+    if index:
+        assert "已过" in retry["reply"] and retry["reminder"]["state"] == "cancelled"
+
+
+def test_followup_does_not_cross_topics_or_revive_cancelled_plan(owner_app):
+    _, client = owner_app
+    topic = client.post("/v2/sessions", json={}).json()["session_id"]
+    send(client, "明天八点半我要去公司")
+    other = send(client, "你不应该帮我建个提醒吗", sid=topic)
+    assert "提醒" in other["reply"] and "公司" not in other["reply"]
+    assert send(client, "不用了")["reminder"]["state"] == "cancelled"
+    followup = send(client, "帮我建个提醒")
+    assert "公司" not in followup["reply"]
+    send(client, "上午")
+    assert not cards(client)
+
+
+@pytest.mark.parametrize("words", [
+    "他说，明天八点半我要出发去公司", "我明天八点半要不要出发去公司？",
+    "明天八点半我要出发去公司，不要提醒我", "明天八点半我要出发去公司还是去家里",
+    "明天上午八点我要你帮我翻译这句话", "明天八点半我要去公司然后九点开会",
+])
+def test_narrative_is_not_an_authorization(owner_app, words):
+    _, client = owner_app
+    assert not send(client, words).get("reminder")
+    send(client, "确认")
+    assert not cards(client)
+
+
 def test_spoken_style_deadline_proposal_confirm_then_deliver_in_order(owner_app, monkeypatch):
     app, client = owner_app
     draft = send(client, PLAN, "draft")
@@ -111,7 +217,7 @@ def test_no_implicit_actions(owner_app, words):
 
 def test_ability_to_send_a_scheduled_chat_message_is_grounded(owner_app):
     _, client = owner_app
-    for question in ("你不能主动发消息提醒我吗？", "你能到点提醒我吗？", "你可以主动提醒我吗？"):
+    for question in ("你不能主动发消息提醒我吗？", "你能到点提醒我吗？", "你可以主动提醒我吗？", "你能帮我建个提醒吗？"):
         result = send(client, question)
         assert result.get("model_route", {}).get("provider") == "capabilities"
         assert "定时提醒" in result["reply"] and "聊天" in result["reply"]

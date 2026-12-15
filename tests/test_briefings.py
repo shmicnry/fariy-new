@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from fairy import initiative, outlook, world_news
+from fairy import briefings, initiative, outlook, world_news
 from fairy.store import Record
 from tests.test_chat_todos import send
 from tests.test_home import setup
@@ -15,9 +15,9 @@ from tests.test_outlook import article, diary, switch
 SUBSCRIBE = "每天12:00给我发科技简报"
 
 
-def load_news(diary, monkeypatch):
+def load_news(diary, monkeypatch, *, utc_hour=4):
     db, client, clock = diary
-    clock[0] = datetime.now(UTC).replace(hour=4, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    clock[0] = datetime.now(UTC).replace(hour=utc_hour, minute=0, second=0, microsecond=0) + timedelta(days=1)
     switch(client)
     rows = [article(clock[0]), article(clock[0], "world", "国际科技合作会议召开")]
     monkeypatch.setattr(world_news, "collect", lambda *args: rows)
@@ -37,15 +37,20 @@ def test_brief_filters_and_expires(diary, monkeypatch):
     assert "暂无" in ask(c, "新闻简报")["reply"]
 
 
-def test_subscription_is_explicit_and_uses_contact_limits(diary, monkeypatch):
+@pytest.mark.parametrize("request_text,utc_hour,expected", [
+    (SUBSCRIBE, 4, "12:00 的科技简报"),
+    ("以后每天9点给我发新闻简报", 1, "09:00 的新闻简报"),
+])
+def test_subscription_is_explicit_and_uses_contact_limits(diary, monkeypatch, request_text, utc_hour, expected):
     db, c, clock = diary
-    assert "未开启" in ask(c, SUBSCRIBE)["reply"]
-    rows = load_news(diary, monkeypatch)
-    assert "未开启" in ask(c, SUBSCRIBE)["reply"]
+    assert "未开启" in ask(c, request_text)["reply"]
+    rows = load_news(diary, monkeypatch, utc_hour=utc_hour)
+    assert "未开启" in ask(c, request_text)["reply"]
     initiative.set_preferences(db, enabled=True)
     assert "未设置" in ask(c, "每天25:00给我发科技简报")["reply"]
-    sub = ask(c, SUBSCRIBE)
-    assert "12:00" in sub["reply"] and "取消" in sub["reply"]
+    sub = ask(c, request_text)
+    assert expected in sub["reply"] and "取消" in sub["reply"]
+    assert expected in ask(c, "查看每日简报")["reply"]
     assert not c.get("/v2/cards").json()
     assert not initiative.publish_due(db, clock[0] - timedelta(minutes=1))
     initiative.set_preferences(db, daily_limit=0)
@@ -64,6 +69,41 @@ def test_subscription_is_explicit_and_uses_contact_limits(diary, monkeypatch):
     with db.sessions() as s:
         assert not initiative.deliverable(s, rid, now=clock[0])
     assert "未设置" in ask(c, "查看每日简报")["reply"]
+
+
+def test_daily_brief_conversational_time_and_rejected_changes(diary):
+    db, c, _ = diary
+    switch(c)
+    initiative.set_preferences(db, enabled=True)
+    for words, expected in [
+        ("以后，每天早上九点半给我发一份科技简报。", "09:30 的科技简报"),
+        ("请从现在起每天上午 9:15 发给我新闻简报", "09:15 的新闻简报"),
+        ("今后每天下午三点给我推送财经简报", "15:00 的财经简报"),
+    ]:
+        assert expected in ask(c, words)["reply"]
+        assert expected in ask(c, "查看每日简报")["reply"]
+    for words in ("以后每天早上给我发新闻简报", "以后每天9点左右给我发新闻简报", "以后每天9:60给我发新闻简报",
+                  "以后每天中午七点给我发新闻简报", "每天上午13:20给我发新闻简报"):
+        assert "未设置" in ask(c, words)["reply"]
+    assert "15:00 的财经简报" in ask(c, "查看每日简报")["reply"]
+
+
+def test_only_direct_requests_can_subscribe():
+    assert briefings._daily("每天上午13:20给我发新闻简报", stored=True) == (800, "新闻")
+    for words in ("以后每天9点不要给我发新闻简报", "能否以后每天9点给我发新闻简报？",
+                  "以后每天9点给我发新闻简报可以吗", "翻译「以后每天9点给我发新闻简报」", "他说以后每天9点给我发新闻简报"):
+        assert not briefings._daily(words)
+
+
+def test_daily_brief_question_explains_the_feature_without_subscribing(diary):
+    db, client, _ = diary
+    switch(client)
+    initiative.set_preferences(db, enabled=True)
+    for words in ("你支持每日简报吗？", "你能每天9点给我发新闻简报吗？", "以后每天9点给我发新闻简报可以吗"):
+        turn = send(client, words)
+        assert "北京时间" in turn["reply"] and "未设置" in turn["reply"]
+        assert not turn["model_route"].get("daily_brief")
+        assert "未设置" in ask(client, "查看每日简报")["reply"]
 
 
 @pytest.mark.parametrize("action", ["hide", "disable", "quiet", "stale"])

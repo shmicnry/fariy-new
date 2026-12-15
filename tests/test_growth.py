@@ -282,6 +282,12 @@ def test_unverified_fallback_cannot_promise_or_deny_owner_capability(reply):
     assert issue == "missing_receipt" and "还没" in text
 
 
+def test_no_false_denial_for_a_colloquial_reminder_request():
+    from fairy import growth_chat
+    text, issue = growth_chat.guard("你不应该帮我建个提醒吗", "我没有设提醒的能力")
+    assert issue == "missing_receipt" and "还没" in text
+
+
 def test_card_mismatch_disables_live_rule_in_a_new_transaction(owner_app, monkeypatch):
     app, client = owner_app
     mode(client, "auto")

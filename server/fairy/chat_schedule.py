@@ -1,11 +1,12 @@
-"""Explicit owner requests with a final “提醒我” or multiple timed clauses."""
+"""Owner reminder proposals, confirmations and multi-clause schedules."""
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
+from .card_intent import personal_plan
 from .chat_reminders import (
     CANCEL, DAY, PERIOD, POLITE, REFERENCE, RELATIVE, WHEN,
-    expand_day, finish_chat_reminder, local_zone, number, previous_turn, resolve_time,
+    clarification_options, expand_day, finish_chat_reminder, local_zone, number, previous_turn, resolve_time,
 )
 
 _ROUTE = {"provider": "reminders", "cloud_used": False}
@@ -21,6 +22,57 @@ _UNSAFE = re.compile(
 _APPROVE = {"确认", "好", "好的", "可以", "就按这个时间", "按这个时间", "确认设置"}
 _DECLINE = CANCEL | {"不", "不用", "不要", "先不设", "不确认"}
 _SEPARATORS = " ,、;。!\n"
+_FOLLOWUP = re.compile(
+    r"(?:你(?:不应该|不该|是不是应该|怎么没|为什么没|不是应该)|(?:请|麻烦你?)?)"
+    r"(?:给我|帮我)(?:建|创建|加|添加|设|设置)(?:一?[个条])?(?:定时)?提醒(?:吗|么|呢|吧|呀)?[?]?"
+)
+
+
+def _offer(service, turn, plan, timezone_name):
+    title, clock = plan
+    zone = local_zone(timezone_name)
+    if not zone:
+        return _ask(service, turn, "请检查设备时区。")
+    now = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
+    due, error = resolve_time(clock[0], now)
+    if due:
+        draft = dict(state="pending", subtype="schedule", target="reminder", inferred=True,
+                     schedule=[[title, due.isoformat()]], timezone=zone.key)
+        reply = f"要我在 {due:%m月%d日 %H:%M} 提醒你「{title}」吗？还没设置，回复「确认」即可。"
+    else:
+        options = clarification_options(clock[0], now)
+        if not options:
+            return _ask(service, turn, error)
+        draft = dict(state="pending", subtype="reminder", timezone=zone.key, title=title, options=options,
+                     expression=_anchored(clock, options))
+        reply = _choices(title, options)
+    return service.finish_turn(turn["id"], text=reply, reminder=draft, metadata=_ROUTE)
+
+
+def _anchored(clock, options):
+    # Keep the proposed calendar date even if the owner answers after midnight.
+    day = options[0].split()[0]
+    if all(option.startswith(day) for option in options):
+        return day + " " + clock[0][clock.start("h"):]
+    return clock[0]
+
+
+def _choices(title, options):
+    if len(options) == 1:
+        return f"要我在 {options[0]} 提醒你「{title}」吗？还没设置，选中时间即可创建。"
+    day, first = options[0].split()
+    second = options[1].removeprefix(day + " ")
+    return f"「{title}」想让我在 {day} 的 {first} 还是 {second} 提醒你？还没设置，选好时间就能创建。"
+
+
+def _without_proposal(service, turn, draft):
+    if (draft.get("state") in ("created", "rescheduled") and draft.get("card_id")
+            and draft.get("remind_at") and draft.get("title")):
+        when = datetime.fromisoformat(draft["remind_at"])
+        return service.finish_turn(turn["id"], metadata=_ROUTE,
+                                   text=f"上一条回执是 {when:%m月%d日 %H:%M} 提醒你「{draft['title']}」。这次没有重复创建。")
+    return service.finish_turn(turn["id"], metadata=_ROUTE,
+                               text="我能设置提醒。请告诉我具体时间和事项，比如「明早八点半提醒我出发」。")
 
 
 def _ask(service, turn, reason):
@@ -39,14 +91,32 @@ def _continue(service, turn, phrase):
     # A reply to a just-delivered card must not confirm an older proposal.
     prior = previous_turn(service, turn, skip_deliveries=False)
     draft = (prior or {}).get("reminder") or {}
-    if draft.get("state") != "pending" or draft.get("subtype") != "schedule":
-        return None
-    tasks = draft["schedule"]
-    expired = any(datetime.fromisoformat(stamp) <= datetime.fromisoformat(turn["created_at"]) for _, stamp in tasks)
-    if phrase in _DECLINE or expired:
-        reply = "有一项的提醒时间已过，整组都还没设置。请重新告诉我时间。" if expired else "好，这次不设置提醒。"
-        return service.finish_turn(turn["id"], text=reply, reminder={"state": "cancelled"},
+    followup = phrase not in _APPROVE | _DECLINE
+    schedule = draft.get("subtype") == "schedule"
+    choices = draft.get("subtype") == "reminder" and draft.get("options")
+    if draft.get("state") != "pending" or not (schedule or choices):
+        return _without_proposal(service, turn, draft) if followup else None
+
+    def finish(text, reminder):
+        return service.finish_turn(turn["id"], text=text, reminder=reminder,
                                    reminder_draft_id=prior["id"], metadata=_ROUTE)
+
+    if phrase in _DECLINE:
+        return finish("好，这次不设置提醒。", {"state": "cancelled"})
+    now = datetime.fromisoformat(turn["created_at"])
+    if choices:
+        local = now.astimezone(local_zone(draft["timezone"])).strftime("%Y-%m-%d %H:%M")
+        options = [stamp for stamp in choices if stamp > local]
+        if not options:
+            return finish("提醒时间已过，还没设置。请重新告诉我时间。", {"state": "cancelled"})
+        expression = _anchored(WHEN.fullmatch(draft["expression"]), options)
+        return finish(_choices(draft["title"], options), {**draft, "options": options, "expression": expression})
+    tasks = draft["schedule"]
+    if any(datetime.fromisoformat(stamp) <= now for _, stamp in tasks):
+        return finish("有一项的提醒时间已过，整组都还没设置。请重新告诉我时间。", {"state": "cancelled"})
+    # A question cannot confirm a proposal, nor can a singular request approve a batch.
+    if followup and (not draft.get("inferred") or phrase.startswith("你") or phrase.endswith(("吗", "么", "呢", "?"))):
+        return finish(prior["reply"], draft)
     if draft.get("target") == "reminder" and len(tasks) == 1:
         title, stamp = tasks[0]
         return service.finish_turn(
@@ -70,8 +140,10 @@ def _clause(chunk):
 def answer_if_requested(service, turn, text, timezone_name):
     """Only a direct request can turn a narrative into a schedule."""
     words = unicodedata.normalize("NFKC", text).strip().rstrip("。!").strip()
-    if words in _APPROVE | _DECLINE:
+    if words in _APPROVE | _DECLINE or _FOLLOWUP.fullmatch(words):
         return _continue(service, turn, words)
+    if plan := personal_plan(words):
+        return _offer(service, turn, plan, timezone_name)
     if "提醒我" not in words or "待办" in words:
         return None
     end = _END.search(words)
