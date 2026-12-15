@@ -220,8 +220,8 @@ def test_system_voice_reads_supplied_words_as_text(monkeypatch):
     assert VoiceService().speak("-10 度") == wav()
 
 
-@pytest.mark.parametrize("recorded", [False, True])
-def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, monkeypatch, recorded):
+@pytest.mark.parametrize("recorded,tts_ready", [(False, True), (True, True), (True, False)])
+def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, monkeypatch, recorded, tts_ready):
     import json
     import httpx
 
@@ -239,6 +239,8 @@ def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, mo
         })}})
     app = create_app(postgres_url(), token="test", transport=httpx.MockTransport(local_model))
     spoken = []
+    # The mock synthesizer's availability must not depend on the host's /usr/bin/say.
+    monkeypatch.setattr(app.state.voice, "status", lambda: {"local_tts": tts_ready, "local_asr": False})
     def speak(text):
         spoken.append(text)
         return wav()
@@ -251,8 +253,14 @@ def test_requested_spoken_answer_runs_normal_local_chat_and_replays(tmp_path, mo
     retry = c.post("/v2/turns", json=payload).json()
     assert first["id"] == retry["id"]
     assert first["reply"] == answer
-    assert spoken == [answer] and len(requests) == 1
+    assert len(requests) == 1
     assert "做个自我介绍" in requests[0]
+    if not tts_ready:
+        assert not spoken and "reply_media_ref" not in retry["model_route"]
+        history = c.get("/v2/sessions/legacy/messages").json()
+        assert [(m["type"], m["content"]) for m in history] == [("audio", payload["text"]), ("text", answer)]
+        return
+    assert spoken == [answer]
     assert c.get("/v2/files/content", params={"path": first["model_route"]["reply_media_ref"]}).content == wav()
     assert retry["model_route"]["reply_media_ref"] == first["model_route"]["reply_media_ref"]
     history = c.get("/v2/sessions/legacy/messages").json()
