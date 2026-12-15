@@ -1,5 +1,7 @@
 # Fairy · fariy-new
 
+[V16 自主卡片](docs/implementation/Fairy-V16-自主卡片.md) 支持在 Web 和 iOS 聊天中自动排版、保留样式和撤销调整。可以直接发送「科技简报」，也可以发送「做一张卡片：周末出行」并换行写清单。
+
 [V15 简报与分题调研](docs/implementation/Fairy-V15-简报与分题调研.md) 包含每日订阅、调研复用、本地日线统计和模型选型的聊天示例与使用条件。
 
 [自主成长与知识空间](docs/implementation/Fairy自主成长与知识空间.md) · [Fairy 的家与换机指南](docs/implementation/Fairy的家与换机指南.md) · [本地音视频读取](docs/implementation/本地音视频读取.md)。打开网页管理台的「本机授权 → Fairy 的家」，可授权后端 Mac 自主安排日常、管理个人资料、查看求助和停止活动。

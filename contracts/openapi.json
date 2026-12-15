@@ -3961,6 +3961,76 @@
         }
       }
     },
+    "/dynamic-cards/{turn_id}/feedback": {
+      "post": {
+        "summary": "Dynamic Card Feedback",
+        "operationId": "dynamic_card_feedback_dynamic_cards__turn_id__feedback_post",
+        "parameters": [
+          {
+            "name": "turn_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Turn Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DynamicCardFeedback"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardStyleReceipt"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/cards": {
       "post": {
         "summary": "Card",
@@ -13070,6 +13140,25 @@
         ],
         "title": "CardResponse"
       },
+      "CardStyleReceipt": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "message",
+          "revision"
+        ],
+        "title": "CardStyleReceipt"
+      },
       "CardTemplate": {
         "properties": {
           "title": {
@@ -13858,6 +13947,18 @@
             ],
             "title": "Card Reminder"
           },
+          "dynamic_card": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dynamic Card"
+          },
           "wake_reminder": {
             "anyOf": [
               {
@@ -14269,6 +14370,34 @@
           "reason"
         ],
         "title": "DraftReject"
+      },
+      "DynamicCardFeedback": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "save",
+              "compact",
+              "expanded",
+              "auto",
+              "undo",
+              "optimize"
+            ],
+            "title": "Action"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "action",
+          "revision"
+        ],
+        "title": "DynamicCardFeedback"
       },
       "Enable": {
         "properties": {

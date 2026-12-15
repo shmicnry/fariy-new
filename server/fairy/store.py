@@ -77,6 +77,9 @@ def view(r):
     if r.kind == "turn":
         hidden = result.get("hidden_roles", [])
         route = result.get("model_route") or {}
+        if hidden and not (hidden == ["user"] and route.get("provider") == "initiative"
+                           and route.get("trigger") == "news_brief"):
+            result.pop("dynamic_card", None)
         delivery = route.get("provider") == "reminder_due" or (
             route.get("provider") == "initiative" and route.get("trigger") == "todo_followup"
         )

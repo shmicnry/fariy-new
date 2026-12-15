@@ -204,7 +204,7 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
     if (data.get("owner_chat") is not True or data.get("hidden_roles") or _private(data)
             or data.get("media_type", "text") not in (("text", "audio") if allow_audio or todo else ("text",))
             or data.get("practice") or provider == "initiative" or (provider == "home" and not brief)
-            or (not todo and (receipt or provider in ("cards", "reminders")))
+            or (not todo and (receipt or provider in ("cards", "reminders", "card_layout", "card_style")))
             or not safe_topic_query(words, limit)):
         return None
     sid = data.get("session_id") or "legacy"
@@ -311,7 +311,8 @@ def _owner_turns(sid=None):
 
 def _chat_turns(sid=None):
     # Mobile calls carry ASR text in ordinary turn records, but no transcript in chat.
-    return _owner_turns(sid).where(DATA["call_only"].astext.is_distinct_from("true"))
+    return _owner_turns(sid).where(DATA["call_only"].astext.is_distinct_from("true"),
+                                   DATA["model_route"]["provider"].astext.is_distinct_from("card_style"))
 
 
 def _occupied(s, current):
@@ -860,6 +861,10 @@ def publish_due(db, now=None, voice=None):
                        hidden_roles=["user"], routing="local_only", generation=1,
                        source_ids=source_ids, model_route=route, finished_at=current.isoformat())
         ledger = {"key": item["key"]}
+        if item["trigger"] == "news_brief":
+            from . import dynamic_cards
+
+            dynamic_cards.attach(s, payload)
         if "todo_revisions" in item:
             payload["todo_revisions"] = item["todo_revisions"]
             if "reminder" in item:

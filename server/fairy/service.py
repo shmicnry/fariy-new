@@ -379,7 +379,8 @@ class Service:
                     if turn is recent[0]:
                         latest_contact = True  # A hint only. Revalidate before reading the message.
                     continue
-                if (d.get("reminder") or route.get("provider") in ("iphone_location", "home", "douyin", "cards", "reminders")
+                if (d.get("reminder") or route.get("provider") in (
+                        "iphone_location", "home", "douyin", "cards", "reminders", "card_layout", "card_style")
                         or route.get("contact_status")):
                     continue  # Private receipts and quotations never enter future model prompts.
                 origin = route.get("attachment_source_turn_id")
@@ -636,8 +637,10 @@ class Service:
         growth_alias=None,
         failed_rule=None,
         briefing=False,
+        card_style=None,
+        presentation=None,
     ):
-        from . import growth, growth_chat
+        from . import dynamic_cards, growth, growth_chat
 
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
@@ -696,6 +699,11 @@ class Service:
             eligible = (data.get("owner_chat") and not data.get("call_only") and not data.get("hidden_roles")
                         and data.get("media_type", "text") in ("text", "audio"))
             rule = None
+            if card_style and not error:
+                if not eligible or data.get("media_type", "text") != "text" or data.get("media_ref"):
+                    fail(403, "owner_chat_required")
+                text = dynamic_cards.adjust_recent(self.db, s, data, card_style)
+                metadata = {"provider": "card_style", "cloud_used": False}
             if briefing and not error:
                 from . import briefings
 
@@ -765,10 +773,17 @@ class Service:
                 data["memory_proposal_ids"] = self._commit_memory_proposals(
                     s, r, proposals or []
                 )
-                text = self.ground_memory_reply(
+                grounded = self.ground_memory_reply(
                     text, data["memory_proposal_ids"], data.get("text", "")
                 )
+                if (grounded != text and (metadata or {}).get("provider") == "card_layout"
+                        and text == dynamic_cards.literal(data["text"])):
+                    # Attribute pasted status claims to the owner rather than producing a false receipt.
+                    grounded = "你提供的原文\n\n" + text
+                text = grounded
                 data["reply"] = text
+                if eligible and not (reminder or todo_batch or practice or study_topic or growth_issue):
+                    dynamic_cards.attach(s, data, presentation)
                 data["memory_receipt"] = {
                     "status": (
                         "pending_review"
@@ -826,6 +841,9 @@ class Service:
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
             data = json.loads(r.payload)
+            if r.status != "pending":
+                # A late cancellation must not recover the contents of a deleted topic.
+                self.active_topic(s, data.get("session_id") or "legacy")
             if r.status == "pending":
                 r.status = "interrupted"
                 data["generation"] += 1

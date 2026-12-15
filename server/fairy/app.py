@@ -43,7 +43,7 @@ from .assessments import (
 from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
-from . import chat_cards, chat_douyin, chat_reminder_list, chat_schedule, todo_groups, todo_intent, todo_review
+from . import chat_cards, chat_douyin, chat_reminder_list, chat_schedule, dynamic_cards, todo_groups, todo_intent, todo_review
 from .card_intent import personal_todo
 from .card_feedback import feedback
 from .chat_reminders import finish_chat_reminder, reminder_input, unparsed_wake_request
@@ -205,6 +205,16 @@ class PracticeGrade(Strict):
     revision: int = Field(ge=1)
     score: int = Field(ge=0, le=5, strict=True)
     feedback: str = Field(min_length=1, max_length=2000)
+
+
+class DynamicCardFeedback(Strict):
+    action: Literal["save", "compact", "expanded", "auto", "undo", "optimize"]
+    revision: int = Field(ge=0, strict=True)
+
+
+class CardStyleReceipt(Strict):
+    message: str
+    revision: int
 
 
 class Card(Text):
@@ -590,6 +600,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                                            metadata={"provider": "reflex", "cloud_used": False})
             reminder_text = reminder_input(text, spoken=media_type == "audio") if conversational and owner_chat else text
             if conversational and owner_chat and not metadata.get("call_only"):
+                if media_type == "text" and not metadata.get("media_ref"):
+                    if content := dynamic_cards.literal(text):
+                        return service.finish_turn(r["id"], text=content,
+                                                   metadata={"provider": "card_layout", "cloud_used": False})
+                    if action := dynamic_cards.command(text.strip().rstrip("。！!")):
+                        return service.finish_turn(r["id"], card_style=action)
                 # Literal note contents may themselves contain links or other commands.
                 saved = chat_cards.answer_if_requested(service, {**r, "text": reminder_text}, timezone_name)
                 if saved is not None:
@@ -784,6 +800,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 routing = "local_only"
             if owner_chat and conversational and not metadata.get("call_only") and not attachment and not requested:
                 context["choose_reply_mode"] = True
+                if media_type == "text" and not chat_voice.voice_answer_question(r["text"]):
+                    context["choose_card"] = True
             # Do not stream a tentative promise before checking a scheduling receipt.
             if owner_chat and conversational and growth_chat.needs_receipt(text):
                 preview = None
@@ -812,6 +830,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             snapshot=snapshot,
             metadata={**result.route, **attachment_route},
             proposals=result.proposals,
+            presentation=getattr(result, "presentation", None),
             cognition=decision,
             focus=focus,
         )
@@ -1480,6 +1499,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     @api.get("/skills")
     def skills():
         return service.list("acquired_skill")
+
+    @api.post("/dynamic-cards/{turn_id}/feedback", dependencies=[Depends(file_owner)])
+    def dynamic_card_feedback(turn_id: str, body: DynamicCardFeedback, k=Depends(key)) -> CardStyleReceipt:
+        return dynamic_cards.feedback(service, turn_id, body.action, body.revision, k)
 
     @api.post("/cards", dependencies=[Depends(file_owner)])
     def card(body: Card, k=Depends(key)):

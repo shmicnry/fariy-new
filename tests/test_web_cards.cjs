@@ -248,3 +248,122 @@ test('checklist refreshes all visible instances in place on cross-device and gro
     await chat.refresh();
     assert.deepEqual(scroll.children.slice(1,3).map(progress), [1,1]);
 });
+
+const briefing = {
+    version:1, family:'briefing', revision:3, title:'今日简报', style:'standard',
+    blocks:[{kind:'text',text:'今天有两件事。'}, {kind:'details',title:'附注',text:'来源见原文。'}],
+    actions:['copy','speak','share','favorite','feedback'],
+};
+const articleURL = 'https://www.chinanews.com.cn/gn/2026/12-15/12345678.shtml';
+const nodes = node => [node,...(node.children || []).flatMap(nodes)];
+
+test('dynamic cards validate every block and only allow canonical official article links', async () => {
+    const {validDynamicCard} = await import('../apps/web/dynamic-card.js');
+    const article = {kind:'article',title:'标题',text:'来源 · 12月15日',url:articleURL};
+    const blocks = [
+        ...briefing.blocks, article,
+        {...article,url:'https://news.cctv.com/2026/12/15/ARTI12345678901234567890261215.shtml'},
+        {kind:'heading',text:'今日要点'}, {kind:'quote',text:'引文'},
+        {kind:'list',items:['一','二']}, {kind:'timeline',items:['09:00 准备']},
+        {kind:'metrics',rows:[['项目','2 个']]}, {kind:'table',rows:[['事项','状态'],['作业','开始']]},
+        {kind:'progress',values:[0]}, {kind:'trend',values:[-1,2,2],text:'净变化'},
+    ];
+    for (const style of ['standard','compact','expanded']) {
+        assert.equal(validDynamicCard({...briefing,blocks,style,family:'new_topic'}), true);
+    }
+    for (const invalid of [
+        null, {}, {version:2}, {revision:-1}, {revision:0.5}, {title:' '}, {family:''}, {style:'x'},
+        {actions:['eval']}, {actions:['speak','speak']}, {blocks:[]}, {blocks:Array(17).fill(blocks[0])},
+        ...[null, {kind:'script'}, {kind:'list',items:[]}, {kind:'text',text:9},
+            {kind:'text',text:'x',url:articleURL}, {kind:'metrics',rows:[['only']]},
+            {kind:'table',rows:[['a','b'],['1']]}, {kind:'progress',values:[101]},
+            {kind:'trend',values:[NaN,3]}, {kind:'trend',values:Array(61).fill(2)},
+            ...[articleURL+'?x',articleURL+'#x',articleURL.replace('https','http'),
+                articleURL.replace('www.','bad@www.'),articleURL.replace('.cn/','.cn:443/'),
+                articleURL.replace('.cn/','.cn.example.org/'),articleURL.replace('12-15','02-30'),
+                'https://news.cctv.com/2026/12/15/ARTI12345678901234567890261214.shtml',
+                'javascript:alert(1)'].map(url => ({...article,url})),
+        ].map(block => ({blocks:[...briefing.blocks,block]})),
+    ]) assert.equal(validDynamicCard(invalid && Object.keys(invalid).length ? {...briefing,...invalid} : invalid), false, JSON.stringify(invalid));
+});
+
+test('dynamic chat cards survive refresh, keep raw text and receipts, and fall back for unsupported payloads', async t => {
+    const {renderConversation} = await import('../apps/web/p1.js');
+    const {ui,timeline} = conversationMock(t);
+    const first = {id:'one',text:'请简报',reply:'原文一',dynamic_card:briefing};
+    const turns = [first,{id:'two',reply:'原文二',dynamic_card:{...briefing,version:99}}];
+    ui.api = async path => path === 'turns' ? turns : [];
+    const chat = await renderConversation(ui);
+    t.after(chat.dispose);
+    const scroll = timeline();
+    const [user,card,receipt] = scroll.children[0].children;
+    assert.equal(user.text,'请简报');
+    assert.ok(nodes(card).some(node => node.text === briefing.title));
+    assert.equal(receipt.name,'查看本轮回执');
+    assert.equal(scroll.children[1].children[0].text,'原文二');
+    const original = nodes(card).find(n => n.text === '原文一');
+    assert.equal(original.hidden,true);
+    await nodes(card).find(n => n.name === '查看原文').click();
+    assert.equal(original.hidden,false);
+    turns.push({id:'three',reply:'主动发送',hidden_roles:['user'],model_route:{provider:'initiative',trigger:'news_brief'},dynamic_card:briefing});
+    assert.equal(chat.onEvent({type:'turn.completed'}),true);
+    await chat.refresh();
+    assert.equal(scroll.children[0].children[1],card);
+    assert.equal(original.hidden,false);
+    assert.equal(nodes(scroll.children[2]).filter(node => node.text === briefing.title).length,1);
+    assert.ok(!nodes(scroll.children[2]).some(node => node.text?.includes('undefined')));
+    turns[0] = {...first,text:'',hidden_roles:['user']};
+    await chat.refresh();
+    assert.ok(!nodes(scroll.children[0]).some(node => node.text === briefing.title));
+    turns[0] = {...first,reply:null,hidden_roles:['assistant']};
+    await chat.refresh();
+    assert.ok(!nodes(scroll.children[0]).some(node => node.text === briefing.title));
+});
+
+test('card actions target the assistant message and submit revisioned feedback once per decision', async t => {
+    const {renderConversation} = await import('../apps/web/p1.js');
+    const {ui,timeline} = conversationMock(t);
+    const calls = [], turn = {id:'one',session_id:'study',reply:'消息原文',dynamic_card:briefing};
+    ui.api = async (path,method,body) => {
+        if (path === 'turns') return [turn];
+        if (!method) return [];
+        calls.push([path,method,body]);
+        if (method === 'PATCH') return {msg_id:'one-assistant',favorite:body.favorite};
+        if (body.action === 'undo') throw Error('409 revision_conflict');
+        return {message:'只对以后的简报生效',revision:4};
+    };
+    const chat = await renderConversation(ui);
+    t.after(chat.dispose);
+    const card = timeline().children[0].children[0];
+    const button = title => nodes(card).find(n => n.name === title || n.textContent === title);
+    await button('收藏').click();
+    await button('取消收藏').click();
+    await Promise.all([button('更精简').click(),button('更详细').click()]);
+    assert.ok(nodes(card).some(n => n.textContent === '只对以后的简报生效'));
+    await button('撤销上次调整').click();
+    assert.ok(nodes(card).some(n => n.textContent?.includes('样式已更新')));
+    assert.deepEqual(calls,[
+        ['sessions/study/messages/one-assistant','PATCH',{favorite:true}],
+        ['sessions/study/messages/one-assistant','PATCH',{favorite:false}],
+        ['dynamic-cards/one/feedback','POST',{action:'compact',revision:3}],
+        ['dynamic-cards/one/feedback','POST',{action:'undo',revision:4}],
+    ]);
+});
+
+test('only compact briefings fold articles after the first three and keep every source and warning', async () => {
+    const {dynamicCard} = await import('../apps/web/dynamic-card.js');
+    const ui = cardUI();
+    const stories = Array.from({length:5}, (_, i) => ({
+        kind:'article',title:'消息 ' + i,text:'中国新闻网',url:articleURL.replace('12345678',String(12000000+i)),
+    }));
+    for (const [style,count] of [['compact',5],['compact',3],['standard',5],['expanded',5]]) {
+        const blocks = [{kind:'text',text:'报道未独立核实。'},...stories.slice(0,count),{kind:'text',text:'以上为全部报道。'}];
+        const card = dynamicCard(ui, {id:'brief',reply:'完整原文',dynamic_card:{...briefing,blocks,style}});
+        const body = nodes(card.root).find(n => n.cls === 'dc-body');
+        const folded = style === 'compact' && count > 3;
+        assert.equal(body.children.filter(n => n.tag === 'a').length,folded ? 3 : count);
+        assert.deepEqual(nodes(body).filter(n => n.tag === 'a').map(n => n.href), stories.slice(0,count).map(s => s.url));
+        assert.deepEqual(nodes(body).filter(n => n.tag === 'summary').map(n => n.text),folded ? ['其余 2 条报道'] : []);
+        assert.deepEqual(nodes(body).filter(n => n.tag === 'p').map(n => n.text),['报道未独立核实。','以上为全部报道。']);
+    }
+});

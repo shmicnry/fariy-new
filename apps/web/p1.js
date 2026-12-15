@@ -1,4 +1,5 @@
 import {helpId, requestInbox} from './home_requests.js';
+import {dynamicCard} from './dynamic-card.js';
 import {conversationCards, isReminderDelivery, mountCardComposer, readChatCards, renderTaskCard,
     scheduleApprovalExpiry} from './cards.js';
 import {evidenceDrawer, linkSection, sectionNav, foldPanel, panelPair} from './workspace.js';
@@ -710,6 +711,8 @@ export async function renderConversation(ui) {
     let inFlight = false;
     let latestTurns = [];
     let latestCards = [];
+    let visibleDynamic = new Map();
+    let speakingTurn;
     const visibleTasks = new Map();
     const requests = requestInbox(ui, () => { if (!disposed) drawTurns(); });
     const expandedGroups = new Set();
@@ -726,6 +729,11 @@ export async function renderConversation(ui) {
         speakReply.textContent = preparingSpeech || voicePhase === 'speaking' ? '停止朗读' : '朗读最新回答';
         speakReply.disabled = !canSpeak || ['requesting', 'listening', 'transcribing'].includes(voicePhase)
             || (!preparingSpeech && voicePhase !== 'speaking' && !latestTurns.some(turn => turn.reply));
+        for (const [id, {speechButton}] of visibleDynamic) {
+            if (!speechButton) continue;
+            speechButton.disabled = speakReply.disabled;
+            speechButton.textContent = speakingTurn === id ? '停止朗读' : '朗读';
+        }
     };
     const setVoice = phase => {
         voicePhase = phase;
@@ -738,6 +746,7 @@ export async function renderConversation(ui) {
     };
     const stopAudio = () => {
         ++speechTicket;
+        speakingTurn = undefined;
         preparingSpeech = false;
         if (localAudio) {
             localAudio.onplaying = localAudio.onended = localAudio.onerror = null;
@@ -885,14 +894,22 @@ export async function renderConversation(ui) {
         else startBrowserRecognition();
     };
 
-    speakReply.onclick = async () => {
+    speakReply.onclick = () => speakTurn();
+    async function speakTurn(selected) {
+        if (speakReply.disabled) return;
         if (preparingSpeech || voicePhase === 'speaking') {
+            const stopping = !selected || speakingTurn === selected.id;
             stopAudio();
-            showSpeech('朗读已停止。');
-            return;
+            if (stopping) {
+                showSpeech('朗读已停止。');
+                return;
+            }
         }
-        const reply = latestTurns.findLast(turn => turn.reply)?.reply;
+        const turn = selected || latestTurns.findLast(turn => turn.reply);
+        const reply = turn?.reply;
         if (!reply) return;
+        speakingTurn = turn.id;
+        const label = selected ? '这条回答' : '最新回答';
         const ticket = ++speechTicket;
         preparingSpeech = true;
         syncInteraction();
@@ -917,7 +934,7 @@ export async function renderConversation(ui) {
                 const audio = new Audio(localAudioUrl);
                 localAudio = audio;
                 audio.onplaying = () => {
-                    playing('正在本地朗读最新回答。');
+                    playing('正在本地朗读' + label + '。');
                 };
                 audio.onended = () => finish('本地朗读完成。');
                 audio.onerror = () => finish('未能播放本机语音。');
@@ -928,7 +945,7 @@ export async function renderConversation(ui) {
                     if (error.name !== 'NotAllowedError') throw error;
                     audio.controls = true;
                     audio.className = 'reply-player';
-                    audio.setAttribute('aria-label', '播放最新回答');
+                    audio.setAttribute('aria-label', '播放' + label);
                     speechStatus.after(audio);
                     showSpeech('语音已生成，请点击播放键朗读。');
                 }
@@ -942,14 +959,14 @@ export async function renderConversation(ui) {
             const utterance = new SpeechSynthesisUtterance(reply);
             browserSpeech = utterance;
             utterance.lang = 'zh-CN';
-            utterance.onstart = () => playing('正在通过浏览器朗读最新回答。');
+            utterance.onstart = () => playing('正在通过浏览器朗读' + label + '。');
             utterance.onend = () => finish('朗读完成。');
             utterance.onerror = () => finish('浏览器朗读失败。');
             speechSynthesis.speak(utterance);
         } catch {
             finish('浏览器朗读失败。');
         }
-    };
+    }
     syncInteraction();
     const progress = ui.el('p', 'Enter 发送 · Shift+Enter 换行', 'muted compose-progress');
     progress.setAttribute('role', 'status');
@@ -1098,10 +1115,12 @@ export async function renderConversation(ui) {
         earlier.hidden = unseen === 0;
         earlier.textContent = '查看更早的对话 · ' + unseen;
         toolbar.hidden = earlier.hidden && jumpLatest.hidden;
-        const hadFocus = output.contains(document.activeElement);
+        const focused = output.contains(document.activeElement) ? document.activeElement : null;
         output.replaceChildren();
         if (!latestTurns.length && !pendingPreview) output.append(ui.el('p', '从一条消息开始。', 'muted'));
         visibleTasks.clear();
+        const previousDynamic = visibleDynamic;
+        visibleDynamic = new Map();
         const cards = conversationCards(latestTurns, latestCards);
         const latestHelp = new Map();
         const visible = latestTurns.slice(-turnLimit);
@@ -1136,14 +1155,20 @@ export async function renderConversation(ui) {
                 output.append(article);
                 continue;
             }
-            article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
+            const dynamic = dynamicCard(ui, t, canSpeak ? speakTurn : null, previousDynamic.get(t.id));
+            if (dynamic) {
+                visibleDynamic.set(t.id, dynamic);
+                article.append(dynamic.root);
+            } else {
+                article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
+            }
             const r = t.model_route;
             if (isReminderDelivery(t) || t.reminder?.card_id || t.reminder?.approval_id || t.reminder?.items || t.card_reminder) {
                 output.append(article);
                 continue;
             }
             if (r && !t.card_response) {
-                article.append(ui.el('small', (r.provider === 'memory' ? '来源记忆校验' : r.cloud_used ? '云副模型' : '本地主模型') + ' · ' + r.model + (taskLabels[r.task] ? ' · ' + taskLabels[r.task] + '任务' : '') + (r.local_profile && r.local_profile !== '默认' ? ' · ' + r.local_profile : '') + (r.cloud_used && r.cloud_profile && r.cloud_profile !== '默认' ? ' · ' + r.cloud_profile : '')));
+                if (r.model) article.append(ui.el('small', (r.provider === 'memory' ? '来源记忆校验' : r.cloud_used ? '云副模型' : '本地主模型') + ' · ' + r.model + (taskLabels[r.task] ? ' · ' + taskLabels[r.task] + '任务' : '') + (r.local_profile && r.local_profile !== '默认' ? ' · ' + r.local_profile : '') + (r.cloud_used && r.cloud_profile && r.cloud_profile !== '默认' ? ' · ' + r.cloud_profile : '')));
                 if (r.cloud_skip_reason) article.append(ui.el('p', explain(r.cloud_skip_reason), 'route-note'));
                 if (r.local_outcome === 'needs_cloud' && !r.cloud_used) article.append(ui.el('p', '本机表示需要进一步协助，这条回答尚未解决问题。', 'route-note'))
             }
@@ -1165,10 +1190,19 @@ export async function renderConversation(ui) {
             article.append(ui.el('p', pendingPreview.text, 'user-message'), ui.el('p', '正在连接本机服务…', 'assistant-message'));
             output.append(article);
         }
-        if (hadFocus && document.activeElement === document.body) output.focus({preventScroll:true});
+        if (speakingTurn && !latestTurns.some(turn => turn.id === speakingTurn && turn.reply)) stopAudio();
+        syncInteraction();
+        if (focused && document.activeElement === document.body) {
+            (focused.isConnected ? focused : output).focus({preventScroll:true});
+        }
         requestAnimationFrame(() => {
             if (followLatest) {
-                output.scrollTop = output.scrollHeight;
+                // Start a newly delivered long card at its title. A later refresh keeps the reader's position.
+                const id = visible.at(-1)?.id;
+                const card = !pendingPreview && visibleDynamic.get(id);
+                output.scrollTop = card && card !== previousDynamic.get(id) && card.root.getBoundingClientRect
+                    ? output.scrollTop + card.root.getBoundingClientRect().top - output.getBoundingClientRect().top
+                    : output.scrollHeight;
                 jumpLatest.hidden = true;
             } else {
                 output.scrollTop = previousTop + (prepending ? Math.max(0, output.scrollHeight - previousHeight) : 0);
@@ -1198,7 +1232,7 @@ export async function renderConversation(ui) {
             stopAudio();
         },
         onEvent: event => {
-            if (!/^(input\.received|model\.|turn\.|card\.reminder_due$)/.test(event.type)) return false;
+            if (!/^(input\.received|model\.|turn\.|card\.reminder_due$|initiative\.created$|message\.deleted$|session\.deleted$)/.test(event.type)) return false;
             if (event.type === 'model.dispatched' && inFlight) {
                 progress.textContent = event.payload?.phase === 'cloud' ? '云副模型正在协助……' : '本地主模型正在处理……';
             }

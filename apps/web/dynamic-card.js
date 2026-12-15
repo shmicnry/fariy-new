@@ -1,0 +1,293 @@
+// Version 1 is data only. An unsupported card leaves the original message intact.
+const actions = ['copy', 'speak', 'share', 'favorite', 'feedback'];
+const feedbackOptions = [
+    ['save', '保留这个样式'], ['compact', '更精简'], ['expanded', '更详细'],
+    ['optimize', '优化排版'], ['auto', '自动选择'], ['undo', '撤销上次调整'],
+];
+const string = (value, max) => typeof value === 'string' && value.length <= max * 2
+    && value.trim().length > 0 && Array.from(value).length <= max;
+const revision = value => Number.isSafeInteger(value) && value >= 0;
+const array = (values, max) => Array.isArray(values) && values.length >= 1 && values.length <= max;
+const only = (value, keys) => value != null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => keys.includes(key));
+
+function officialArticle(url) {
+    // Match the same canonical dated permalinks as world_news._article, before URL normalization.
+    if (!string(url, 500)) return false;
+    const cns = /^https:\/\/www\.chinanews\.com\.cn\/(?:gn|gj)\/(\d{4})\/(\d{2}-\d{2})\/\d{8}\.shtml$/.exec(url);
+    const cctv = /^https:\/\/news\.cctv\.com\/(\d{4}\/\d{2}\/\d{2})\/ARTI[a-zA-Z0-9]{20}(\d{6})\.shtml$/.exec(url);
+    if (!cns && !cctv) return false;
+    const day = cns ? cns[1] + '-' + cns[2] : cctv[1].replaceAll('/', '-');
+    const date = new Date(day);
+    return date.getUTCFullYear() >= 1 && date.toISOString().slice(0, 10) === day
+        && (!cctv || day.replaceAll('-', '').slice(2) === cctv[2]);
+}
+
+function validBlock(block) {
+    if (!block || (block.title !== undefined && !string(block.title, 100))) return false;
+    const fields = (...extra) => only(block, ['kind', 'title', ...extra]);
+    const {kind, title, text, items, values, rows, url} = block;
+    switch (kind) {
+        case 'text': case 'heading': case 'quote': case 'details':
+            return fields('text') && string(text, 2000);
+        case 'list': case 'timeline':
+            return fields('items') && array(items, 20) && items.every(item => string(item, 500));
+        case 'metrics': case 'table':
+            return fields('rows') && array(rows, 20) && (kind === 'metrics' || rows.length > 1)
+                && rows.every(row => array(row, 5) && row.length >= 2
+                    && row.length === (kind === 'metrics' ? 2 : rows[0].length)
+                    && row.every(cell => string(cell, 300)));
+        case 'progress':
+            return fields('values') && array(values, 1) && Number.isFinite(values[0])
+                && values[0] >= 0 && values[0] <= 100;
+        case 'trend':
+            return fields('values', 'text') && (text === undefined || string(text, 2000))
+                && array(values, 60) && values.length >= 2
+                && values.every(number => Number.isFinite(number) && Math.abs(number) <= 1e12);
+        case 'article':
+            return fields('text', 'url') && Boolean(title) && string(text, 2000) && officialArticle(url);
+        default: return false;
+    }
+}
+
+export function validDynamicCard(card) {
+    return only(card, ['version', 'family', 'revision', 'title', 'style', 'blocks', 'actions'])
+        && card.version === 1 && revision(card.revision) && string(card.title, 100)
+        && typeof card.family === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(card.family)
+        && ['compact', 'standard', 'expanded'].includes(card.style)
+        && array(card.actions, actions.length) && card.actions.every(name => actions.includes(name))
+        && new Set(card.actions).size === card.actions.length
+        && array(card.blocks, 16) && card.blocks.every(validBlock);
+}
+
+function trendLine(values) {
+    const chart = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const line = document.createElementNS(chart.namespaceURI, 'polyline');
+    const min = Math.min(...values), span = Math.max(...values) - min;
+    const points = values.map((n, i) => (1 + 298 * i / (values.length - 1)) + ','
+        + (span ? 50 - 44 * ((n - min) / span) : 28));
+    line.setAttribute('points', points.join(' '));
+    line.setAttribute('vector-effect', 'non-scaling-stroke');
+    chart.setAttribute('viewBox', '0 0 300 56');
+    chart.setAttribute('preserveAspectRatio', 'none');
+    chart.setAttribute('role', 'img');
+    chart.setAttribute('aria-label', '数据依次为 ' + values.join('、'));
+    chart.append(line);
+    return chart;
+}
+
+function renderBlock(el, {kind, title, text, items, rows, values, url}) {
+    if (kind === 'article') {
+        const link = el('a', undefined, 'dc-article');
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.append(el('strong', title), el('span', text), el('span', '在新标签页打开', 'visually-hidden'));
+        return link;
+    }
+    if (kind === 'details') {
+        const details = el('details', undefined, 'dc-details');
+        details.append(el('summary', title || '查看详情'), el('p', text));
+        return details;
+    }
+    const group = el('div', undefined, 'dc-' + kind);
+    if (title) group.append(el('h4', title));
+    switch (kind) {
+        case 'text': case 'heading': case 'quote':
+            group.append(el(kind === 'quote' ? 'blockquote' : kind === 'heading' ? 'h4' : 'p', text));
+            break;
+        case 'list': case 'timeline': {
+            const list = el(kind === 'timeline' ? 'ol' : 'ul');
+            for (const item of items) list.append(el('li', item));
+            group.append(list);
+            break;
+        }
+        case 'metrics': {
+            const metrics = el('dl');
+            for (const [label,value] of rows) {
+                const pair = el('div');
+                pair.append(el('dt', label), el('dd', value));
+                metrics.append(pair);
+            }
+            group.append(metrics);
+            break;
+        }
+        case 'table': {
+            const area = el('div', undefined, 'dc-scroll');
+            area.tabIndex = 0;
+            area.setAttribute('role', 'region');
+            area.setAttribute('aria-label', title || '数据表');
+            const table = el('table'), head = el('thead'), body = el('tbody');
+            for (const [index, cells] of rows.entries()) {
+                const row = el('tr');
+                for (const value of cells) {
+                    const cell = el(index ? 'td' : 'th', value);
+                    if (!index) cell.scope = 'col';
+                    row.append(cell);
+                }
+                (index ? body : head).append(row);
+            }
+            table.append(head, body);
+            area.append(table);
+            group.append(area);
+            break;
+        }
+        case 'progress': {
+            const meter = el('progress');
+            meter.max = 100;
+            meter.value = values[0];
+            meter.setAttribute('aria-label', title || '进度');
+            group.append(meter, el('strong', values[0] + '%'));
+            break;
+        }
+        case 'trend':
+            group.append(trendLine(values), el('span', values[0] + ' → ' + values.at(-1)));
+            if (text) group.append(el('p', text));
+            break;
+    }
+    return group;
+}
+
+function renderBody(el, card) {
+    const body = el('div', undefined, 'dc-body');
+    const folded = card.style === 'compact' && card.family === 'briefing'
+        ? card.blocks.filter(block => block.kind === 'article').slice(3) : [];
+    for (const block of card.blocks) {
+        if (block === folded[0]) {
+            const more = el('details', undefined, 'dc-details');
+            more.append(el('summary', '其余 ' + folded.length + ' 条报道'), ...folded.map(item => renderBlock(el, item)));
+            body.append(more);
+        } else if (!folded.includes(block)) body.append(renderBlock(el, block));
+    }
+    return body;
+}
+
+function feedbackMenu(ui, turn, report) {
+    let current = turn.dynamic_card.revision, busy = false;
+    const menu = ui.el('details', undefined, 'dc-feedback');
+    const trigger = ui.el('summary', '调整样式');
+    const choices = ui.el('div', undefined, 'dc-options');
+    menu.ontoggle = () => {
+        if (menu.open) menu.scrollIntoView({block:'center'});
+    };
+    const buttons = feedbackOptions.map(([action,label]) => ui.button(label, async () => {
+        if (busy) return false;
+        busy = true;
+        for (const button of buttons) button.disabled = true;
+        report('正在保存…');
+        try {
+            const result = await ui.api('dynamic-cards/' + encodeURIComponent(turn.id) + '/feedback', 'POST',
+                {action,revision:current});
+            if (!revision(result.revision) || !string(result.message, 2000)) throw Error();
+            current = result.revision;
+            report(result.message);
+            menu.open = false;
+            trigger.focus?.({preventScroll:true});
+        } catch (error) {
+            report(/^409\b/.test(error.message) ? '样式已更新，请在最近一张同类卡片上操作。' : '调整未完成，请重试。', true);
+        } finally {
+            busy = false;
+            for (const button of buttons) button.disabled = false;
+        }
+        return false;
+    }, 'secondary'));
+    choices.append(...buttons);
+    menu.append(trigger, ui.el('p', '只影响今后收到的同类卡片。'), choices);
+    return menu;
+}
+
+// Keep per-message controls alive while the timeline refreshes or prepends history.
+export function dynamicCard(ui, turn, speak, previous) {
+    const {dynamic_card:card, reply, id, session_id:session} = turn;
+    if (!card || !reply || turn.hidden_roles?.includes('assistant') || turn.reminder || turn.card_reminder || turn.card_response) return null;
+    // A scheduled briefing is delivered without a user message. Deleted chats lose their controls.
+    if (turn.hidden_roles?.includes('user')
+        && !(turn.model_route?.provider === 'initiative' && turn.model_route.trigger === 'news_brief')) return null;
+    if (!validDynamicCard(card)) return null;
+    const signature = JSON.stringify([card, reply, session]);
+    if (previous?.signature === signature) {
+        previous.syncFavorite(turn);
+        return previous;
+    }
+    const {el} = ui;
+    const root = el('section', undefined, 'dynamic-card dc-' + card.style);
+    root.setAttribute('aria-label', card.title);
+    const header = el('div', undefined, 'dc-header');
+    const body = renderBody(el, card);
+    const raw = el('p', reply, 'dc-original');
+    raw.hidden = true;
+    const toggle = ui.button('查看原文', () => {
+        raw.hidden = !raw.hidden;
+        body.hidden = !raw.hidden;
+        toggle.textContent = raw.hidden ? '查看原文' : '查看卡片';
+        return false;
+    }, 'secondary');
+    header.append(el('h3', card.title), toggle);
+    root.append(header, body, raw);
+    const controls = el('div', undefined, 'dc-actions');
+    const status = el('p', '', 'dc-status');
+    status.setAttribute('role', 'status');
+    const report = (message, failed = false) => {
+        status.textContent = message;
+        status.setAttribute('data-error', String(failed));
+        if (status.isConnected && root.contains?.(document.activeElement)) status.scrollIntoView({block:'nearest'});
+    };
+    const has = name => card.actions.includes(name);
+    if (has('copy') && globalThis.navigator?.clipboard?.writeText) {
+        controls.append(ui.button('复制', async () => {
+            try {
+                await navigator.clipboard.writeText(reply);
+                report('已复制原文。');
+            } catch { report('复制失败，请查看原文并手动复制。', true); }
+            return false;
+        }, 'secondary'));
+    }
+    let speechButton;
+    if (has('speak') && speak) {
+        speechButton = el('button', '朗读', 'button button-secondary');
+        speechButton.type = 'button';
+        speechButton.onclick = () => speak(turn);
+        controls.append(speechButton);
+    }
+    if (has('share') && globalThis.navigator?.share) {
+        controls.append(ui.button('分享', async () => {
+            try { await navigator.share({title:card.title, text:reply}); }
+            catch (error) { if (error.name !== 'AbortError') report('分享失败，请复制原文。', true); }
+            return false;
+        }, 'secondary'));
+    }
+    let syncFavorite = () => {};
+    if (id && has('favorite')) {
+        let favorite, saving = false, source;
+        const update = value => {
+            favorite = value;
+            button.textContent = favorite ? '取消收藏' : '收藏';
+            button.setAttribute('aria-pressed', String(favorite));
+        };
+        const button = ui.button('收藏', async () => {
+            if (saving) return false;
+            saving = true;
+            const path = 'sessions/' + encodeURIComponent(session || 'legacy') + '/messages/' + encodeURIComponent(id) + '-assistant';
+            try {
+                const result = await ui.api(path, 'PATCH', {favorite:!favorite});
+                if (result.favorite !== !favorite) throw Error();
+                update(result.favorite);
+                report(favorite ? '已收藏这条回答。' : '已取消收藏。');
+            } catch { report('收藏状态未更新，请重试。', true); }
+            finally { saving = false; }
+            return false;
+        }, 'secondary');
+        syncFavorite = next => {
+            if (!saving && next !== source) {
+                source = next;
+                update(Boolean(next.favorite_roles?.includes('assistant')));
+            }
+        };
+        syncFavorite(turn);
+        controls.append(button);
+    }
+    if (id && has('feedback')) controls.append(feedbackMenu(ui, turn, report));
+    if (controls.children.length) root.append(controls);
+    root.append(status);
+    return {root, signature, speechButton, syncFavorite};
+}

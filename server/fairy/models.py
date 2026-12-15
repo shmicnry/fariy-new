@@ -14,7 +14,7 @@ from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import Integer, case, cast, func, select
 from sqlalchemy.dialects.postgresql import JSON
 
@@ -85,6 +85,16 @@ class LocalAnswer(BaseModel):
         return self
 
 
+class CardAnswer(LocalAnswer):
+    presentation: str | None = None
+
+    @field_validator("presentation", mode="before")
+    @classmethod
+    def safe_hint(cls, hint):
+        # Discard malformed layout instructions without losing a valid reply.
+        return hint if hint is None or isinstance(hint, str) and len(hint) <= 256 else "text"
+
+
 class ModelError(Exception):
     def __init__(self, code):
         self.code = code
@@ -97,6 +107,7 @@ class Result:
     error: str | None = None
     route: dict = field(default_factory=dict)
     proposals: list[dict] = field(default_factory=list)
+    presentation: str | None = None
 
 
 def recover_stale_invocations(db, service):
@@ -456,7 +467,7 @@ class ModelRouter:
 
     @staticmethod
     def local_messages(text, context, conf):
-        schema = LocalAnswer.model_json_schema()
+        schema = (CardAnswer if context.get("choose_card") else LocalAnswer).model_json_schema()
         frame = {
             "current_speaker": "owner",
             "focus": context.get("focus", "回应当前输入"),
@@ -479,6 +490,14 @@ class ModelRouter:
             "提议不等于保存，需要用户审阅。有提案时只说等待确认，绝不能说“我记住了”“已记住”或“已保存”。只输出符合此 JSON schema 的对象："
             + json.dumps(schema, ensure_ascii=False)
         )
+        if context.get("choose_card"):
+            instruction += (
+                "普通聊天用 presentation=text。比较、计划、清单等适合卡片时，可自主设计排版。"
+                "reply 首行是标题，之后各行给出全部内容。presentation 为英文小写主题|组件:非空行数，"
+                "如 travel|timeline:3,details:1，按顺序覆盖标题后的所有非空行。"
+                "可选 text、heading、quote、details、list、timeline、metrics（每行名称：值）、table（竖线分列首行为表头）。"
+                "无法确定时省略，遵从用户的形式要求。"
+            )
         if context.get("choose_reply_mode"):
             instruction += (
                 "本轮由你自主选择 reply_mode，不用照搬对方的消息形式。通常用 text，特别是时间、清单和需要核对的细节。"
@@ -616,13 +635,21 @@ class ModelRouter:
     async def local(self, turn_id, text, context, conf, snapshot, preview=None, *, reason="primary"):
         if not conf["ollama_model"]:
             raise ModelError("model_not_configured")
-        messages, omitted = self.local_messages(text, context, conf)
+        try:
+            messages, omitted = self.local_messages(text, context, conf)
+        except ModelError as exc:
+            if exc.code != "local_input_too_large" or not context.get("choose_card"):
+                raise
+            # Optional presentation must not turn a previously valid prompt into a failure.
+            context = {**context, "choose_card": False}
+            messages, omitted = self.local_messages(text, context, conf)
         invocation = self.reserve(turn_id, "local", conf, snapshot, reason)
         try:
             url = conf["ollama_base_url"] + "/api/chat"
             timeout = conf["local_timeout_seconds"]
+            answer_type = CardAnswer if context.get("choose_card") else LocalAnswer
             payload = {"model": conf["ollama_model"], "messages": messages, "stream": False,
-                       "think": False, "format": LocalAnswer.model_json_schema(),
+                       "think": False, "format": answer_type.model_json_schema(),
                        "options": {"temperature": 0.2, "num_ctx": conf["local_context_window"],
                                    "num_predict": conf["local_max_output_tokens"]}}
             if preview is None:
@@ -639,7 +666,7 @@ class ModelRouter:
             try:
                 if data.get("done") is not True or data.get("done_reason") == "length":
                     raise ValueError()
-                answer = LocalAnswer.model_validate_json(data["message"]["content"])
+                answer = answer_type.model_validate_json(data["message"]["content"])
                 if ((context.get("attachment") or {}).get("format") in ("document", "video", "audio")
                         and MISSING_VALUE.search(answer.reply)):
                     raise ValueError("incomplete_document_answer")
@@ -957,6 +984,8 @@ class ModelRouter:
                     turn["id"], text, context, conf, snapshot, **({"preview": preview} if can_preview else {})
                 )
             result.reply = answer.reply
+            if isinstance(answer, CardAnswer) and answer.outcome == "answered" and not grounded:
+                result.presentation = answer.presentation
             if context.get("choose_reply_mode") and answer.reply_mode and not grounded:
                 result.route["reply_mode"] = answer.reply_mode
             if attachment and attachment.get("format") in ("document", "video", "audio") and attachment["name"] not in result.reply:

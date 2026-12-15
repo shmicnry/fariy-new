@@ -113,6 +113,12 @@ def install_history(connection):
 
 TURN_DETAILS = """
     r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
+    CASE WHEN page.role='assistant' AND page.type='text' AND r.status='completed'
+              AND (coalesce(r.payload::jsonb->'hidden_roles','[]'::jsonb)='[]'::jsonb
+                   OR (r.payload::jsonb->'hidden_roles'='["user"]'::jsonb
+                       AND r.payload::jsonb#>>'{model_route,provider}'='initiative'
+                       AND r.payload::jsonb#>>'{model_route,trigger}'='news_brief'))
+         THEN r.payload::jsonb->'dynamic_card' END AS dynamic_card,
     CASE WHEN page.role='user' THEN r.payload::jsonb->>'client_request_hash' END AS client_request_hash,
     CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{model_route,voice_error}' END AS voice_error,
     CASE WHEN page.role='assistant' AND page.type='audio'
@@ -495,6 +501,7 @@ class ConversationMessage(BaseModel):
     voice_seconds: int | None = Field(None, ge=1)
     reminder_state: str | None
     card_reminder: dict | None = None
+    dynamic_card: dict | None = None
     wake_reminder: dict | None
     reminder_options: list[str] | None
     retryable: bool | None
