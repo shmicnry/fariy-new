@@ -139,12 +139,18 @@ def _kind(line):
     return "text"
 
 
-def numbered_list(line, family="general", layout=None):
+def numbered_list(lines, family="general", layout=None):
     """Recover line breaks lost between a title and consecutive numbered items."""
-    markers = list(re.finditer(r"(?<!\S)([0-9]+)[.、)](?!\d)", line))
+    if len(lines) not in (1, 2):
+        return
+    line = lines[-1]
+    markers = list(re.finditer(r"(?<![^\s：:])([0-9]+)(?:\.(?!\d)|[、)])", line))
     if not 2 <= len(markers) <= 20 or any(m[1] != str(n) for n, m in enumerate(markers, 1)):
         return
-    title = line[:markers[0].start()].strip().lstrip("# ").rstrip("：:")
+    if len(lines) == 2 and (markers[0].start() or _BULLET.match(lines[0])):
+        return
+    heading = lines[0] if len(lines) == 2 else line[:markers[0].start()]
+    title = heading.strip().lstrip("# ").rstrip("：:")
     if title.startswith("**") and title.endswith("**"):
         title = title[2:-2].strip()
     if layout is not None and (not title or layout != f"list:{len(markers)}"):
@@ -158,7 +164,7 @@ def _generic(reply, force):
     if re.search(r"https?://|javascript:|~~~|```", reply, re.I):
         return
     lines = [line.strip() for line in reply.splitlines()]
-    if len(lines) == 1 and force and (card := numbered_list(lines[0])):
+    if force and (card := numbered_list([line for line in lines if line])):
         return card
     title = None
     if len(lines) > 1 and len(lines[0]) <= 100:

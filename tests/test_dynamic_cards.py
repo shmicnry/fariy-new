@@ -288,3 +288,13 @@ def test_flattened_list_preserves_first_item_without_a_title(factory):
     _, c = factory(lambda req: model_reply(reply, "cycling|list:2"))
     turn = post(c, "turns", {"text": "用卡片列出准备事项"}).json()
     assert turn["dynamic_card"]["blocks"] == [dict(kind="list", items=["查天气", "带水", "检查车况"])]
+
+
+@pytest.mark.parametrize("separator,hint", [("：", "trip|list:2"), ("\n", "trip|list:2"), ("\n", "text")])
+def test_inline_schedule_with_numeric_items(factory, separator, hint):
+    reply = "周末出行" + separator + "1、7点出发 2、10点休息"
+    _, c = factory(lambda req: model_reply(reply, hint))
+    turn = post(c, "turns", {"text": "帮我做一张出行卡片"}).json()
+    assert turn["reply"] == reply
+    assert turn["dynamic_card"]["title"] == "周末出行"
+    assert turn["dynamic_card"]["blocks"] == [dict(kind="list", items=["7点出发", "10点休息"])]

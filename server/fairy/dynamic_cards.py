@@ -11,7 +11,7 @@ from .store import Record, view
 
 _ACTIONS = ["copy", "speak", "share", "favorite", "feedback"]
 _LITERAL = re.compile(r"(?:请)?(?:帮我|给我)?(?:做|做成|生成|制作|整理成)(?:一?[张个])?(?:动态)?卡片[：:]\s*(.+)", re.S)
-_REQUEST = re.compile(r"(?:做成|用|以|生成|整理成)(?:一?[张个])?.{0,12}卡片")
+_REQUEST = re.compile(r"(?:(?:做成|用|以|生成|整理成)(?:一?[张个])?|(?:做|给我|制作)一?[张个]).{0,12}卡片")
 _PLAIN = re.compile(r"纯文本|只用文字|(?:别|不要|不用|无需|不需要|不想|请勿)[^。！？\n，,]{0,12}卡片")
 _STYLE = {
     "save": ("保留这个卡片样式", "保存这个卡片样式", "这个样式不错，以后就这么发", "以后卡片就这样发"),
@@ -49,8 +49,8 @@ def _model_layout(reply, hint):
     if not re.fullmatch("[a-z][a-z0-9_]{0,23}", family):
         return
     lines = [line.strip() for line in reply.splitlines() if line.strip()]
-    if len(lines) == 1 and layout.startswith("list:"):
-        return card_layout.numbered_list(lines[0], "custom_" + family, layout)
+    if layout.startswith("list:") and (card := card_layout.numbered_list(lines, "custom_" + family, layout)):
+        return card
     if len(lines) < 2:
         return
     offset = 1
