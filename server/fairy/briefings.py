@@ -1,60 +1,29 @@
 """Explicit owner subscriptions. Public feeds never receive the selected topic."""
+from dataclasses import asdict, replace
+from datetime import date, datetime, timedelta
+import hashlib
 import json
 import re
-from datetime import datetime
 
-from . import home, initiative, outlook, world_news
-from .chat_reminders import CLOCK, PERIOD, number
+from sqlalchemy import func, select, tuple_
+
+from . import brief_intent as intent, capability_center, initiative, outlook
+from .service import Service
 from .store import Record
 
-_TOPICS = ("新闻", "国内", "国际", "全球", "财经", *world_news.TOPICS)
-_TOPIC = "(?P<topic>" + "|".join(_TOPICS) + ")"
-_READ = re.compile(r"(?:请)?(?:给我|帮我整理|看看|查看)?(?:一份)?(?:今天的?|最近的?)?" + _TOPIC + "简报")
-_PREFIX = r"(?:(?:请|麻烦你?)?(?:以后|今后|从现在起)[,，]?[ \t]*)?(?:请|麻烦你?)?(?:每天|每日)"
-_DAILY = re.compile(_PREFIX + r"(.{1,40})简报")
-_INQUIRY = re.compile(
-    r"(?:请问)?你?(?:能不能|支持|可以|能|会|能否|有没有|可不可以).{0,40}简报(?:功能)?[吗么呢]?[?？]?"
-    rf"|{_PREFIX}.{{0,40}}简报(?:(?:可以|行|好)?吗[？?]?|[？?])"
-)
-_DELIVERY = re.compile(
-    rf"[ \t]*(?:北京时间)?(?P<period>{PERIOD})?[ \t]*{CLOCK}(?:(?<=点)钟)?[,，]?[ \t]*"
-    r"(?:给我(?:发送?|推送)|(?:发送?|推送)给我|发送|推送)(?:一份)?" + _TOPIC
-)
-_CANCEL = ("取消每日简报", "关闭每日简报", "停止每日简报")
-_STATUS = "查看每日简报"
+
+_READ = re.compile(r"(?:请)?(?:给我|帮我整理|看看|查看)?(?:一份)?(?:今天的?|最近的?)?" + intent.TOPIC + "简报")
+_ROUTE = {"provider": "home", "cloud_used": False, "brief_request": True}
 
 
 def matches(words):
-    return (words in (*_CANCEL, _STATUS) or _READ.fullmatch(words)
-            or _DAILY.fullmatch(words) or _INQUIRY.fullmatch(words))
+    return bool(_READ.fullmatch(words) or intent.intent(words))
 
 
 def _daily(words, *, stored=False):
-    """Only an explicit delivery command can create or reactivate a subscription."""
-    daily = _DAILY.fullmatch(words.strip().rstrip("。！!"))
-    match = daily and _DELIVERY.fullmatch(re.sub(r"[ \t]+(?=[点时])", "", daily[1].replace("：", ":")))
-    if not match or (match["digital"] and not match["h"].isdecimal()):
-        return
-    # Daily subscriptions accept an unqualified 24-hour clock ("每天9点" is 09:00).
-    hour = number(match["h"])
-    suffix = match["m"] or match["minutes"] or match["digital"] or "0"
-    minute = {"半": 30, "一刻": 15, "三刻": 45}.get(suffix)
-    if minute is None:
-        minute = number(suffix.removesuffix("分"))
-    period = match["period"]
-    # Already authorized V15 subscriptions ignored a morning prefix on 24-hour times.
-    if stored and period in ("早上", "上午"):
-        period = None
-    if (hour > 23 or minute > 59 or (period and not 1 <= hour <= 12)
-            or (period == "中午" and 3 < hour < 11)):
-        return
-    if period in ("下午", "傍晚", "晚上") and hour < 12:
-        hour += 12
-    elif period in ("凌晨", "晚上") and hour == 12:
-        hour = 0
-    elif period == "中午" and hour <= 3:
-        hour += 12
-    return hour * 60 + minute, match["topic"]
+    plan = intent.request(words, stored=stored)
+    if plan and plan.minute is not None and not plan.confirm:
+        return plan.minute, plan.topic
 
 
 def relevant(item, topic):
@@ -82,57 +51,247 @@ def _render(topic, rows):
     return "\n\n".join(lines)
 
 
+def _visible(s, refs, suppressed):
+    if not initiative._live_refs(s, refs, suppressed, for_chat=True):
+        return False
+    return all(Service(None).turn_source_visible(s, s.get(Record, ref)) for ref in refs)
+
+
+def _receipt(turn_id, source, refs, schedule):
+    # Bind even short approvals/edits to their source chain and exact accepted
+    # schedule. The comparison copy lives separately from the chat metadata.
+    fields = [turn_id, source.get("session_id"), source["evidence_id"], source["text"], refs, schedule]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
 def _subscription(s, data):
     rid = data.get("brief_turn")
     if not rid or not data.get("news_enabled"):
         return
     origin = s.get(Record, rid)
-    request = initiative.eligible_owner_statement(s, origin, initiative._suppressed(s), allow_brief=True)
-    if not request or not request.get("model_route", {}).get("daily_brief"):
+    suppressed = initiative._suppressed(s)
+    request = initiative.eligible_owner_statement(s, origin, suppressed, allow_brief=True)
+    if not request or not _visible(s, request["source_ids"], suppressed):
         return
-    if schedule := _daily(request["text"], stored=True):
-        return origin, *schedule
+    route = request.get("model_route", {})
+    if not route.get("daily_brief"):
+        return
+    # Earlier releases kept the full command in the subscribing turn. The last
+    # owner statement in a multi-turn request may contain only "确认".
+    if "brief_schedule" not in route and "brief_receipt" not in data:
+        if schedule := _daily(request["text"], stored=True):
+            return origin, *schedule, None
+        return
+    schedule = route.get("brief_schedule")
+    if (not isinstance(schedule, dict)
+            or data.get("brief_receipt") != _receipt(origin.id, request, request["source_ids"], schedule)):
+        return
+    topic, minute, start = schedule.get("topic"), schedule.get("minute"), schedule.get("start")
+    if topic not in intent.TOPICS or type(minute) is not int or not 0 <= minute < 1440:
+        return
+    if start is not None:
+        try:
+            date.fromisoformat(start)
+        except (TypeError, ValueError):
+            return
+    if original := intent.request(request["text"]):
+        if (minute, topic, start) != (original.minute, original.topic, _start(origin.created_at, original.tomorrow)):
+            return
+    return origin, minute, topic, start
 
 
-def handle(db, s, turn, words, route):
+def _start(created_at, tomorrow):
+    if tomorrow:
+        day = datetime.fromisoformat(created_at).astimezone(initiative.ZONE).date()
+        return (day + timedelta(days=1)).isoformat()
+
+
+def _description(topic, minute, start):
+    first = f"从 {start} 起，" if start else ""
+    return f"{first}每天北京时间 {minute // 60:02}:{minute % 60:02} 的{topic}简报"
+
+
+def _draft(route, plan, start, data):
+    route["brief_draft"] = dict(asdict(plan), start=start, revision=data.get("revision", 0),
+                                replacing=data.get("brief_turn"))
+    if plan.minute is None:
+        return f"每天{plan.period}几点发{plan.topic}简报？请告诉我北京时间。本次未设置。"
+    return (f"要订阅{_description(plan.topic, plan.minute, start)}吗？"
+            "这会替换原订阅。回复「确认」订阅，也可更改时间或取消。本次未设置。")
+
+
+def propose(service, turn, topic, minute, *, snapshot, read_now=False):
+    """Model selections are drafts. They cannot authorize subscription or cancellation."""
+    if (topic not in intent.TOPICS or type(minute) is not int or not 0 <= minute < 1440
+            or turn.get("owner_chat") is not True or turn.get("call_only") or turn.get("media_ref")
+            or turn.get("media_type", "text") != "text" or not intent.may_propose(turn["text"], topic, minute)):
+        return
+    route = dict(_ROUTE, semantic_plan=True)
+    start = _start(turn["created_at"], "从明天" in turn["text"])
+    with service.db.sessions() as s:
+        reply = _draft(route, intent.Plan(topic, minute, confirm=True), start, outlook._data(outlook._row(s)))
+    return service.finish_turn(turn["id"], text=reply, metadata=route, snapshot=snapshot,
+                               brief_read=topic if read_now else None)
+
+
+def _prior(s, sid, created_at, turn_id):
+    # Never skip hidden turns or intervening replies to revive an old proposal.
+    previous = s.scalar(select(Record).where(
+        Record.scope == "owner", Record.kind == "turn", Record.status != "call_summary",
+        func.coalesce(initiative.DATA["session_id"].astext, "legacy") == sid,
+        tuple_(Record.created_at, Record.id) < (created_at, turn_id),
+    ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
+    if not previous or previous.status != "completed":
+        return
+    payload = json.loads(previous.payload)
+    if payload.get("hidden_roles"):
+        return
+    route = payload.get("model_route") or {}
+    if route.get("brief_request") and (route.get("brief_draft") or route.get("daily_brief") or route.get("brief_status")):
+        return previous, route
+
+
+def continuation(service, turn, words):
+    """Fast preview only. The owner transaction rechecks scope, permission and lineage."""
+    action = intent.reply(words)
+    if not action:
+        return False
+    with service.db.sessions() as s:
+        prior = _prior(s, turn.get("session_id") or "legacy", turn["created_at"], turn["id"])
+        return bool(prior and (prior[1].get("brief_draft") or action in ("edit", "decline")))
+
+
+class _ReceiptMismatch(Exception):
+    pass
+
+
+def _save(db, s, row, data, turn_id, receipt=None):
+    if turn_id:
+        data.update(brief_turn=turn_id, brief_receipt=receipt)
+    else:
+        data.pop("brief_turn", None)
+        data.pop("brief_receipt", None)
+    try:
+        with s.begin_nested():
+            outlook._save(db, s, row, data)
+            s.flush()
+            s.refresh(row, attribute_names=["payload"])
+            saved = outlook._data(row)
+            if saved.get("brief_turn") != turn_id or saved.get("brief_receipt") != receipt:
+                raise _ReceiptMismatch
+    except _ReceiptMismatch:
+        return False
+    return True
+
+
+def _followup(s, turn, source, data, words, refs, route):
+    """Resolve a reply without turning an unconfirmed model suggestion into a command."""
+    sid = source.get("session_id") or "legacy"
+    prior = _prior(s, sid, turn.created_at, turn.id)
+    action = intent.reply(words)
+    if not action or (not prior and intent.intent(words) != "edit"):
+        return
+    old, meta = prior or (None, {})
+    if draft := meta.get("brief_draft"):
+        suppressed = initiative._suppressed(s)
+        payload = initiative.eligible_owner_statement(s, old, suppressed, allow_brief=True)
+        if not payload:
+            return
+        # A semantic draft is bound only to exact spans from that owner turn.
+        # Unrelated model history/config was validated when the suggestion was made.
+        prior_refs = [payload["evidence_id"]] if meta.get("semantic_plan") else payload["source_ids"]
+        if not _visible(s, prior_refs, suppressed):
+            return
+        if action == "decline":
+            return "已取消本次简报建议，原有订阅不变。"
+        if draft["revision"] != data.get("revision", 0) or draft["replacing"] != data.get("brief_turn"):
+            return "新闻权限或原订阅已变化，本次未设置。请重新发起订阅。"
+        plan = intent.Plan(draft["topic"], draft["minute"], draft["period"], confirm=draft["confirm"])
+        start = draft["start"]
+    else:
+        active = _subscription(s, data)
+        if not active or (old and active[0].id != meta.get("brief_status", old.id)):
+            return
+        origin, minute, topic, start = active
+        payload = json.loads(origin.payload)
+        if sid != (payload.get("session_id") or "legacy"):
+            return
+        if action == "decline":
+            return "cancel"
+        if action != "edit":
+            return
+        old = origin
+        prior_refs = payload["source_ids"]
+        plan = intent.Plan(topic, minute)
+    refs.extend([old.id, *prior_refs])
+    if action in ("edit", "time"):
+        minute = intent.revised_time(words, plan.period)
+        if minute is None:
+            if draft:
+                return _draft(route, replace(plan, minute=None), start, data)
+            return
+        plan = replace(plan, minute=minute)
+        if plan.confirm:
+            return _draft(route, plan, start, data)
+    if plan.minute is None:
+        return _draft(route, plan, start, data)
+    return plan, start
+
+
+def handle(db, s, turn, words, route, *, references=None):
     """Run under finish_turn's owner lock, atomically with the receipt."""
     route["brief_request"] = True
-    if _INQUIRY.fullmatch(words):
-        return ("可以按北京时间订阅每日简报。开启主动联系和公开新闻阅读后，"
-                "发「每天09:00给我发新闻简报」就能订阅。这次未设置或修改订阅。")
     if read := _READ.fullmatch(words):
         rows, status = _articles(s, outlook._now(), read[1])
         return _render(read[1], rows) if rows else f"暂无符合条件的{read[1]}简报。{status}"
+    kind = intent.intent(words)
     row = outlook._row(s)
     data = outlook._data(row)
-    if words in _CANCEL:
-        if data.pop("brief_turn", None):
-            outlook._save(db, s, row, data)
-        return "已取消每日简报。"
-    if words == _STATUS:
+    if kind == "inquiry":
+        block = capability_center.news_block(s, data)
+        return (f"可以按北京时间订阅每日简报。{block}"
+                "发「每天09:00给我发新闻简报」就能申请订阅。这次未设置或修改订阅。")
+    if kind == "status":
         active = _subscription(s, data)
         if not active:
             return "未设置每日简报。"
-        _, minute, topic = active
-        return f"每天北京时间 {minute // 60:02}:{minute % 60:02} 的{topic}简报。发送「取消每日简报」可关闭。"
-    schedule = _daily(words)
-    if not schedule:
-        return "本次未设置。请用北京时间，例如「每天08:30给我发科技简报」。"
-    minute, topic = schedule
-    prefs = home.preferences(s)[0]
-    if (not initiative._prefs(s)["enabled"] or outlook._paused(s, prefs)
-            or not outlook._news_allowed(s, prefs, data) or not world_news.available(outlook._hosts(s))):
-        return "主动联系或公开新闻阅读未开启，或相关权限已暂停。未设置每日简报。"
+        origin, minute, topic, start = active
+        route["brief_status"] = origin.id
+        return _description(topic, minute, start) + "。发送「取消每日简报」可关闭。"
     source = json.loads(turn.payload)
+    refs = references if references is not None else source["source_ids"]
+    schedule = None
+    if kind == "schedule":
+        plan = intent.request(words)
+        start = _start(turn.created_at, plan.tomorrow)
+        if plan.minute is None or plan.confirm:
+            return _draft(route, plan, start, data)
+        schedule = plan, start
+    elif kind != "cancel":
+        schedule = _followup(s, turn, source, data, words, refs, route)
+        if isinstance(schedule, str) and schedule != "cancel":
+            return schedule
+    if kind == "cancel" or schedule == "cancel":
+        if data.get("brief_turn") and not _save(db, s, row, data, None):
+            return "无法核实取消结果，原有简报订阅不变。"
+        return "已取消每日简报。"
+    if not schedule:
+        route["brief_unparsed"] = True
+        return "本次未设置。请用北京时间，例如「每天08:30给我发科技简报」。"
+    if reason := capability_center.news_block(s, data):
+        return reason + "未设置每日简报。"
     sid = source.get("session_id") or "legacy"
     session = s.get(Record, sid)
     if (initiative._private(source) or (session and initiative._private(json.loads(session.payload)))
-            or not initiative._live_refs(s, source["source_ids"], initiative._suppressed(s))):
+            or not _visible(s, refs, initiative._suppressed(s))):
         return "当前话题不允许主动联系，未设置每日简报。"
+    plan, start = schedule
+    confirmed = dict(topic=plan.topic, minute=plan.minute, start=start)
+    if not _save(db, s, row, data, turn.id, _receipt(turn.id, source, refs, confirmed)):
+        return "无法核实订阅结果，未设置每日简报。"
     route["daily_brief"] = True
-    data["brief_turn"] = turn.id
-    outlook._save(db, s, row, data)
-    return (f"已设置每天北京时间 {minute // 60:02}:{minute % 60:02} 的{topic}简报，替换之前的订阅。"
+    route["brief_schedule"] = confirmed
+    return (f"已设置{_description(plan.topic, plan.minute, start)}，替换之前的订阅。"
             "只在之后两小时内空闲且有新报道时发到本话题，遵守静默和联系额度。发「取消每日简报」可关闭。")
 
 
@@ -147,8 +306,10 @@ def due(s, current):
     active = _subscription(s, data)
     if not active:
         return
-    origin, minute, topic = active
+    origin, minute, topic, start = active
     local = current.astimezone(initiative.ZONE)
+    if start and local.date() < date.fromisoformat(start):
+        return
     if not 0 <= local.hour * 60 + local.minute - minute < 120:
         return
     key = f"news_brief:{local.date()}"

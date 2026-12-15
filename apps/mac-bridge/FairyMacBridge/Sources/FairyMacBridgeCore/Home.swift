@@ -9,7 +9,7 @@ enum HomeOperation: Equatable {
 }
 
 private let denied = BridgeError(errorDescription: "mac_home_action_denied")
-private let mismatch = BridgeError(errorDescription: "focus_mismatch")
+let mismatch = BridgeError(errorDescription: "focus_mismatch")
 private let unavailable = BridgeError(errorDescription: "home_source_unavailable")
 private let accessibility = BridgeError(errorDescription: "accessibility_permission_required")
 
@@ -24,6 +24,11 @@ struct HomeRequest: Decodable {
     var inode: UInt64?
     var postID: String?
     var expectedPID: pid_t?
+    var requireIdle: Bool?
+    var bindWindow: Bool?
+    var expectedWindow: String?
+    var visualState: Bool?
+    var prepareProbe: Bool?
 
     enum CodingKeys: String, CodingKey {
         case activity, action, path, control, device, inode
@@ -31,6 +36,67 @@ struct HomeRequest: Decodable {
         case postID = "post_id"
         case expectedPID = "expected_pid"
         case appPath = "app_path"
+        case requireIdle = "require_idle"
+        case bindWindow = "bind_window"
+        case expectedWindow = "expected_window"
+        case visualState = "visual_state"
+        case prepareProbe = "prepare_probe"
+    }
+
+    var calculatorScan: Bool {
+        visualState == true && action == "scan" && activity == "desktop" && bundleID == "com.apple.calculator"
+    }
+
+    var scanProof: String { calculatorScan ? "calculator_controls_observed" : "window_ocr_observed" }
+
+    // Only fixed markers and AX roles may reach stderr. Keep the public error
+    // on the last line for callers, never print labels, values or identifiers.
+    func calculatorDiagnostic(_ stage: StaticString, role: String? = nil, subrole: String? = nil) {
+        guard calculatorScan else { return }
+        let diagnostic = calculatorMarker(stage, role: role, subrole: subrole)
+        FileHandle.standardError.write(Data((diagnostic + "\n").utf8))
+    }
+
+    var needsWindowToken: Bool { bindWindow == true || visualState == true }
+
+    private func validToken(_ token: String) -> Bool {
+        let parts = token.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+            let pid = pid_t(parts[0]), pid > 0, let id = CGWindowID(parts[1]), id > 0
+        else { return false }
+        return token == "\(pid):\(id)"
+    }
+
+    func canWaitForNavigation(_ code: String, elapsed: Duration) -> Bool {
+        guard activity == "douyin", action == "open" else { return false }
+        return (code == "focus_mismatch" && elapsed < .seconds(1))
+            || (code == "document_mismatch" && elapsed < .seconds(4))
+    }
+
+    func response(
+        _ proof: String, labels: [String], postID: String? = nil, windowToken: String? = nil,
+        vision: VisualState? = nil
+    ) throws -> [String: Any] {
+        var result: [String: Any] = [
+            "activity": activity, "action": action, "bundle_id": bundleID,
+            "verification": proof, "focus_verified": true,
+        ]
+        if visualState == true {
+            guard action == "scan", proof == scanProof, let vision, vision.activity == activity
+            else { throw denied }
+            result["observation"] = ""
+            result["visual_state"] = vision.payload
+        } else {
+            result["observation"] = try observationSummary(labels)
+            if let postID { result["post_id"] = postID }
+        }
+        if requireIdle == true { result["idle_guarded"] = true }
+        if needsWindowToken {
+            guard let windowToken, validToken(windowToken), expectedWindow == nil || expectedWindow == windowToken
+            else { throw BridgeError(errorDescription: "document_mismatch") }
+            result["window_token"] = windowToken
+        }
+        return result
     }
 
     // A native board can own the key window without a first responder. This
@@ -39,6 +105,7 @@ struct HomeRequest: Decodable {
         guard standard, !sensitive, error == .noValue || error == .attributeUnsupported else {
             return false
         }
+        if calculatorScan { return true }
         switch (activity, bundleID, action) {
         case ("music", "com.apple.QuickTimePlayerX", "observe"),
             ("video", "com.apple.QuickTimePlayerX", "observe"),
@@ -55,13 +122,35 @@ struct HomeRequest: Decodable {
     func acceptsAppFocus(
         _ error: AXError, pid: pid_t, owner: pid_t, frontmost: Bool?, main: Bool
     ) -> Bool {
-        guard error == .cannotComplete, pid > 0, owner == pid else { return false }
+        guard pid > 0, owner == pid else { return false }
+        if error == .noValue {
+            return visualState == true && action == "scan" && main && frontmost == true
+        }
+        guard error == .cannotComplete else { return false }
         if let frontmost { return frontmost }
         return main && (action == "observe" || action == "scan")
     }
 
     func operation(isGame: Bool = false) throws -> HomeOperation {
         guard !bundleID.isEmpty, control == nil || action == "click" else { throw denied }
+        if prepareProbe == true {
+            guard action == "observe", requireIdle == true, !needsWindowToken,
+                activity == "douyin" || (activity == "desktop" && mayInspectTree(bundleID))
+            else { throw denied }
+        }
+        if visualState == true {
+            guard action == "scan", activity == "douyin" || activity == "game" || calculatorScan
+            else { throw denied }
+        }
+        if bindWindow == true {
+            guard activity == "douyin", ["open", "observe", "next"].contains(action),
+                action != "next" || (expectedWindow != nil && postID != nil)
+            else { throw denied }
+        }
+        if let expectedWindow {
+            guard needsWindowToken, action != "open", validToken(expectedWindow)
+            else { throw denied }
+        }
         if let postID {
             guard activity == "douyin", ["open", "next"].contains(action), isPostID(postID) else { throw denied }
         }
@@ -102,6 +191,7 @@ struct HomeRequest: Decodable {
         case (_, "open"): return .open
         case (_, "observe"): return .observe
         case ("game", "scan"), ("douyin", "scan"): return .scan
+        case ("desktop", "scan") where calculatorScan: return .scan
         case ("douyin", "next"), ("game", "down"): return .key(125)
         case ("douyin", "previous"), ("game", "up"): return .key(126)
         case ("game", "left"): return .key(123)
@@ -151,16 +241,17 @@ func loginRequired(_ labels: [String]) -> Bool {
     return labels.contains { label in prompts.contains { label.localizedCaseInsensitiveContains($0) } }
 }
 
-struct HomeFocus {
+struct HomeFocus: Equatable {
     let bundleID: String
     let pid: pid_t
     var document: String?
     var role: String?
+    var excludedDisplay = false
     var secure = false
     var login = false
     var webURL: String?
 
-    func validate(_ request: HomeRequest, expectedPID: pid_t) throws {
+    func validate(_ request: HomeRequest, expectedPID: pid_t, verifiedKeypad: Bool = false) throws {
         guard bundleID == request.bundleID, pid == expectedPID else { throw mismatch }
         if request.activity == "douyin" {
             let current = try feedID(document: document, webURL: webURL)
@@ -169,7 +260,10 @@ struct HomeFocus {
             }
         }
         if login { throw BridgeError(errorDescription: "login_required") }
-        if secure { throw BridgeError(errorDescription: "unsafe_focus") }
+        if secure {
+            request.calculatorDiagnostic("secure")
+            throw BridgeError(errorDescription: "unsafe_focus")
+        }
         if !["open", "observe", "click"].contains(request.action) {
             let safe = [
                 "AXWindow", "AXWebArea", "AXGroup", "AXScrollArea", "AXImage",
@@ -177,16 +271,19 @@ struct HomeFocus {
             ]
             let boardTile = request.action == "scan" && request.activity == "game"
                 && bundleID == "com.apple.Chess" && role == "AXButton"
-            if !safe.contains(role ?? "") && !boardTile
+            let calculatorRead = request.calculatorScan && (
+                role == "AXButton" || excludedDisplay || (role == "AXUnknown" && verifiedKeypad))
+            if !safe.contains(role ?? "") && !boardTile && !calculatorRead
                 && !(request.activity == "read" && role == "AXTextArea")
             {
+                request.calculatorDiagnostic("focused_role", role: role)
                 throw BridgeError(errorDescription: "unsafe_focus")
             }
         }
     }
 }
 
-private func focusedElement(
+func focusedElement(
     _ root: AXUIElement, _ key: String, corroborate: ((AXError) -> AXUIElement?)? = nil
 ) throws -> AXUIElement {
     var value: CFTypeRef?
@@ -214,10 +311,63 @@ func matchesCalculatorControl(_ control: String, labels: [String]) -> Bool {
     return labels.contains { label in allowed.contains { label.caseInsensitiveCompare($0) == .orderedSame } }
 }
 
+// Keep live AX identities local to one command. Compare both the document
+// and focused element since tabs and inputs can change within a single PID.
+struct InputTarget<Node> {
+    var window: Node
+    var element: Node
+    var focus: HomeFocus
+    var webArea: Node?
+    var button: Node?
+    var token: String?
+    var controls: VisualControls?
+
+    func verify(against fresh: Self, equal: (Node, Node) -> Bool) throws {
+        func same(_ left: Node?, _ right: Node?) -> Bool {
+            switch (left, right) {
+            case (nil, nil): return true
+            case let (a?, b?): return equal(a, b)
+            default: return false
+            }
+        }
+        guard token == fresh.token, focus.document == fresh.focus.document,
+            focus.webURL == fresh.focus.webURL, same(webArea, fresh.webArea)
+        else { throw BridgeError(errorDescription: "document_mismatch") }
+        guard equal(window, fresh.window), equal(element, fresh.element),
+            focus == fresh.focus, same(button, fresh.button)
+        else { throw mismatch }
+        guard controls == fresh.controls else { throw BridgeError(errorDescription: "unsafe_focus") }
+    }
+
+    func dispatch(
+        against fresh: Self, equal: (Node, Node) -> Bool, check: () throws -> Void, perform: () -> Bool
+    ) throws {
+        try verify(against: fresh, equal: equal)
+        try check()
+        guard perform() else { throw BridgeError(errorDescription: "outcome_unknown") }
+    }
+}
+
+func calculatorButton<Node>(_ matches: [Node], complete: Bool, eligible: (Node) -> Bool) throws -> Node {
+    guard complete, matches.count == 1, let button = matches.first, eligible(button)
+    else { throw BridgeError(errorDescription: "mac_home_control_unavailable") }
+    return button
+}
+
+private func buttonLabels(_ element: AXUIElement) -> [String] {
+    [kAXTitleAttribute, kAXDescriptionAttribute].compactMap {
+        textValue(attribute(element, $0 as CFString))
+    }
+}
+
 private struct WindowContent {
-    var window: AXUIElement?
+    var target: InputTarget<AXUIElement>?
     var labels: [String] = []
-    var button: AXUIElement?
+    var buttons: [AXUIElement] = []
+    var enabledButtons: [[String]] = []
+    var chessSquares = Set<AXUIElement>()
+    var calculatorDisplays: [AXUIElement] = []
+    var truncated = false
     var webArea: AXUIElement?
     var ambiguousPage = false
     var sensitive = false
@@ -225,14 +375,43 @@ private struct WindowContent {
 
     // Read static labels only. Never export editable values, another browser tab,
     // the system-wide tree, or any chat content from a general-purpose app.
-    mutating func inspect(_ window: AXUIElement, request: HomeRequest) {
+    mutating func inspect(_ window: AXUIElement, request: HomeRequest) throws {
         guard request.activity != "desktop" || request.bundleID == "com.apple.calculator" else { return }
+        let visual = request.visualState == true
+        let budget = visual ? 512 : 240
+        var visited = Set<AXUIElement>()
         var queue = [(window, false)]
         var index = 0
-        while index < queue.count && index < 240 {
+        while index < queue.count && index < budget {
             let (element, inWebArea) = queue[index]
             index += 1
+            if request.calculatorScan, !visited.insert(element).inserted { continue }
             let role = textValue(attribute(element, kAXRoleAttribute as CFString))
+            if visual {
+                let subrole = textValue(attribute(element, kAXSubroleAttribute as CFString))
+                // A Calculator display can be an AX text control. Exclude its entire
+                // subtree. This mode never captures pixels, reads values or posts input.
+                if request.calculatorScan, role == "AXTextField" || role == "AXTextArea",
+                    subrole == nil || subrole == "" || subrole == "AXStandardTextField",
+                    let owner = attribute(element, kAXWindowAttribute as CFString), CFEqual(window, owner)
+                {
+                    calculatorDisplays.append(element)
+                    continue
+                }
+                if role == "AXTextField", subrole == "AXSearchField", request.activity == "douyin", inWebArea,
+                    let owner = attribute(element, kAXWindowAttribute as CFString),
+                    request.maySkipSearchField(
+                        inPage: inWebArea, sameWindow: CFEqual(window, owner), role: role, subrole: subrole,
+                        focused: attribute(element, kAXFocusedAttribute as CFString) as? Bool,
+                        characters: attribute(element, kAXNumberOfCharactersAttribute as CFString) as? Int)
+                {
+                    continue
+                }
+                guard role != nil, !unsafeVisualElement(role: role, subrole: subrole) else {
+                    request.calculatorDiagnostic("blocked_role", role: role, subrole: subrole)
+                    throw BridgeError(errorDescription: "unsafe_focus")
+                }
+            }
             if ["AXSheet", "AXDialog", "AXTextField", "AXTextArea", "AXComboBox"].contains(role) {
                 sensitive = true
             }
@@ -248,23 +427,32 @@ private struct WindowContent {
                 webArea = element
             }
             if request.activity != "douyin" || web {
-                if role == "AXStaticText",
+                if !request.calculatorScan, role == "AXStaticText",
                     let text = textValue(attribute(element, kAXValueAttribute as CFString))
                 {
                     labels.append(String(text.prefix(160)))
                 } else if role == "AXButton" {
-                    let names = [kAXTitleAttribute, kAXDescriptionAttribute].compactMap {
-                        textValue(attribute(element, $0 as CFString))
-                    }
+                    let names = buttonLabels(element)
                     labels += names.map { String($0.prefix(80)) }
-                    if let control = request.control, matchesCalculatorControl(control, labels: names),
-                        attribute(element, kAXEnabledAttribute as CFString) as? Bool == true
+                    if visual, attribute(element, kAXEnabledAttribute as CFString) as? Bool == true,
+                        let owner = attribute(element, kAXWindowAttribute as CFString), CFEqual(owner, window)
                     {
-                        button = element
+                        enabledButtons.append(names)
+                        if request.bundleID == "com.apple.Chess", request.activity == "game",
+                            attribute(element, kAXSubroleAttribute as CFString) == nil
+                        {
+                            chessSquares.insert(element)
+                        }
+                    }
+                    if let control = request.control, matchesCalculatorControl(control, labels: names) {
+                        buttons.append(element)
                     }
                 }
             }
-            queue += children(element).prefix(min(60, 240 - queue.count)).map { ($0, web) }
+            let items = children(element)
+            let limit = min(visual ? 200 : 60, budget - queue.count)
+            if items.count > limit { truncated = true }
+            queue += items.prefix(limit).map { ($0, web) }
         }
     }
 }
@@ -275,9 +463,12 @@ private func checkActiveApp(_ request: HomeRequest, pid: pid_t, appURL: URL) thr
         app.bundleURL?.resolvingSymlinksInPath() == appURL.resolvingSymlinksInPath()
     else { throw mismatch }
     if request.action != "open" || request.activity == "douyin" {
-        let front = try focusedElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) {
+        let system = AXUIElementCreateSystemWide()
+        if request.visualState == true { AXUIElementSetMessagingTimeout(system, 0.4) }
+        let front = try focusedElement(system, kAXFocusedApplicationAttribute) {
             error in
-            guard error == .cannotComplete else { return nil }
+            guard error == .cannotComplete || (request.visualState == true && error == .noValue)
+            else { return nil }
             let target = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(target, 0.4)
             var owner: pid_t = 0
@@ -297,31 +488,42 @@ private func checkActiveApp(_ request: HomeRequest, pid: pid_t, appURL: URL) thr
     }
 }
 
+@MainActor
 private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> WindowContent {
+    try request.checkIdle(desktopIdle())
     try checkActiveApp(request, pid: pid, appURL: appURL)
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.4)
     let window = try focusedElement(root, kAXFocusedWindowAttribute)
+    var windowPID: pid_t = 0
+    guard AXUIElementGetPid(window, &windowPID) == .success, windowPID == pid else { throw mismatch }
+    if request.calculatorScan {
+        guard textValue(attribute(window, kAXSubroleAttribute as CFString)) == "AXStandardWindow",
+            attribute(window, kAXModalAttribute as CFString) as? Bool == false
+        else {
+            request.calculatorDiagnostic("window")
+            throw BridgeError(errorDescription: "unsafe_focus")
+        }
+    }
     var content = WindowContent()
-    content.window = window
-    content.inspect(window, request: request)
+    try content.inspect(window, request: request)
     // Re-read the focused window, element and document after traversing the tree.
     guard CFEqual(window, try focusedElement(root, kAXFocusedWindowAttribute)) else { throw mismatch }
     let focused = try focusedElement(root, kAXFocusedUIElementAttribute) { error in
-        var owner: pid_t = 0
         let standard =
-            AXUIElementGetPid(window, &owner) == .success && owner == pid
-            && textValue(attribute(window, kAXRoleAttribute as CFString)) == "AXWindow"
+            textValue(attribute(window, kAXRoleAttribute as CFString)) == "AXWindow"
             && textValue(attribute(window, kAXSubroleAttribute as CFString)) == "AXStandardWindow"
             && (attribute(window, kAXModalAttribute as CFString) as? Bool) == false
         return request.allowsWindowRead(error, standard: standard, sensitive: content.sensitive)
             ? window : nil
     }
     let role = textValue(attribute(focused, kAXRoleAttribute as CFString))
+    let excludedDisplay = request.calculatorScan && content.calculatorDisplays.contains { CFEqual($0, focused) }
     let secure =
         textValue(attribute(focused, kAXSubroleAttribute as CFString)) == "AXSecureTextField"
         || attribute(window, kAXModalAttribute as CFString) as? Bool == true
-    let document = textValue(attribute(window, kAXDocumentAttribute as CFString))
+    let rawDocument = attribute(window, kAXDocumentAttribute as CFString)
+    let document = (rawDocument as? URL)?.absoluteString ?? textValue(rawDocument)
     if request.activity == "douyin", content.ambiguousPage {
         throw BridgeError(errorDescription: "document_mismatch")
     }
@@ -335,12 +537,63 @@ private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> 
     }
     let focus = HomeFocus(
         bundleID: request.bundleID, pid: pid, document: document,
-        role: role, secure: secure, login: loginRequired(content.labels), webURL: webURL)
-    try focus.validate(request, expectedPID: pid)
+        role: role, excludedDisplay: excludedDisplay, secure: secure, login: loginRequired(content.labels),
+        webURL: webURL)
     if request.activity == "douyin" {
         content.postID = try feedID(document: document, webURL: webURL)
     }
+    var controls: VisualControls?
+    if request.visualState == true {
+        guard !content.ambiguousPage else { throw BridgeError(errorDescription: "document_mismatch") }
+        guard !content.truncated, !content.sensitive else {
+            request.calculatorDiagnostic("incomplete")
+            throw BridgeError(errorDescription: "unsafe_focus")
+        }
+        controls = try VisualControls(
+            activity: request.activity, labels: content.labels, buttons: content.enabledButtons,
+            chessSquares: content.chessSquares.count)
+    }
+    // On some SwiftUI Calculator windows the first responder is AXUnknown.
+    // Allow a read of the verified keypad only. Never use this for input or pixels.
+    var verifiedKeypad = false
+    if request.calculatorScan, role == "AXUnknown" {
+        var owner: pid_t = 0
+        let subrole = textValue(attribute(focused, kAXSubroleAttribute as CFString))
+        let parent = attribute(focused, kAXWindowAttribute as CFString)
+        guard AXUIElementGetPid(focused, &owner) == .success, owner == pid,
+            !unsafeVisualElement(role: role, subrole: subrole),
+            parent.map({ CFEqual($0, window) }) ?? true,
+            CFEqual(window, try focusedElement(root, kAXFocusedWindowAttribute))
+        else {
+            request.calculatorDiagnostic("focus_owner", role: role, subrole: subrole)
+            throw mismatch
+        }
+        verifiedKeypad = controls?.names.contains("keypad") == true
+        if !verifiedKeypad {
+            let count = content.enabledButtons.count
+            FileHandle.standardError.write(Data("calculator: incomplete_keypad buttons=\(count)\n".utf8))
+        }
+    }
+    try focus.validate(request, expectedPID: pid, verifiedKeypad: verifiedKeypad)
+    let token = request.needsWindowToken ? try activeWindowToken(request, pid: pid, window: window) : nil
+    var button: AXUIElement?
+    if let control = request.control {
+        button = try calculatorButton(content.buttons, complete: !content.truncated) { item in
+            guard let parent = attribute(item, kAXWindowAttribute as CFString), CFEqual(parent, window),
+                textValue(attribute(item, kAXRoleAttribute as CFString)) == "AXButton",
+                attribute(item, kAXEnabledAttribute as CFString) as? Bool == true
+            else { return false }
+            return matchesCalculatorControl(control, labels: buttonLabels(item))
+        }
+    }
+    guard CFEqual(window, try focusedElement(root, kAXFocusedWindowAttribute)) else { throw mismatch }
+    if !["open", "observe", "scan"].contains(request.action) {
+        guard CFEqual(focused, try focusedElement(root, kAXFocusedUIElementAttribute)) else { throw mismatch }
+    }
+    content.target = InputTarget(window: window, element: focused, focus: focus,
+                                 webArea: content.webArea, button: button, token: token, controls: controls)
     try checkActiveApp(request, pid: pid, appURL: appURL)
+    try request.checkIdle(desktopIdle())
     return content
 }
 
@@ -350,6 +603,7 @@ private func launch(_ request: HomeRequest, appURL: URL) async throws -> pid_t {
     config.activates = true
     let url = try request.launchURL()
     let launched: NSRunningApplication
+    try request.checkIdle(desktopIdle())
     do {
         if let url {
             launched = try await NSWorkspace.shared.open(
@@ -360,8 +614,11 @@ private func launch(_ request: HomeRequest, appURL: URL) async throws -> pid_t {
     } catch {
         throw BridgeError(errorDescription: "application_launch_failed")
     }
-    let deadline = Date().addingTimeInterval(4)
-    while !launched.isActive && Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+    while !launched.isActive && ContinuousClock.now < deadline {
+        try request.checkIdle(desktopIdle())
+        try await Task.sleep(for: .milliseconds(50))
+    }
     return launched.processIdentifier
 }
 
@@ -373,11 +630,18 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
     guard let url = explicit ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: request.bundleID),
         let bundle = Bundle(url: url), bundle.bundleIdentifier == request.bundleID
     else { throw BridgeError(errorDescription: "application_not_found") }
+    if request.calculatorScan,
+        url.resolvingSymlinksInPath().path != "/System/Applications/Calculator.app"
+    { throw denied }
     let category = bundle.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String ?? ""
     let operation = try request.operation(
         isGame: category.hasPrefix("public.app-category.")
             && (category.hasSuffix("-games") || category == "public.app-category.games"))
     try connectWindowServer()
+    // Preserve the very first foreground identity. A later loss of focus
+    // during normal observation must never authorize a launch.
+    let initial = request.prepareProbe == true ? NSWorkspace.shared.frontmostApplication : nil
+    try request.checkIdle(desktopIdle())
     if operation != .open || request.activity == "douyin" {
         guard AXIsProcessTrusted() else { throw accessibility }
     }
@@ -386,23 +650,43 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
         pid = try await launch(request, appURL: url)
     } else {
         guard let active = NSWorkspace.shared.frontmostApplication else { throw mismatch }
+        if request.prepareProbe == true {
+            guard let initial, initial.processIdentifier == active.processIdentifier,
+                initial.bundleIdentifier == active.bundleIdentifier, initial.isActive
+            else { throw mismatch }
+            if active.bundleIdentifier != request.bundleID {
+                try await request.confirmOtherApp(active)
+            }
+        }
         pid = active.processIdentifier
     }
-    try checkActiveApp(request, pid: pid, appURL: url)
     var content = WindowContent()
     if operation == .open && request.activity == "douyin" {
-        // The browser may still be displaying the preceding tab during navigation.
-        let deadline = Date().addingTimeInterval(4)
+        // Launch only once. AX can lag behind activation or still show the
+        // previous tab. Only read again, never try to reclaim focus.
+        let start = ContinuousClock.now
         while true {
             do {
                 content = try inspect(request, pid: pid, appURL: url)
                 break
-            } catch  where error.localizedDescription == "document_mismatch" && Date() < deadline {
+            } catch where request.canWaitForNavigation(
+                error.localizedDescription, elapsed: start.duration(to: .now))
+            {
                 try await Task.sleep(for: .milliseconds(200))
             }
         }
-    } else if operation != .open && operation != .scan && operation != .startPlayer {
+    } else if operation == .open || operation == .scan || operation == .startPlayer {
+        try checkActiveApp(request, pid: pid, appURL: url)
+    } else {
         content = try inspect(request, pid: pid, appURL: url)
+    }
+    func dispatch(_ perform: (InputTarget<AXUIElement>) -> Bool) throws {
+        guard let initial = content.target,
+            let fresh = try inspect(request, pid: pid, appURL: url).target
+        else { throw mismatch }
+        try initial.dispatch(against: fresh, equal: { CFEqual($0, $1) }, check: {
+            try request.checkIdle(desktopIdle())
+        }) { perform(fresh) }
     }
     let proof: String
     switch operation {
@@ -411,21 +695,24 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
         try pressPlay(pid: pid, path: path) {
             try checkActiveApp(request, pid: pid, appURL: url)
             _ = try request.launchURL()
+            try request.checkIdle(desktopIdle())
         }
         proof = "button_pressed"
     case .open: proof = "foreground_verified"
     case .observe: proof = "foreground_observed"
     case .scan:
-        content.labels = try await scanWindow(request, pid: pid) {
-            guard let window = try inspect(request, pid: pid, appURL: url).window else { throw mismatch }
-            return window
+        let scan = try await scanWindow(request, pid: pid) {
+            guard let target = try inspect(request, pid: pid, appURL: url).target else { throw mismatch }
+            return target
         }
-        proof = "window_ocr_observed"
+        try request.checkIdle(desktopIdle())
+        return try request.response(
+            request.scanProof, labels: scan.labels, windowToken: scan.token, vision: scan.vision)
     case .button:
-        try checkActiveApp(request, pid: pid, appURL: url)
-        guard let button = content.button,
-            AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
-        else { throw BridgeError(errorDescription: "mac_home_control_unavailable") }
+        try dispatch { target in
+            guard let button = target.button else { return false }
+            return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+        }
         proof = "button_pressed"
     case .key(let key):
         guard CGPreflightPostEventAccess() else { throw accessibility }
@@ -434,35 +721,32 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
         else { throw BridgeError(errorDescription: "mac_home_input_failed") }
         down.flags = []
         up.flags = []
-        try checkActiveApp(request, pid: pid, appURL: url)
-        down.postToPid(pid)
-        up.postToPid(pid)
+        try dispatch { _ in
+            down.postToPid(pid)
+            up.postToPid(pid)
+            return true
+        }
         proof = "input_posted_effect_unverified"
     }
     if operation != .open && operation != .observe && operation != .scan && operation != .startPlayer {
-        try await Task.sleep(for: .milliseconds(250))
         do {
+            try await Task.sleep(for: .milliseconds(250))
             // A guarded "next" requires the old post before input. The new ID
             // is sampled separately by the caller, never inferred from a key.
             var afterRequest = request
             afterRequest.postID = nil
+            afterRequest.control = nil
             let after = try inspect(afterRequest, pid: pid, appURL: url)
-            guard let beforeWindow = content.window, let afterWindow = after.window,
-                CFEqual(beforeWindow, afterWindow)
+            guard let beforeWindow = content.target, let afterWindow = after.target,
+                CFEqual(beforeWindow.window, afterWindow.window), beforeWindow.token == afterWindow.token
             else { throw mismatch }
             content = after
-        } catch  where error.localizedDescription == "login_required" {
-            throw error
         } catch {
             // An event already left this process. Do not signal a safe retry.
             throw BridgeError(errorDescription: "outcome_unknown")
         }
     }
-    var response: [String: Any] = [
-        "activity": request.activity, "action": request.action, "bundle_id": request.bundleID,
-        "verification": proof, "focus_verified": true,
-        "observation": try observationSummary(content.labels),
-    ]
-    if let postID = content.postID { response["post_id"] = postID }
-    return response
+    let dispatched = operation != .open && operation != .observe && operation != .scan
+    try request.checkIdle(desktopIdle(), dispatched: dispatched)
+    return try request.response(proof, labels: content.labels, postID: content.postID, windowToken: content.target?.token)
 }

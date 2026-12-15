@@ -1,11 +1,11 @@
-"""Private improvement journal. Only a verified, finite reminder rule can go live."""
+"""Private improvement journal for verified reminder rules and local model guidance."""
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 
 from sqlalchemy import select
 
-from . import growth_lab
+from . import growth_lab, growth_reflection
 from .service import fail
 from .store import Record, now, uid
 
@@ -16,6 +16,11 @@ _LIMIT = 80
 _DAILY = 8
 _LEASE = timedelta(minutes=3)
 ISSUES = {
+    "unverified_action": ("核对办事结果", "回复声称完成或承诺执行，但没有相应操作回执。"),
+    "false_denial": ("核对能力说明", "模型否认了已有能力。已用本机能力和当前配置纠正答复。"),
+    "missed_action": ("检查漏办的请求", "可能遗漏了办事请求，已要求澄清。"),
+    "plan_mismatch": ("核对任务理解", "模型提议的事项和时间无法逐项核实，整组暂缓执行。"),
+    "unparsed_briefing": ("检查简报订阅", "识别出每日简报请求，未能可靠确定订阅条件。"),
     "missing_receipt": ("核对提醒回执", "回复提到提醒能力或完成结果，但没有对应的建卡记录。"),
     "model_failed": ("检查回答失败", "对话处理出错，当前回合没有完成。"),
     "unparsed_schedule": ("改进时间和事项识别", "有提醒意图，未能可靠地匹配时间和事项。"),
@@ -100,7 +105,8 @@ def record(db, s, issue):
     for row in tasks:
         data = json.loads(row.payload)
         if data["issue"] == issue:
-            if row.status in ("rejected", "rolled_back", "active"):
+            if row.status in ("rejected", "rolled_back") or (
+                    row.status == "active" and issue not in growth_reflection.LESSONS):
                 return
             data["occurrences"] += 1
             _save(db, s, row, data, row.status, data["summary"])
@@ -115,6 +121,8 @@ def record(db, s, issue):
 
 def _valid(data):
     report = data.get("report")
+    if data["issue"] in growth_reflection.LESSONS:
+        return growth_reflection.valid(data["issue"], report)
     return (growth_lab.allowed(data["issue"]) and growth_lab.valid(report)
             and report["alias"] == data["issue"])
 
@@ -138,7 +146,7 @@ def _view(row, mode):
     issue = data["issue"]
     title, reason = ISSUES.get(issue, ("理解「" + issue + "」", "这类定时提醒需要先确认，尝试学习这一种说法。"))
     report = data.get("report", {})
-    kind = "rule" if growth_lab.allowed(issue) else "draft"
+    kind = "rule" if growth_lab.allowed(issue) or issue in growth_reflection.LESSONS else "draft"
     summary = data["summary"]
     if kind == "rule" and row.status == "review" and not _valid(data):
         summary = "试验所用源码或产物已变化，需要重新测试。"
@@ -161,12 +169,27 @@ def _healthy(data):
     if not _valid(data):
         return False
     alias = data["issue"]
+    if alias in growth_reflection.LESSONS:
+        return True
     try:
         sample = "明晚八点读书，" + alias
         return (growth_lab.normalize(sample, alias) == "明晚八点读书，记得提醒我"
                 and growth_lab.normalize("不用" + sample, alias) == "不用" + sample)
     except Exception:
         return False
+
+
+def verified_lessons(db):
+    """Only load vetted repository strings, never instructions stored in the journal."""
+    with db.sessions() as s:
+        if settings(s)[0] == "off":
+            return []
+        lessons = []
+        for row in s.scalars(_query(_TASK).where(Record.status == "active")):
+            data = json.loads(row.payload)
+            if data["issue"] in growth_reflection.LESSONS and _valid(data):
+                lessons.append(growth_reflection.LESSONS[data["issue"]])
+        return lessons
 
 
 def active(db, s, alias):
@@ -184,7 +207,9 @@ def active(db, s, alias):
 
 def _activate(db, s, row, data):
     if _healthy(data):
-        _save(db, s, row, data, "active", "已通过隔离回放与运行检查。只对今后符合条件的单次提醒生效。")
+        summary = ("已启用本地回答提示，不会修改权限或重放旧请求。" if data["issue"] in growth_reflection.LESSONS
+                   else "已通过隔离回放与运行检查。只对今后符合条件的单次提醒生效。")
+        _save(db, s, row, data, "active", summary)
     else:
         _save(db, s, row, data, "failed", "源码、补丁或运行检查不一致，未启用。")
 
@@ -251,9 +276,12 @@ def cycle(db):
     if not job:
         return
     task_id, token, issue, revision = job
-    language = growth_lab.allowed(issue)
+    guidance = issue in growth_reflection.LESSONS
+    language = growth_lab.allowed(issue) or guidance
     try:
-        if language:
+        if guidance:
+            report = growth_reflection.build(issue)
+        elif language:
             report = growth_lab.build(issue)
         else:
             from . import growth_developer

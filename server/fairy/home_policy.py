@@ -224,6 +224,10 @@ HELP = {
     "document_mismatch": "前台文档和目标不一致，请帮我确认打开的文件。",
     "unsafe_focus": "输入焦点不适合操作，请帮我检查当前窗口。",
     "window_ocr_unavailable": "无法精确识别这个窗口，请确认窗口未被最小化。",
+    "desktop_guard_required": "当前 Mac 桥接版本不支持桌面操作计划，请先更新桥接程序。",
+    "desktop_vision_required": "当前 Mac 桥接版本不支持窗口观察，请先更新桥接程序。",
+    "visual_unstable": "目标窗口连续变化，未能确认状态。已停止后续步骤。",
+    "visual_condition_unmet": "未确认你指定的窗口条件，已停止后续步骤。",
     "mac_home_control_unavailable": "当前没有可操作的按钮，请核对应用界面。",
     "mac_home_action_denied": "应用与动作不匹配，请在家中选择合适的应用。",
     "application_required": "请在家中选定应用。",
@@ -231,7 +235,7 @@ HELP = {
     "application_launch_failed": "请检查目标应用能否在这台 Mac 上打开。",
     "resource_low": "后端 Mac 内存或磁盘空间不足，请先检查可用空间。",
     "gui_unavailable": "后端 Mac 还没有可用的桌面会话，请先登录这台电脑。",
-    "focus_mismatch": "当前窗口已经切换，请先检查前台应用。",
+    "focus_mismatch": "我没能确认目标窗口在前台，已停止操作。切回原窗口后可以复检，我不会自动重做。",
     "source_revoked": "这份材料已经撤回，请换一份，或手动确认重新收录。",
 }
 

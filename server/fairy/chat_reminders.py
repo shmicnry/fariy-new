@@ -124,8 +124,19 @@ def consume_draft(session, draft_id):
     if not row or row.status != "completed":
         return False
     data = json.loads(row.payload)
-    if (data.get("reminder") or {}).get("state") != "pending" or data.get("hidden_roles"):
+    draft = data.get("reminder") or {}
+    if draft.get("state") != "pending" or data.get("hidden_roles"):
         return False
+    # Check all prior versions under the same writer lock as the new receipt.
+    # A deleted request cannot be authorized by its still-visible rewording.
+    if sources := draft.get("proposal_ids"):
+        visible = session.scalars(select(Record.id).where(
+            Record.id.in_(sources), Record.kind == "turn", Record.scope == "owner", Record.status == "completed",
+            sql("coalesce(payload::jsonb->'hidden_roles', '[]'::jsonb) = '[]'::jsonb"),
+            sql("coalesce(payload::jsonb->>'session_id','legacy') = :topic").bindparams(topic=data.get("session_id") or "legacy"),
+        )).all()
+        if len(visible) != len(sources):
+            return False
     data["reminder"] = {"state": "resolved"}
     row.payload = json.dumps(data, ensure_ascii=False)
     row.revision += 1
@@ -470,6 +481,8 @@ def finish_chat_reminder(service, turn, timezone_name=None):
     if question:
         if snapshot:
             reminder["suggested_source"] = snapshot
+        if draft_id:
+            reminder["proposal_ids"] = [*previous.get("proposal_ids", []), draft_id]
         reminder.update(state="pending", expression=expression, options=clarification_options(expression, instant))
         reply = f"关于“{task}”，{question}（{zone_label}）"
     elif due is None:

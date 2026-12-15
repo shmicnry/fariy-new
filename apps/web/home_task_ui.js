@@ -33,6 +33,7 @@ const advice = {
     login_required: '请在后端 Mac 上完成登录，再重新检查任务。'
 };
 const stamp = value => new Date(value).toLocaleString();
+const desktopPlan = task => task.desktop_plan === true || Object.hasOwn(task.approval || {}, 'plan');
 
 export async function taskPanel({ui, space, state, bar, note, section, select, input}) {
     const {el, button, api, showToast} = ui;
@@ -41,6 +42,7 @@ export async function taskPanel({ui, space, state, bar, note, section, select, i
     const prefs = state.preferences;
     const knowledge = state.knowledge.filter(item => (item.space || 'life') === space);
     const title = task => {
+        if (desktopPlan(task)) return 'Mac 桌面操作计划';
         if (task.kind === 'learn') {
             const source = knowledge.find(item => item.id === task.knowledge_id);
             return source ? '学习《' + source.title + '》第 ' + source.version + ' 版' : '资料学习';
@@ -83,14 +85,25 @@ export async function taskPanel({ui, space, state, bar, note, section, select, i
         try {
             const item = await api('home/tasks/' + task.id);
             box.replaceChildren(el('h4', '任务进度 · ' + labels[item.status]));
-            const help = item.approval && await ui.requests?.forTask(item.id);
+            // A legacy approval describes only the first action of a desktop plan.
+            const plan = desktopPlan(task) || desktopPlan(item);
+            const pending = plan && item.status === 'awaiting_approval';
+            let help;
+            try {
+                if (item.approval || pending) help = await ui.requests?.forTask(item.id);
+            } catch (error) {
+                if (!plan) throw error;
+            }
             if (help) {
+                if (pending && typeof item.approval?.plan === 'string') box.append(el('p', item.approval.plan));
                 box.append(note('该任务需要在求助卡中确认。'),
                     button('前往求助卡', () => ui.requests.open(help.id), 'secondary'));
-                if (help.status === 'expired' && !help.actions?.length) {
+                if (help.status === 'expired' && !help.actions?.length && !(plan && item.attempts > 0)) {
                     box.append(change(item, 'recheck', '重新检查'));
                 }
-            } else if (item.approval) {
+            } else if (pending) {
+                box.append(note('请到「求助与授权」查看完整计划并确认。'));
+            } else if (!plan && item.approval) {
                 const a = item.approval;
                 const source = state.sources?.find(file => file.id === a.source);
                 const target = a.url || [names[a.activity], commands[a.action], a.application || '按已授权应用匹配',
@@ -107,20 +120,24 @@ export async function taskPanel({ui, space, state, bar, note, section, select, i
         }
     };
     function row(task) {
+        const plan = desktopPlan(task);
+        const attempted = plan && task.attempts > 0 && ['blocked', 'failed', 'paused'].includes(task.status);
         const item = el('article', undefined, 'memory-row');
         const box = el('div');
         box.setAttribute('aria-live', 'polite');
         const actions = bar(button('查看任务详情', () => detail(task, box), 'secondary'));
         item.append(el('h4', title(task) + ' · ' + labels[task.status]),
             note('计划 ' + stamp(task.due_at) + ' · 检查点 ' + task.checkpoint + ' · 尝试 ' + task.attempts + ' 次'));
-        if (task.code) item.append(note(advice[task.code] || '请检查来源与权限，核实后再继续。'));
+        if (attempted) {
+            item.append(note('这项计划已尝试执行。请先核对 Mac 上的结果，仍需操作时请在对话中提交新计划。'));
+        } else if (task.code) item.append(note(advice[task.code] || '请检查来源与权限，核实后再继续。'));
         const local = task.kind !== 'activity' || (task.action === 'start' && ['game', 'read'].includes(task.activity));
         if (task.status === 'queued' || (task.status === 'running' && local)) {
             actions.append(change(task, 'pause', '暂停任务'));
         }
-        if (task.status === 'paused') actions.append(change(task, 'resume', '继续任务', 'primary'));
-        if (['blocked', 'failed', 'unknown'].includes(task.status)) {
-            actions.append(change(task, 'recheck', '重新检查'));
+        if (!attempted && task.status === 'paused') actions.append(change(task, 'resume', '继续任务', 'primary'));
+        if (!attempted && ['blocked', 'failed', 'unknown'].includes(task.status)) {
+            actions.append(change(task, 'recheck', plan && task.status === 'unknown' ? '只核对回执' : '重新检查'));
         }
         if (!['cancelled', 'completed'].includes(task.status)) actions.append(change(task, 'cancel', '取消任务', 'danger'));
         item.append(actions, box);

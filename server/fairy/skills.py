@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import desktop_control
 from .mac_bridge import MacBridge
 from .service import Service, fail
 from .store import view
@@ -230,6 +231,12 @@ class SkillService(Service):
             if not data.get("installed") or not data.get("enabled"):
                 fail(409, "skill_not_enabled")
             grant = self._active_grant(session, data)
+            # Bind the invocation before it can wait in the thread pool.
+            desktop_revision = (
+                desktop_control.require_available(session)
+                if data["implementation"] in ("mac_open_app", "mac_ax_tree")
+                else None
+            )
             invocation = self.db.add(
                 session,
                 "owner",
@@ -250,11 +257,13 @@ class SkillService(Service):
                 result = await asyncio.to_thread(MacBridge(self).status)
             elif data["implementation"] == "mac_ax_tree":
                 result = await asyncio.to_thread(
-                    MacBridge(self).ax_tree, body.query.strip() or None
+                    MacBridge(self).ax_tree,
+                    body.query.strip() or None,
+                    desktop_revision=desktop_revision,
                 )
             elif data["implementation"] == "mac_open_app":
                 result = await asyncio.to_thread(
-                    MacBridge(self).open_app, body.query.strip()
+                    MacBridge(self).open_app, body.query.strip(), desktop_revision=desktop_revision
                 )
             elif data["implementation"] == "mac_create_file":
                 if body.content is None:
@@ -354,6 +363,8 @@ class SkillService(Service):
             else:
                 fail(409, "skill_implementation_not_available")
             with self.db.tx() as session:
+                if data["implementation"] == "mac_ax_tree":
+                    desktop_control.require_available(session, desktop_revision)
                 # Re-validate the grant at completion: expiry or revocation
                 # during execution must withhold the result.
                 fresh_grant = self.get(session, grant.id, "skill_grant")

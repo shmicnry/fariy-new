@@ -1,0 +1,156 @@
+"""Live capability descriptions for the owner. Reading them never grants permission."""
+from subprocess import SubprocessError
+from typing import NamedTuple
+
+from sqlalchemy import select
+
+from . import chat_capabilities, desktop_control, home, home_spaces, initiative, outlook, world_news
+from .store import Record
+
+
+_LABELS = {
+    "cards": "卡片排版、便笺、纪念日和事项确认", "reminders": "定时提醒和待办",
+    "documents": "文档与表格分析", "research": "日线分析",
+    "memory": "经确认保存记忆", "learning": "后台学习", "history": "历史会话",
+    "voice": "语音朗读", "voice_call": "语音通话", "video_call": "视频通话",
+    "search": "联网查询",
+}
+
+_UNAVAILABLE = {
+    "voice": "语音合成暂时不可用，请检查后端的本地语音合成配置。",
+    "voice_call": "语音通话暂时不可用，请检查后端的本地语音识别和合成配置。",
+    "video_call": "视频通话暂时不可用，请检查后端的视频通话或本地语音配置。",
+    "search": "公开网页搜索服务未配置。请检查后端的联网搜索设置。",
+    "learning": "后台学习与反思已关闭。开启后，你可以告诉我想学的公开主题。",
+    "memory": "记忆提案已关闭。你可以在模型设置中检查记忆模式。",
+}
+
+
+class Status(NamedTuple):
+    available: bool
+    detail: str
+
+
+class Snapshot(dict):
+    """Owner-facing answers and a separate projection without personal settings."""
+    def __init__(self, actions, status: dict[str, Status]):
+        super().__init__(actions)
+        self.status = status
+
+
+def news_block(s, data, *, contact_enabled=None):
+    """Report the actual subscription prerequisites, independent of delivery timing."""
+    if contact_enabled is None:
+        contact_enabled = initiative._prefs(s)["enabled"]
+    if not contact_enabled:
+        return "主动联系未开启。请在「Fairy 的家」检查联系设置。"
+    if not data.get("news_enabled"):
+        return "公开新闻阅读未开启。可在「成长与进化」开启新闻阅读。"
+    prefs = home.preferences(s)[0]
+    if reason := outlook._paused(s, prefs):
+        return reason
+    if not outlook._news_allowed(s, prefs, data):
+        return "阅读活动或生活空间的导入、学习、搜索权限未开启。"
+    if not world_news.available(outlook._hosts(s)):
+        return "当前没有获准的公开新闻来源。"
+    return ""
+
+
+def _delivery(prefs, pause):
+    if not prefs["enabled"]:
+        return "主动联系未开启。"
+    if not prefs["daily_limit"] or not prefs["weekly_limit"]:
+        return "主动联系上限为零，暂停投递。"
+    if pause:
+        return "主动联系已开启，当前暂停投递。"
+    return "主动联系已开启，发送受静默和频率限制。"
+
+
+def _knowledge(s):
+    if not home.host_active(s):
+        return Status(False, "当前机器未启用居家活动，暂时无法在聊天中查知识库。")
+    spaces = [label for key, label in (("life", "生活"), ("work", "工作"), ("research", "研究"))
+              if home_spaces.policy(s, key)["chat_search"]]
+    state = ("当前可以查询" + "、".join(spaces) + "空间的知识库，每次查一个空间。"
+             if spaces else "目前没有向聊天开放的知识库。")
+    return Status(bool(spaces), state + "可以在「空间设置」里核对检索和聊天查询授权。")
+
+
+def _desktop(s):
+    if desktop_control.state(s)[0]:
+        return Status(False, "你已接管 Mac，桌面操作已暂停。")
+    prefs, _ = home.preferences(s)
+    if not prefs.desktop_enabled or not home.host_active(s):
+        return Status(False, "可在「Fairy 的家」开启 Mac 桌面操作和应用授权。")
+    enabled = s.scalar(select(initiative.DATA["mac_execute"].as_boolean()).where(
+        Record.scope == "owner", Record.kind == "config", Record.status == "active",
+    ))
+    if not enabled:
+        return Status(False, "Mac 执行开关未开启，暂时不能操作应用。")
+    if "desktop" in prefs.activities:
+        return Status(True, "可按授权安排多步 Mac 操作、观察指定窗口。")
+    if {"douyin", "game"}.intersection(prefs.activities):
+        return Status(True, "可按授权观察指定 Mac 窗口。其他应用操作需单独授权。")
+    return Status(True, "已开启 Mac 桌面，仅可执行已授权的居家活动。")
+
+
+def snapshot(db, actions, *, worker_ready: bool) -> Snapshot:
+    prefs, pause = initiative.contact_status(db)
+    # Never load article text, subscriptions, topic names, or source credentials
+    # for routine conversation. The permission check needs only this switch.
+    with db.sessions() as s:
+        enabled = s.scalar(select(initiative.DATA["news_enabled"].as_boolean()).where(
+            Record.scope == outlook._SCOPE, Record.kind == outlook._KIND,
+        ))
+        try:
+            reason = news_block(s, {"news_enabled": enabled}, contact_enabled=prefs["enabled"])
+            knowledge = _knowledge(s)
+            desktop = _desktop(s)
+        except (OSError, ValueError, SubprocessError):
+            reason = "无法核实本机居家权限，请检查「Fairy 的家」设置。"
+            knowledge = Status(False, reason)
+            desktop = Status(False, reason)
+    contact = _delivery(prefs, pause)
+    health = "" if worker_ready else "暂时无法确认后台运行正常，可能无法按时送达。"
+    # The delivery capability is independent of whether there is a subscription.
+    # A paused worker still accepts explicit reminders and authorized subscriptions.
+    deliver = worker_ready and prefs["enabled"] and not pause
+    brief = reason or ("可订阅每日简报。" + contact + "只在约定时间之后两小时内空闲且有新报道时发到原话题。")
+    status = {
+        "reminders": Status(True, "可建卡，到点由后台投递。手机锁屏提醒需单独设置。" + health),
+        "initiative": Status(deliver, contact + health),
+        "briefings": Status(deliver and not reason, brief + health),
+        "knowledge": knowledge,
+        "desktop": desktop,
+    }
+    result = Snapshot(actions, status)
+    result["initiative"] = chat_capabilities.contact_answer(prefs, pause, worker_ready)
+    result["knowledge"] = knowledge.detail
+    result["desktop"] = desktop.detail + "聊天和通话中可说「我来接管 Mac」暂停操作。"
+    result["reminders"] = actions["reminders"] + health if "reminders" in actions else status["reminders"].detail
+    if "learning" in actions and not worker_ready:
+        result["learning"] += "暂时无法确认后台正常运行，学习任务可能延后。"
+    example = "" if reason else "例如「每天9点给我发新闻简报」。"
+    result["briefings"] = ("每日简报按北京时间发送。" + status["briefings"].detail + example +
+                           "发「查看每日简报」可查当前订阅。这次未设置或修改订阅。")
+    return result
+
+
+def answer(snapshot: Snapshot, feature: str) -> str:
+    # Growth and voice services rely on key presence to mean "configured".
+    # Keep missing keys absent while explaining the reason in direct replies.
+    return snapshot.get(feature) or _UNAVAILABLE.get(feature, "我还没法确认这项能力的当前状态。")
+
+
+def compact(snapshot: Snapshot) -> list[str]:
+    """Describe supported features, never the owner's detailed settings or a receipt."""
+    tools = "、".join(label for key, label in _LABELS.items() if key in snapshot)
+    states = snapshot.status
+    return [
+        f"Fairy 支持{tools}。",
+        states["initiative"].detail,
+        "每日简报按北京时间订阅。" + states["briefings"].detail,
+        states["knowledge"].detail,
+        states["desktop"].detail,
+        "未执行不等于没有能力。权限不足时说明条件，信息不全时追问，只有实际回执才能证明已执行。",
+    ]

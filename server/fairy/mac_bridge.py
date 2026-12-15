@@ -19,6 +19,13 @@ class MacBridge:
     def __init__(self, service):
         self.service = service
 
+    def require_desktop(self, expected=None):
+        from .desktop_control import require_available
+
+        if self.service is not None:
+            with self.service.db.sessions() as s:
+                return require_available(s, expected)
+
     def _config(self):
         with self.service.db.sessions() as session:
             configs = [
@@ -102,6 +109,9 @@ class MacBridge:
             # Capabilities of the separate Home command. Live authorization and
             # the foreground target are checked again for every action.
             "home_actions": bool(helper and helper.get("home_actions") is True),
+            "desktop_guard": bool(helper and helper.get("desktop_guard") is True),
+            "desktop_vision": bool(helper and helper.get("desktop_vision") is True),
+            "desktop_prepare": bool(helper and helper.get("desktop_prepare") is True),
             "home_window_ocr": bool(helper and helper.get("home_window_ocr") is True),
             "wechat_read": native_chat and helper.get("wechat_read") is True,
             "wechat_send": native_chat and helper.get("wechat_send") is True,
@@ -146,7 +156,8 @@ class MacBridge:
             "launch_available": bool(self._config().get("mac_execute") and allowed),
         }
 
-    def open_app(self, name):
+    def open_app(self, name, *, desktop_revision=None):
+        revision = self.require_desktop(desktop_revision)
         config = self._config()
         if not config.get("mac_execute"):
             fail(409, "mac_execute_not_enabled")
@@ -164,6 +175,7 @@ class MacBridge:
             flag, target = "-a", applications[name]
         else:
             fail(403, "application_outside_allowlist")
+        self.require_desktop(revision)
         try:
             process = subprocess.run(
                 ["/usr/bin/open", flag, target],
@@ -344,7 +356,8 @@ class MacBridge:
             "verification": "hash_and_byte_readback_matched",
         }
 
-    def ax_tree(self, bundle_id=None):
+    def ax_tree(self, bundle_id=None, *, desktop_revision=None):
+        revision = self.require_desktop(desktop_revision)
         helper = self._helper_status()
         if helper is None:
             fail(503, "mac_bridge_helper_unavailable")
@@ -362,6 +375,7 @@ class MacBridge:
         args = ["ax-tree"]
         if bundle_id:
             args.append(bundle_id)
+        self.require_desktop(revision)
         try:
             process = run_bridge(mac_bridge_helper(), *args, timeout=8)
         except (OSError, ValueError, subprocess.TimeoutExpired):

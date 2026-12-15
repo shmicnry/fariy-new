@@ -379,6 +379,8 @@ def answer(home, text, turn_id):
             return "这份输入不符合已验证的样例，暂时无法套用这个方法。", {}
         if exc.detail == "home_activity_denied":
             return "这个活动还没获准，请在管理台的「Fairy 的家」里检查活动范围。", {}
+        if exc.detail == "desktop_paused":
+            return "你已接管 Mac。请先解除接管，再告诉我要做什么。", {}
         if exc.detail == "home_busy":
             return "我还有一项活动没结束，暂时没有开始新的操作。", {}
         return "请先在管理台的「Fairy 的家」确认这台 Mac 并开启居家活动。", {}

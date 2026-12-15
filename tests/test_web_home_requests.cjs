@@ -373,3 +373,80 @@ test('unknown data cannot select an action icon or turn a detail into HTML', asy
     assert.match(row.text, /<button>同意/);
     assert.ok(!row.all.some(x => x.tag==='button'));
 });
+
+const desktopTask = {
+    id: 'task-1', revision: 6, kind: 'activity', activity: 'desktop', action: 'open',
+    desktop_plan: true, attempts: 0, status: 'awaiting_approval', checkpoint: 0, due_at: request.created_at,
+};
+const planApproval = {activity: 'desktop', action: 'open', application: 'Calculator',
+    plan: '打开计算器 → 核对预览窗口 → 打开国际象棋'};
+
+async function taskView(task, details = {}, requests) {
+    const {taskPanel} = await import('../apps/web/home_task_ui.js');
+    const env = setup(path => path === 'home/tasks?space=life' ? {tasks:[task]} : {...task, events:[], ...details});
+    const {ui} = env;
+    ui.requests = requests;
+    const area = ui.el('details');
+    await taskPanel({ui, state:{knowledge:[]}, space:'life', section:() => area, input:() => ui.el('input'),
+        note:text => ui.el('p',text), bar:(...nodes) => {
+            const div = ui.el('div');
+            div.append(...nodes);
+            return div;
+        }});
+    return {...env, area};
+}
+
+test('desktop plans show all approved steps and route confirmation only to the linked card', async () => {
+    const opened = [];
+    const {area, posts} = await taskView(desktopTask, {approval:planApproval}, {
+        forTask: async task => task === desktopTask.id ? request : null,
+        open: key => opened.push(key),
+    });
+    assert.match(area.text, /Mac 桌面操作计划 · 待批准/);
+    assert.doesNotMatch(area.text, /操作应用 · 打开/);
+    await area.button('查看任务详情').click();
+    assert.ok(area.text.includes(planApproval.plan));
+    assert.equal(area.button('批准任务'), undefined);
+    await area.button('前往求助卡').click();
+    assert.deepEqual(opened, [id]);
+    assert.deepEqual(posts(), []);
+});
+
+test('missing approval cards never fall back to approving just the first step of a plan', async () => {
+    const simple = {activity:'desktop', action:'open', application:'Calculator'};
+    for (const [listed, details, requests] of [
+        [true, {approval:planApproval}, undefined],
+        [true, {desktop_plan:undefined, approval:simple}, {forTask:async () => null}],
+        [undefined, {approval:planApproval}, {forTask:async () => null}],
+        [undefined, {desktop_plan:true, approval:simple}, {forTask:async () => undefined}],
+        [true, {approval:planApproval}, {forTask:async () => { throw Error('503 private'); }}],
+    ]) {
+        const {area, posts} = await taskView({...desktopTask, desktop_plan:listed}, details, requests);
+        await area.button('查看任务详情').click();
+        assert.match(area.text, /求助与授权/);
+        assert.doesNotMatch(area.text, /private|Calculator|打开计算器|批准任务/);
+        assert.equal(area.button('批准任务'), undefined);
+        assert.equal(area.button('重新检查'), undefined);
+        assert.equal(area.button('前往求助卡'), undefined);
+        assert.deepEqual(posts(), []);
+    }
+});
+
+test('an attempted plan cannot resume or restart, but an uncertain receipt can be checked once', async () => {
+    for (const status of ['blocked', 'failed', 'paused']) {
+        const attempted = {...desktopTask, status, attempts:1, code:'desktop_busy'};
+        const {area, posts} = await taskView(attempted);
+        assert.equal(area.button('重新检查'), undefined);
+        assert.equal(area.button('继续任务'), undefined);
+        assert.match(area.text, /新计划/);
+        assert.ok(area.button('取消任务'));
+        assert.deepEqual(posts(), []);
+        for (const task of [{...attempted, attempts:0}, {...attempted, desktop_plan:undefined}]) {
+            const untouched = await taskView(task);
+            assert.ok(untouched.area.button(status === 'paused' ? '继续任务' : '重新检查'));
+        }
+    }
+    const {area, posts} = await taskView({...desktopTask, status:'unknown', attempts:1});
+    await area.button('只核对回执').click();
+    assert.deepEqual(posts(), [{path:'home/tasks/task-1/recheck', method:'POST', body:{revision:6}}]);
+});

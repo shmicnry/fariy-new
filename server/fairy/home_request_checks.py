@@ -58,7 +58,11 @@ def probe(service, data):
                 return False
             # The bridge checks the foreground bundle, the login prompt and the
             # Douyin origin. Never launch, type, take a screenshot or store labels.
-            proof = home.HomeDesktop(service).perform(
+            bridge = home.MacBridge(service)
+            desktop = home.HomeDesktop(
+                service, before_dispatch=lambda: bridge.require_desktop(data.get("desktop_revision"))
+            )
+            proof = desktop.perform(
                 data["activity"], "observe", application=data.get("application", "")
             )
             return (proof.get("verification") == "foreground_observed"

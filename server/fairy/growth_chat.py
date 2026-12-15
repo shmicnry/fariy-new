@@ -5,14 +5,10 @@ import re
 
 from sqlalchemy import select
 
-from . import chat_schedule, growth, growth_lab
+from . import action_check, chat_schedule, growth, growth_lab
 from .store import Record
 
 _INTENT = re.compile(r"提醒我|喊我|叫我|通知我|闹钟|(?:设置?|建|添加)(?:一?[个条])?提醒|定时提醒|主动发消息|提醒功能|帮我记.*待办")
-_DENIAL = re.compile(r"我(?:还|目前|现在|暂时)?(?:没有|不支持|无法|不能|没办法|没法|不会)"
-                     r"(?:主动|定时|给你|设置?|发消息|发信息|来|在聊天里|在指定时间|帮你|做|创建|建){0,5}(?:提醒|联系你|叫你|发消息)")
-_CLAIM = re.compile(r"(?:已(?:经)?|我帮你|给你|我会|到时|到点|我明天).{0,18}(?:提醒你|通知你|叫你|设置.{0,4}提醒|设好.{0,3}闹钟|建.{0,3}待办)"
-                    r"|(?:提醒|闹钟|待办).{0,5}(?:已设置|设好了|建好了|已创建)")
 _QUESTION = re.compile(r"(?:你|fairy)?(?:能不能|能|会不会|会|可以|怎么|如何)?(?:自己|自我|自主)?"
                        r"(?:进化|成长|改进自己|修改(?:自己的)?(?:底层)?代码|修复自己的问题)(?:了|吗|么|呢)?[？?。！!]*", re.I)
 
@@ -25,22 +21,29 @@ def growth_answer(db, text):
     description = {
         "review": "审核模式。我会尝试生成规则并测试，等你采纳后才启用。",
         "observe": "观察模式。我只记录新问题，等你发起试验。",
-        "auto": "自动模式。新发现的单次提醒说法通过检查后可以自动启用。",
+        "auto": "自动模式。部分单次提醒说法和本地回答提示通过检查后可以自动启用。",
         "off": "关闭状态。不会记录新问题或启用规则。",
     }
     return ("目前是" + description[mode] +
-            "我能学习部分提醒说法，其他代码改动只生成供人审查的草稿。你可以在「成长与进化」查看记录和回退规则。")
+            "我能核对能力误答、漏办和时间错配，其他代码改动只生成供人审查的草稿。你可以在「成长与进化」查看记录和回退规则。")
 
 
 def needs_receipt(words):
     return bool(_INTENT.search(words))
 
 
-def guard(words, reply):
-    if not reply or not _INTENT.search(words) or not (_DENIAL.search(reply) or _CLAIM.search(reply)):
+def guard(words, reply, *, metadata=None, capabilities=None):
+    decision = action_check.classify(words, reply)
+    if not decision:
         return reply, None
-    return ("我能在聊天里设置定时提醒。这次还没建卡，请告诉我具体日期、时间和事项。"
-            "例如「明天下午三点提醒我开会」。", "missing_receipt")
+    kind, feature = decision
+    corrected = action_check.correction(feature, capabilities or {})
+    if metadata is None:
+        return corrected, "missing_receipt"
+    metadata["action_check"] = kind
+    issue = {"denial": "false_denial", "unsupported_claim": "unverified_action",
+             "misunderstood": "plan_mismatch", "unhandled": "missed_action"}[kind]
+    return corrected, issue
 
 
 def unresolved(words):

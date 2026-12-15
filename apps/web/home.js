@@ -10,6 +10,7 @@ import {studyPanel} from './home_study.js';
 import {comparePanel} from './home_compare.js';
 import {lifePanel} from './home_life.js';
 import {continuityPanel} from './home_continuity.js';
+import {desktopPanel} from './home_desktop.js';
 
 const activities = {
     game: '玩游戏', read: '看书', music: '听歌', video: '看视频', douyin: '浏览抖音', desktop: '操作应用'
@@ -118,6 +119,7 @@ export async function homePanel(ui, config) {
     home.append(el('h3', status), note(state.directory),
         note([env.system, env.architecture, env.cores + ' 核', '可用内存 ' + env.memory_mib + ' MiB',
             '可用空间 ' + env.free_mib + ' MiB', env.gui ? '有桌面会话' : '无桌面会话'].join(' · ')));
+    if (state.desktop) desktopPanel({ui, home, note}, state.desktop);
 
     const update = async (path, method = 'POST', data) => {
         const result = await api('home/' + path, method, data);

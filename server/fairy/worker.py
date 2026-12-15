@@ -653,8 +653,8 @@ def main():
             failures = 0 if healthy else min(failures + 1, 5)
             delay = min(args.interval * (2**failures), 60)
             deadline = time.monotonic() + delay
-            while not stopping and time.monotonic() < deadline:
-                time.sleep(min(0.25, deadline - time.monotonic()))
+            while not stopping and (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(0.25, remaining))
     return 0
 
 

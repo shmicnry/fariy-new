@@ -91,6 +91,8 @@ def propose_task(db, s, row):
 
 def blocked_task(db, s, row):
     task = view(row)
+    if task.get("desktop_steps"):
+        return  # Never restore an already attempted plan from a single-step help card.
     code = task["code"]
     if (task["space"] != "life" or code not in HELP or code in ("outcome_unknown", "task_approval")
             or task["kind"] not in ("activity", "explore")):
@@ -354,7 +356,7 @@ def _checked(service, s, row, ok):
 
 
 def respond(service, rid, body, *, automatic=False):
-    from . import home_consent, home_request_checks
+    from . import desktop_control, home_consent, home_request_checks
 
     db = service.db
     choice = body.choice
@@ -364,6 +366,8 @@ def respond(service, rid, body, *, automatic=False):
         with db.sessions() as s:
             row, snapshot = _validate(s, service, rid, body)
             data = _context(s, row)
+            if data["code"] in home_request_checks.WINDOW:
+                data["desktop_revision"] = desktop_control.require_available(s)
             if automatic and (not snapshot.autonomous or data["code"] not in home_request_checks.AUTOMATIC):
                 return None
         passed = home_request_checks.probe(service, data)
@@ -400,6 +404,8 @@ def respond(service, rid, body, *, automatic=False):
         elif choice == "check":
             if snapshot.revision != prefs.revision:
                 fail(409, "home_preferences_changed")
+            if "desktop_revision" in data:
+                desktop_control.require_available(s, data["desktop_revision"])
             _checked(service, s, row, passed)
         _record(db, s, row, "auto_check" if automatic else choice)
         return card(s, row, current, prefs)

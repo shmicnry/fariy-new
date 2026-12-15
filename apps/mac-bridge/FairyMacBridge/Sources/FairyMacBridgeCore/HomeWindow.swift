@@ -3,6 +3,7 @@ import Foundation
 import ScreenCaptureKit
 
 private let windowUnavailable = BridgeError(errorDescription: "window_ocr_unavailable")
+private let wrongWindow = BridgeError(errorDescription: "document_mismatch")
 
 // This helper runs without an AppKit event loop. ScreenCaptureKit assumes
 // a CoreGraphics display connection already exists when it creates a filter.
@@ -27,6 +28,60 @@ func matchingWindow(_ windows: [WindowCandidate], bundleID: String, pid: pid_t, 
     }
     guard !frame.isEmpty, matches.count == 1 else { throw windowUnavailable }
     return matches[0].id
+}
+
+extension HomeRequest {
+    func windowToken(info: [[String: Any]], pid: pid_t, frame: CGRect) throws -> String {
+        var candidates: [WindowCandidate] = []
+        for item in info {
+            guard item[kCGWindowOwnerPID as String] as? pid_t == pid,
+                item[kCGWindowLayer as String] as? Int == 0,
+                item[kCGWindowIsOnscreen as String] as? Bool == true
+            else { continue }
+            guard let raw = item[kCGWindowBounds as String] as? [String: Any],
+                let rect = CGRect(dictionaryRepresentation: raw as CFDictionary),
+                let id = item[kCGWindowNumber as String] as? CGWindowID
+            else { throw wrongWindow }
+            candidates.append(WindowCandidate(id: id, bundleID: bundleID, pid: pid, frame: rect))
+        }
+        return try windowToken(candidates, pid: pid, frame: frame)
+    }
+
+    func windowToken(_ windows: [WindowCandidate], pid: pid_t, frame: CGRect) throws -> String {
+        let id = try verifiedWindowID(windows, pid: pid, frame: frame)
+        return "\(pid):\(id)"
+    }
+
+    private func verifiedWindowID(_ windows: [WindowCandidate], pid: pid_t, frame: CGRect) throws -> CGWindowID {
+        guard pid > 0, let id = try? matchingWindow(windows, bundleID: bundleID, pid: pid, frame: frame),
+            id != kCGNullWindowID
+        else { throw wrongWindow }
+        let value = "\(pid):\(id)"
+        guard expectedWindow == nil || expectedWindow == value else { throw wrongWindow }
+        return id
+    }
+
+    func captureID(_ windows: [WindowCandidate], pid: pid_t, frame: CGRect, liveToken: String?) throws -> CGWindowID {
+        guard visualState == true else {
+            return try matchingWindow(windows, bundleID: bundleID, pid: pid, frame: frame)
+        }
+        // Independently match the capture list against the current AX + Quartz
+        // window, even on a first sample without a caller-supplied token.
+        let id = try verifiedWindowID(windows, pid: pid, frame: frame)
+        guard liveToken == "\(pid):\(id)" else { throw wrongWindow }
+        return id
+    }
+}
+
+// This is metadata only. The active PID, bundle and app URL have already been
+// verified. Never inspect a title or capture an image to identify the window.
+func activeWindowToken(_ request: HomeRequest, pid: pid_t, window: AXUIElement) throws -> String {
+    guard let frame = try? bounds(window),
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]]
+    else { throw wrongWindow }
+    guard (try? bounds(window)) == frame else { throw wrongWindow }
+    return try request.windowToken(info: info, pid: pid, frame: frame)
 }
 
 // Only these fixed labels can leave the helper. Screenshots, OCR text and
@@ -55,15 +110,41 @@ private func bounds(_ window: AXUIElement) throws -> CGRect {
     return CGRect(origin: position, size: size)
 }
 
+func verifyScanAccess(accessibility: Bool, recording: Bool) throws {
+    guard accessibility else { throw BridgeError(errorDescription: "accessibility_permission_required") }
+    guard recording else { throw BridgeError(errorDescription: "screen_recording_permission_required") }
+}
+
+struct WindowScan {
+    var labels: [String] = []
+    var token: String?
+    var vision: VisualState?
+}
+
 @MainActor
-func scanWindow(_ request: HomeRequest, pid: pid_t, verifyFocus: () throws -> AXUIElement) async throws
-    -> [String]
-{
-    guard CGPreflightScreenCaptureAccess() else {
-        throw BridgeError(errorDescription: "screen_recording_permission_required")
-    }
+func scanWindow(
+    _ request: HomeRequest, pid: pid_t, verifyFocus: () throws -> InputTarget<AXUIElement>
+) async throws -> WindowScan {
+    try verifyScanAccess(accessibility: AXIsProcessTrusted(), recording: CGPreflightScreenCaptureAccess())
     let original = try verifyFocus()
-    let frame = try bounds(original)
+    let frame = try bounds(original.window)
+    func recheck() throws {
+        try verifyScanAccess(accessibility: AXIsProcessTrusted(), recording: CGPreflightScreenCaptureAccess())
+        let fresh = try verifyFocus()
+        if request.visualState == true {
+            try original.verify(against: fresh, equal: { CFEqual($0, $1) })
+        }
+        guard CFEqual(original.window, fresh.window), try bounds(original.window) == frame else {
+            throw windowUnavailable
+        }
+        try request.checkIdle(desktopIdle())
+    }
+    if request.calculatorScan {
+        // Only the verified, enabled keypad is relevant. Never capture calculations.
+        guard let controls = original.controls, !controls.names.isEmpty else { throw windowUnavailable }
+        try recheck()
+        return WindowScan(token: original.token, vision: try VisualState(controls: controls, lines: []))
+    }
     let shared = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
     guard let windows = shared?.windows else { throw windowUnavailable }
     let candidates = windows.compactMap { window -> WindowCandidate? in
@@ -72,7 +153,7 @@ func scanWindow(_ request: HomeRequest, pid: pid_t, verifyFocus: () throws -> AX
             id: window.windowID, bundleID: owner.bundleIdentifier, pid: owner.processID,
             frame: window.frame, visible: window.isOnScreen, layer: window.windowLayer)
     }
-    let id = try matchingWindow(candidates, bundleID: request.bundleID, pid: pid, frame: frame)
+    let id = try request.captureID(candidates, pid: pid, frame: frame, liveToken: original.token)
     guard let target = windows.first(where: { $0.windowID == id }) else { throw windowUnavailable }
     // A window-only filter excludes unrelated windows even if they overlap.
     // Never fall back to a display, a screen rectangle, or a different app.
@@ -83,10 +164,16 @@ func scanWindow(_ request: HomeRequest, pid: pid_t, verifyFocus: () throws -> AX
     config.height = max(1, Int(frame.height * scale))
     config.showsCursor = false
     if #available(macOS 14.2, *) { config.includeChildWindows = false }
-    guard CFEqual(original, try verifyFocus()), try bounds(original) == frame else { throw windowUnavailable }
+    try recheck()
     let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-    guard let image, CFEqual(original, try verifyFocus()), try bounds(original) == frame,
-        let lines = try? recognizeImage(image)["lines"] as? [[String: Any]]
+    try recheck()
+    guard let image, let lines = try? recognizeImage(image)["lines"] as? [[String: Any]]
     else { throw windowUnavailable }
-    return lines.compactMap { $0["text"] as? String }
+    if request.visualState == true {
+        guard let controls = original.controls else { throw windowUnavailable }
+        let vision = try VisualState(controls: controls, lines: lines)
+        try recheck()
+        return WindowScan(token: original.token, vision: vision)
+    }
+    return WindowScan(labels: lines.compactMap { $0["text"] as? String })
 }

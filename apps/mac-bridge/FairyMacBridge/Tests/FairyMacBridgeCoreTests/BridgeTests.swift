@@ -1,7 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreText
-import FairyMacBridgeCore
+@testable import FairyMacBridgeCore
 import Foundation
 import PDFKit
 import XCTest
@@ -121,6 +121,19 @@ final class BridgeTests: XCTestCase {
         let joined = lines.compactMap { $0["text"] as? String }
             .joined(separator: " ")
         XCTAssertTrue(joined.contains("12345"), "OCR output: \(joined)")
+    }
+
+    func testLocalVisionSummarizesRenderedTextWithoutExportingItsContents() throws {
+        let image = try renderedImage(text: "FAIRY 12345")
+        let lines = try XCTUnwrap(recognizeImage(image)["lines"] as? [[String: Any]])
+        let controls = try VisualControls(activity: "game", labels: [], buttons: [])
+        let state = try VisualState(controls: controls, lines: lines)
+        XCTAssertEqual(state.payload["text_density"] as? String, "sparse")
+        XCTAssertEqual(state.payload["regions"] as? [String], ["middle"])
+        let encoded = try JSONSerialization.data(withJSONObject: state.payload)
+        let reply = String(decoding: encoded, as: UTF8.self)
+        XCTAssertFalse(reply.contains("FAIRY"))
+        XCTAssertFalse(reply.contains("12345"))
     }
 
     func testRecognizeTextReadsImageFileFromDisk() throws {

@@ -8,6 +8,8 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic_core import from_json
 
+from .action_check import tentative
+
 
 async def ollama_stream(url, timeout, payload, transport, publish):
     # Only the user-facing reply is projected. Structured memory proposals stay private.
@@ -41,7 +43,8 @@ async def ollama_stream(url, timeout, payload, transport, publish):
                 except ValueError:
                     continue
                 preview = obj.get("reply") if isinstance(obj, dict) else None
-                if isinstance(preview, str) and preview.startswith(last) and last != preview and len(preview) <= 16000:
+                if (isinstance(preview, str) and preview.startswith(last) and last != preview
+                        and len(preview) <= 16000 and not tentative(preview)):
                     await publish(preview)
                     last = preview
     raise ValueError("incomplete_provider_stream")

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -62,6 +63,8 @@ class EnergyVad:
         self.voiced_ms = 0
         self.silence_ms = 0
         self._voiced_run = 0
+        self._until_quiet = 0
+        self._continued = False
         self._buf = bytearray()
 
     def push(self, pcm: bytes) -> list[dict]:
@@ -76,11 +79,14 @@ class EnergyVad:
             rms = int(math.sqrt(sum(s * s for s in samples) / len(samples)))
             threshold = max(250.0, self.noise_floor * 3)
             voiced = rms >= threshold
+            if self._until_quiet:
+                self._until_quiet = 600 if voiced else self._until_quiet - 20
             if not voiced:
                 self.noise_floor = 0.95 * self.noise_floor + 0.05 * rms
             if not self.in_speech:
                 self._voiced_run = self._voiced_run + 1 if voiced else 0
                 if self._voiced_run >= 2:
+                    self._continued = bool(self._until_quiet)
                     self.in_speech = True
                     self.speech_ms = 40
                     self.voiced_ms = 40
@@ -96,6 +102,12 @@ class EnergyVad:
                 if self.silence_ms >= 600 or self.speech_ms >= 30000:
                     kind = "speech_end" if self.voiced_ms >= 250 else "speech_discarded"
                     events.append({"event": kind, "duration_ms": self.speech_ms, "voiced_ms": self.voiced_ms})
+                    # The ASR budget can split one utterance in two. Neither side
+                    # is an independently spoken desktop instruction.
+                    if self.silence_ms < 600:
+                        self._until_quiet = 600 - self.silence_ms
+                    if self._continued or self._until_quiet:
+                        events[-1]["truncated"] = True
                     self.in_speech = False
                     self.speech_ms = 0
                     self.voiced_ms = 0
@@ -129,7 +141,9 @@ class DuplexSession:
         self.closed = False
         self.ending = False
         self.vad = EnergyVad()
-        self.preroll: deque[bytes] = deque(maxlen=4)
+        self.preroll: deque[bytes] = deque(maxlen=20)
+        self.audio_tail = b""
+        self.control_audio: deque[tuple[bytes, float]] = deque(maxlen=8)
         self.utterance = bytearray()
         self.turn_task: asyncio.Task | None = None
         self.playback: dict | None = None
@@ -169,14 +183,25 @@ class DuplexSession:
         return None
 
     async def handle_audio(self, pcm: bytes) -> None:
-        if self.ending:
+        if self.closed or self.ending:
             return
         if len(pcm) > 65536:
             await self.send({"type": "error", "detail": "audio_chunk_too_large"})
             return
-        events = self.vad.push(pcm)
         if self.call_only and pcm:
             self.last_call_audio = time.monotonic()
+        # A single transport packet may contain the end of one request and
+        # part of the next. Preserve the same 20 ms boundaries as the VAD.
+        pcm = self.audio_tail + pcm
+        complete = len(pcm) - len(pcm) % FRAME_BYTES
+        self.audio_tail = pcm[complete:]
+        for offset in range(0, complete, FRAME_BYTES):
+            if self.closed or self.ending:
+                return
+            await self._handle_frame(pcm[offset:offset + FRAME_BYTES])
+
+    async def _handle_frame(self, pcm: bytes) -> None:
+        events = self.vad.push(pcm)
         started = any(e["event"] == "speech_start" for e in events)
         ended = [e for e in events if e["event"] in ("speech_end", "speech_discarded")]
         if started:
@@ -219,9 +244,9 @@ class DuplexSession:
             return
         if self.turn_task and not self.turn_task.done():
             self.turn_task.cancel()
-        self.turn_task = asyncio.create_task(self._process(audio))
+        self.turn_task = asyncio.create_task(self._process(audio, event))
 
-    async def _process(self, audio: bytes) -> None:
+    async def _process(self, audio: bytes, event: dict) -> None:
         await self._set_state("thinking")
         started = time.monotonic()
         try:
@@ -245,6 +270,12 @@ class DuplexSession:
             await self.send({"type": "asr_error", "detail": "local_asr_failed"})
             await self._set_state("idle")
             return
+        if self.closed or self.ending:
+            return
+        if (result.get("partial") or result.get("is_partial") or result.get("final", True) is not True
+                or result.get("is_final", True) is not True):
+            await self._set_state("idle")
+            return
         text = (result.get("text") or "").strip()
         if self.call_only:
             LOG.info("Mobile call ASR %s in %.2fs", "completed" if text else "empty", time.monotonic() - started)
@@ -252,9 +283,47 @@ class DuplexSession:
             await self.send({"type": "asr_error", "detail": "empty_transcript"})
             await self._set_state("idle")
             return
+        if (self.turn_options.get("owner_chat") is True and event["event"] == "speech_end"
+                and result.get("provider", "local_whisper") == "local_whisper"
+                and not event.get("truncated") and result.get("cloud_used", False) is False):
+            if await self._desktop_intervention(audio, event, text, started):
+                return
         if not self.call_only:
             await self.send({"type": "transcript", "text": text})
         self._start_turn(text, channel="audio")
+
+    async def _desktop_intervention(self, audio, event, text, started):
+        """Only server-side final ASR enters here, before the camera and model gate."""
+        from . import desktop_voice
+
+        # HTTP already checks sequence numbers. Bound identical audio replays
+        # on this connection without retaining PCM, transcripts or old replies.
+        frames = event["duration_ms"] // 20
+        digest = hashlib.blake2s(audio[-frames * FRAME_BYTES:], digest_size=16).digest()
+        current = time.monotonic()
+        if any(digest == prior and current - at < 10 for prior, at in self.control_audio):
+            await self._set_state("idle")
+            return True
+        marker = (digest, current)
+        self.control_audio.append(marker)
+        try:
+            topic = self.turn_options.get("session_id") or "legacy"
+            reply = await asyncio.to_thread(desktop_voice.intervene, self.runtime.db, text, topic)
+        except Exception:
+            # A control action may already have taken effect. Never retry by
+            # routing it as an ordinary chat message or exposing native errors.
+            await self.send({"type": "error", "detail": "desktop_control_unavailable"})
+            await self._set_state("idle")
+            return True
+        if self.closed or self.ending:
+            return True
+        if reply is None:
+            self.control_audio.remove(marker)
+            return False
+        result = {"id": "desktop-" + uuid4().hex, "reply": reply,
+                  "model_route": {"provider": "home", "cloud_used": False}}
+        await self._deliver_reply(result, started, 0.0)
+        return True
 
     def _start_turn(self, text: str, channel: str = "text") -> None:
         current = asyncio.current_task()
@@ -330,6 +399,9 @@ class DuplexSession:
                 initiative.record_call_followup_answer(self.runtime.db, followup_id, result["id"])
             except Exception:
                 LOG.exception("Could not save the answer to a call follow-up")
+        await self._deliver_reply(result, started, queue_seconds)
+
+    async def _deliver_reply(self, result, started, queue_seconds):
         reply = result.get("reply") or ""
         if self.call_only:
             route = result.get("model_route") or {}
@@ -678,7 +750,8 @@ class DuplexRuntime:
             while True:
                 try:
                     async with self.turn_gate:
-                        result = await self.run_turn(text, "duplex-work-" + work_id, **(turn_options or {}))
+                        options = dict(turn_options or {}, perception_channel="text")
+                        result = await self.run_turn(text, "duplex-work-" + work_id, **options)
                     break
                 except HTTPException as exc:
                     busy = exc.status_code == 409 and str(exc.detail) == "scope_has_pending_turn"

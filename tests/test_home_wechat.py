@@ -54,6 +54,7 @@ def env(isolate_login, owner_app, monkeypatch, tmp_path):
     probe = Mock(return_value=status)
     monkeypatch.setattr(wechat.MacBridge, "_helper_status", staticmethod(probe))
     opener = Mock(return_value={"verification": "foreground_verified"})
+    perform = wechat.HomeDesktop.perform
     monkeypatch.setattr(wechat.HomeDesktop, "perform", opener)
     read = {
         "bundle_id": BUNDLE,
@@ -98,6 +99,7 @@ def env(isolate_login, owner_app, monkeypatch, tmp_path):
         send=send,
         dispatches=dispatches,
         opener=opener,
+        perform=perform,
         clock=clock,
         approval=approval,
     )
@@ -183,6 +185,37 @@ def test_old_bridge_offers_manual_open_without_tree_read(env):
     env.runner.assert_not_called()
     assert env.client.post(ROOT + "/open").json()["verification"] == "foreground_verified"
     env.opener.assert_called_once_with("desktop", "open", application="WeChat")
+    assert not env.dispatches
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_open_cannot_cross_a_takeover_even_if_owner_reenables_wechat(env, monkeypatch, renew):
+    enable(env)
+    client = env.client
+
+    def target(*args):
+        desktop = "/v2/home/desktop"
+        paused = client.post(desktop + "/pause", json={"revision": 0}).raise_for_status().json()
+        client.post(desktop + "/resume", json={"revision": paused["revision"]}).raise_for_status()
+        if renew:
+            client.post(ROOT + "/enable", json={"enabled": True}).raise_for_status()
+        return "WeChat", BUNDLE, ""
+
+    monkeypatch.setattr(wechat.HomeDesktop, "perform", env.perform)
+    monkeypatch.setattr(wechat.HomeDesktop, "_target", target)
+    monkeypatch.setattr("fairy.home_desktop.mac_bridge_helper", lambda: "mock")
+    opened = {"activity": "desktop", "action": "open", "bundle_id": BUNDLE,
+              "verification": "foreground_verified", "focus_verified": True, "observation": ""}
+    launch = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(opened), ""))
+    monkeypatch.setattr("fairy.home_desktop.run_bridge", launch)
+    response = client.post(ROOT + "/open")
+    launch.assert_not_called()
+    assert response.status_code == 409 and response.json()["detail"] == "wechat_authorization_expired"
+    assert client.get(ROOT + "/status").json()["enabled"] is renew
+    if renew:
+        monkeypatch.setattr(wechat.HomeDesktop, "_target", lambda *args: ("WeChat", BUNDLE, ""))
+        assert client.post(ROOT + "/open").json() == {"verification": "foreground_verified"}
+        launch.assert_called_once()
     assert not env.dispatches
 
 

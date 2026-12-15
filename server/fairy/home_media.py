@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 
-from . import home_library, home_methods
+from . import desktop_control, home_library, home_methods
 from .home import PlaybackFocusError, PlaybackStage, check_enabled
 from .home_desktop import HomeDesktop, desktop_idle
 from .home_policy import resources
@@ -298,7 +298,7 @@ def _players(desktop):
     return selected
 
 
-def _play(desktop, request, key, source, live, title_unique, native_play):
+def _play(desktop, request, key, source, live, title_unique, native_play, progress=None):
     kind = request.activity
     path = Path(source["path"])
     app = request.application
@@ -325,10 +325,13 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
             raise
 
     def observe(stage):
+        if progress is not None:
+            progress("verifying" if stage == PlaybackStage.POST_PLAY_OBSERVE else "observing")
         live()
         perform("observe", stage)
-        live()
-        tree = desktop.bridge.ax_tree(bundle)
+        revision = live()
+        tree = (desktop.bridge.ax_tree(bundle) if revision is None
+                else desktop.bridge.ax_tree(bundle, desktop_revision=revision))
         live()
         return _snapshot(tree, bundle, path, title_unique)
 
@@ -364,6 +367,8 @@ def _play(desktop, request, key, source, live, title_unique, native_play):
             if after != before:
                 return unverified("evidence_changed" if after else "snapshot_unavailable")
         if state in ("paused", "toggle"):
+            if progress is not None:
+                progress("acting")
             live(before_input=True)
             if bundle == _QUICKTIME and native_play:
                 perform("play_file", PlaybackStage.PLAY_FILE, path=str(path), expected_pid=before[0])
@@ -409,7 +414,7 @@ def _progress(receipt, before, after, elapsed, unverified):
     )
 
 
-def perform_media(home, request, rid, prefs, history, autonomous):
+def perform_media(home, request, rid, prefs, history, autonomous, guard=None):
     """Called after HomeService has reserved an activity and checked the resource budget."""
     if request.activity not in ("read", "music", "video") or request.action not in (
         "start",
@@ -426,10 +431,12 @@ def perform_media(home, request, rid, prefs, history, autonomous):
         return _read(home, source, key)
     if not resources(home.storage.root)["gui"]:
         fail(409, "gui_unavailable")
-    desktop = HomeDesktop(home)
+    background = autonomous or guard is not None
+    desktop = HomeDesktop(home, before_dispatch=lambda: home._live(rid, prefs.revision, guard))
     status = {}
-    if autonomous or request.action == "start":
+    if background or request.action == "start":
         status = desktop.bridge.status()
+        desktop.require_idle = background and status.get("desktop_guard") is True
         if not status["home_actions"]:
             fail(409, "mac_bridge_helper_unavailable")
         if not status["execute_action_available"]:
@@ -465,13 +472,18 @@ def perform_media(home, request, rid, prefs, history, autonomous):
                     fail(409, "source_revoked")
                 if not request.source and ratings.get(key) == -1:
                     fail(409, "home_stopped")
-        home._live(rid, prefs.revision)
-        if autonomous and not desktop_idle():
-            fail(409, "home_stopped")
+        revision = home._live(rid, prefs.revision, guard)
+        if background and not desktop_idle():
+            fail(409, "desktop_interrupted")
         if initial != identity():
             fail(409, "home_source_unavailable")
+        return revision
 
-    return _play(desktop, request, key, source, live, title_unique, status.get("quicktime_control"))
+    def progress(stage):
+        desktop_control.progress(home.db, rid, stage)
+
+    progress("opening")
+    return _play(desktop, request, key, source, live, title_unique, status.get("quicktime_control"), progress)
 
 
 class Rating(BaseModel):

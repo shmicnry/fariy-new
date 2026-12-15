@@ -34,7 +34,8 @@ _APPS = {
 
 def _target(task):
     """No wildcard, redirects, implicit application, media, input, or observation grants."""
-    if task["space"] != "life" or task["control"] or task["source"] or task.get("knowledge_id"):
+    if (task.get("desktop_steps") or task["space"] != "life" or task["control"]
+            or task["source"] or task.get("knowledge_id")):
         return None
     app = _APPS.get(task["application"])
     application = (
@@ -61,6 +62,12 @@ def _persistent_target(task):
 
 def describe(task, s=None):
     """Use only validated task fields. No local paths, source hashes or model-provided text."""
+    if task.get("desktop_steps"):
+        from .desktop_plan import labels
+
+        steps = labels(task["desktop_steps"])
+        return dict(title="Mac 桌面操作计划", message=f"请核对全部 {len(steps)} 步。仅这一次有效，遇到异常会停下。",
+                    detail=" → ".join(steps), persistent=False)
     scope = _persistent_target(task)
     persistent = scope is not None and (s is None or _allowed(s, scope))
     if task["url"]:

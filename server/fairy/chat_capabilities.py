@@ -157,10 +157,33 @@ def asks_about_singing_study(text):
     ) is not None
 
 
+# Whole questions only. A subject, document title or query after a tool name
+# belongs to the action parser, not to the capability overview.
+_TOOL_QUESTION = re.compile(
+    r"(?:fairy[, ]*)?(?:请问)?你?(?:现在|还|是不是)?"
+    r"(?:支持|能不能|可以|可不可以|能|会不会|会|不会|不能|没有|有没有|有)"
+    r"(?:"
+    r"(?P<briefings>(?:每天|每日|定时)?(?:给我|帮我)?"
+    r"(?:(?:订阅|推送|发送?|整理)?(?:一份)?(?:(?:每日|每天)的?)?(?:新闻简报|新闻订阅|简报|早报|晨报)"
+    r"|(?:订阅|推送|发送?)新闻))"
+    r"|(?P<search>(?:联网|上网|网络|网页)(?:搜索|查询|搜资料|查资料|查天气)?)"
+    r"|(?P<knowledge>(?:帮我)?(?:查询?|搜(?:索)?|检索|调研|访问)?(?:我的)?"
+    r"(?:(?:生活|工作|研究)(?:空间)?的?)?知识库(?:检索|搜索|查询|调研)?)"
+    r"|(?P<cards>(?:帮我)?(?:自动|自主|自己)?(?:做|制作|设计|生成|优化|调整)(?:一?张)?卡片)"
+    r"|(?P<learning>(?:自主|自动|自己)学习)"
+    r"|(?P<memory>(?:长期)?记忆)"
+    r")(?:的?(?:功能|能力))?[吗么嘛呢呀]?"
+)
+
+
 def feature_inquiry(text):
     if asks_about_contact(text):
         return "initiative"
     phrase = unicodedata.normalize("NFKC", text).strip().lower().rstrip("。?!！").strip()
+    if question := _TOOL_QUESTION.fullmatch(phrase):
+        return question.lastgroup
+    if re.fullmatch(r"(?:每日简报|新闻简报|早报|晨报)(?:怎么|如何)(?:设置|订阅|开通|使用)", phrase):
+        return "briefings"
     cards = r"(?:便笺|便签|备忘录|笔记|纪念日|生日(?:提醒)?|事项确认|待确认事项|确认卡)(?:卡片?)?"
     if re.fullmatch(
         rf"(?:请问)?(?:你)?(?:现在|还)?(?:支持|有|能|可以|会不会|会|能不能|可不可以|有没有)"

@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import home_consent, home_library, home_requests, home_spaces, link_fetch
+from . import desktop_control, home_consent, home_library, home_requests, home_spaces, link_fetch
 from .home import HomeService, _change, check_enabled
 from .home_policy import Action, HomePreferences
 from .home_spaces import Space, require_tool
@@ -48,6 +48,10 @@ class Feedback(Strict):
     score: Literal[-2, -1, 0, 1, 2]
 
 
+class DesktopRevision(Strict):
+    revision: int = Field(ge=0, strict=True)
+
+
 def private(response: Response):
     response.headers["Cache-Control"] = "private, no-store"
 
@@ -81,6 +85,21 @@ def home_routes(home: HomeService, owner, key):
     @router.get("/status")
     def status():
         return home.status()
+
+    @router.get("/desktop")
+    def desktop():
+        with db.sessions() as s:
+            return desktop_control.snapshot(s)
+
+    @router.post("/desktop/pause")
+    def pause_desktop(body: DesktopRevision):
+        with db.tx() as s:
+            return desktop_control.change(db, s, True, body.revision)
+
+    @router.post("/desktop/resume")
+    def resume_desktop(body: DesktopRevision):
+        with db.tx() as s:
+            return desktop_control.change(db, s, False, body.revision)
 
     @router.get("/requests")
     def requests():

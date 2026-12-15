@@ -198,12 +198,20 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
     provider = (data.get("model_route") or {}).get("provider")
     words = data.get("text")
     brief = allow_brief and provider == "home" and (data.get("model_route") or {}).get("brief_request") is True
+    if (brief and words == "好" and data["model_route"].get("daily_brief") is True
+            and data["model_route"].get("brief_schedule")):
+        # Only a confirmed subscription can use a one-character acceptance.
+        # Evidence is still checked against the verbatim statement below.
+        words = "确认"
     if (todo or brief) and isinstance(words, str):
         # Digital clock punctuation in an explicit schedule is not a URL.
-        words = re.sub(r"(?<=\d):(?=\d{2}(?!\d))", "时", words).replace("待办:", "待办，")
+        clock_colon = r"(?<=\d)[ \t]*[:：][ \t]*(?=\d{2}(?!\d))" if brief else r"(?<=\d):(?=\d{2}(?!\d))"
+        words = re.sub(clock_colon, "时", words).replace("待办:", "待办，")
     if (data.get("owner_chat") is not True or data.get("hidden_roles") or _private(data)
             or data.get("media_type", "text") not in (("text", "audio") if allow_audio or todo else ("text",))
-            or data.get("practice") or provider == "initiative" or (provider == "home" and not brief)
+            or data.get("practice") or provider == "initiative"
+            or (data.get("model_route") or {}).get("contact_status")
+            or (data.get("model_route") or {}).get("action_check") or (provider == "home" and not brief)
             or (not todo and (receipt or provider in ("cards", "reminders", "card_layout", "card_style")))
             or not safe_topic_query(words, limit)):
         return None

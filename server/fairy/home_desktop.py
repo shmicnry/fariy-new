@@ -98,9 +98,11 @@ _ERRORS = {
     "window_ocr_unavailable": 409,
     "application_not_found": 404,
     "application_not_running": 409,
+    "target_not_frontmost": 409,
     "application_launch_failed": 503,
     "document_mismatch": 409,
     "focus_mismatch": 409,
+    "desktop_interrupted": 409,
     "unsafe_focus": 409,
     "login_required": 409,
     "mac_home_action_denied": 403,
@@ -170,9 +172,25 @@ def _target_names(activity, path):
     return _TARGETS[activity]
 
 
+def allowed_target(name, application, allowed):
+    """Resolve only a known application without probing the filesystem or GUI."""
+    aliases = (name, _APPLICATIONS[name], _LOCALIZED.get(name, name))
+    for grant in allowed:
+        app_path = grant if grant.startswith("/") and grant.endswith(".app") else ""
+        if grant not in aliases and not (app_path and Path(grant).stem == name):
+            continue
+        if not application or application in aliases or application == grant:
+            return name, _APPLICATIONS[name], app_path
+
+
 class HomeDesktop:
-    def __init__(self, service):
+    def __init__(self, service, *, before_dispatch=None, require_idle=False, bind_window=False):
         self.bridge = MacBridge(service)
+        self.before_dispatch = before_dispatch or (self.bridge.require_desktop if service is not None else None)
+        self.require_idle = require_idle
+        self.bind_window = bind_window
+        # Private to one browse() call. Never expose native IDs in a receipt.
+        self._window = None
 
     def _target(self, activity, application, path, allowed):
         names = _target_names(activity, path)
@@ -181,16 +199,10 @@ class HomeDesktop:
         if application and activity in {"desktop", "game"}:
             names = tuple(_APPLICATIONS)
         for name in names:
-            bundle = _APPLICATIONS[name]
-            aliases = (name, bundle, _LOCALIZED.get(name, name))
-            for grant in allowed:
-                app_path = grant if grant.startswith("/") and grant.endswith(".app") else ""
-                if grant not in aliases and not (app_path and Path(grant).stem == name):
-                    continue
-                if not application or application in aliases or application == grant:
-                    if activity == "game" and name != "Chess":
-                        fail(403, "mac_home_action_denied")
-                    return name, bundle, app_path
+            if target := allowed_target(name, application, allowed):
+                if activity == "game" and name != "Chess":
+                    fail(403, "mac_home_action_denied")
+                return target
 
         # Other owner-selected apps may be opened or observed. The helper only
         # posts directional keys after verifying the app's macOS game category.
@@ -220,6 +232,8 @@ class HomeDesktop:
         control="",
         post_id="",
         expected_pid=None,
+        visual=False,
+        prepare_probe=False,
         _transition_hint=None,
     ):
         config = self.bridge._config()
@@ -227,6 +241,13 @@ class HomeDesktop:
             fail(409, "mac_execute_not_enabled")
         # Internal only. The public Action model does not accept a path or PID.
         player = action == "play_file"
+        if prepare_probe and (not self.require_idle or activity not in ("desktop", "douyin")
+                              or action != "observe" or self.bind_window):
+            fail(422, "mac_home_action_denied")
+        if visual and (visual is not True or action != "scan" or self.bind_window
+                       or activity not in ("desktop", "douyin", "game")
+                       or activity == "desktop" and application != "Calculator"):
+            fail(422, "mac_home_action_denied")
         if player and not (
             application == "QuickTime Player"
             and path
@@ -238,6 +259,7 @@ class HomeDesktop:
         if (
             activity not in CONTROLS
             or not player
+            and not visual
             and action not in {"open", "observe"} | CONTROLS[activity]
             or not player
             and expected_pid is not None
@@ -269,6 +291,24 @@ class HomeDesktop:
             fail(403, "mac_home_action_denied")
         target = {"activity": activity, "action": action, "bundle_id": bundle}
         request = {**target, **media}
+        if prepare_probe:
+            if name not in _APPLICATIONS or name == "WeChat":
+                fail(403, "mac_home_action_denied")
+            request["prepare_probe"] = True
+        if self.require_idle:
+            request["require_idle"] = True
+        if visual:
+            request["visual_state"] = True
+            if self._window:
+                request["expected_window"] = self._window
+        if self.bind_window:
+            if (activity != "douyin" or action not in ("open", "observe", "next")
+                    or (action == "open") != (self._window is None)
+                    or action == "next" and not post_id):
+                fail(409, "document_mismatch")
+            request["bind_window"] = True
+            if self._window:
+                request["expected_window"] = self._window
         if player:
             request["expected_pid"] = expected_pid
         if post_id:
@@ -277,6 +317,8 @@ class HomeDesktop:
             request["app_path"] = app_path
         if control:
             request["control"] = control
+        if self.before_dispatch:
+            self.before_dispatch()
         try:
             process = run_bridge(
                 mac_bridge_helper(),
@@ -302,18 +344,36 @@ class HomeDesktop:
         proof = {
             "open": "foreground_verified",
             "observe": "foreground_observed",
-            "scan": "window_ocr_observed",
+            "scan": "calculator_controls_observed" if visual and activity == "desktop" else "window_ocr_observed",
             "click": "button_pressed",
             "play_file": "button_pressed",
         }.get(action, "input_posted_effect_unverified")
         if (
             not isinstance(result, dict)
             or result.get("focus_verified") is not True
+            or self.require_idle and result.get("idle_guarded") is not True
             or any(result.get(key) != value for key, value in target.items())
             or result.get("verification") != proof
             or not isinstance(result.get("observation"), str)
         ):
             fail(503, "mac_home_invalid_output")
+        if self.bind_window or visual:
+            token = result.get("window_token")
+            if (not isinstance(token, str) or not re.fullmatch(r"[1-9][0-9]{0,9}:[1-9][0-9]{0,9}", token)
+                    or int(token.split(":")[0]) >= 2**31 or int(token.split(":")[1]) >= 2**32):
+                fail(503, "mac_home_invalid_output")
+            if self._window and token != self._window:
+                if action == "next":
+                    fail(503, "outcome_unknown")
+                fail(409, "document_mismatch")
+            self._window = token
+        if visual:
+            from .desktop_vision import validate
+
+            if result["observation"] or result.get("post_id"):
+                fail(503, "mac_home_invalid_output")
+            return {**target, "application": name, "verification": proof,
+                    "visual_state": validate(result.get("visual_state"), activity)}
         feed = {}
         observation = result["observation"][:500]
         if activity == "douyin":

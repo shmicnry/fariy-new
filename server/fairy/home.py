@@ -13,7 +13,7 @@ from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import aliased
 
-from . import home_game, home_intent, home_library, home_spaces, initiative
+from . import desktop_control, home_game, home_intent, home_library, home_spaces, initiative
 from .home_desktop import HomeDesktop, desktop_idle, public_observation
 from .home_policy import (
     HomePreferences,
@@ -93,6 +93,12 @@ def ask(db, s, activity, code, **context):
     return view(home_requests.ask(db, s, activity, code, **context))["message"]
 
 
+def _activity(row):
+    # The desktop status endpoint owns live progress. Keep it out of history,
+    # model inputs and old action response contracts.
+    return {key: value for key, value in view(row).items() if not key.startswith("desktop_")}
+
+
 def _history(s, limit=96, *, audit=False):
     # The owner activity log keeps withdrawal notices. Neither chat nor the
     # local chooser should treat a withdrawn reading as a recent experience.
@@ -101,7 +107,7 @@ def _history(s, limit=96, *, audit=False):
     )
     if not audit:
         query = query.where(Record.status != "revoked")
-    return [view(row) for row in s.scalars(query.limit(limit))]
+    return [_activity(row) for row in s.scalars(query.limit(limit))]
 
 
 def _automatic_history(s):
@@ -249,6 +255,7 @@ class HomeService(Service):
             same = not host or host == machine_id()
             data = {
                 "preferences": settings.model_dump(),
+                "desktop": desktop_control.snapshot(s),
                 "same_machine": same,
                 "day": _day(s, settings),
                 "recent": _history(s, 15, audit=True),
@@ -351,18 +358,26 @@ class HomeService(Service):
                 )
             return {"activity": activity, "score": score}
 
-    def _live(self, rid, revision):
+    def _live(self, rid, revision, guard=None):
         with self.db.sessions() as s:
             cfg, host = preferences(s)
+            row = self.get(s, rid, "home_activity")
             if (
                 not cfg.enabled
                 or cfg.revision != revision
                 or host != machine_id()
-                or self.get(s, rid, "home_activity").status != "running"
+                or row.status != "running"
             ):
                 fail(409, "home_stopped")
+            if (epoch := view(row).get("desktop_revision")) is not None:
+                desktop_control.require_available(s, epoch)
+                if view(row).get("desktop_stop"):
+                    fail(409, "desktop_interrupted")
+            if guard:
+                guard(s)
+            return epoch
 
-    def _perform(self, request, rid, prefs, history, autonomous):
+    def _perform(self, request, rid, prefs, history, autonomous, guard=None, desktop_steps=None):
         kind = request.activity
         env = resources(self.storage.root)
         if env["free_mib"] < 256 or env["memory_mib"] < 256:
@@ -370,7 +385,7 @@ class HomeService(Service):
         if kind in ("music", "video", "read") and request.action in ("start", "open"):
             from .home_media import perform_media
 
-            return perform_media(self, request, rid, prefs, history, autonomous)
+            return perform_media(self, request, rid, prefs, history, autonomous, guard)
         if kind == "game" and request.action == "start":
             best = max((r.get("game", {}).get("score", 0) for r in history), default=0)
             previous = next((r["game"].get("strategy") for r in history if "game" in r), None)
@@ -391,29 +406,41 @@ class HomeService(Service):
         if not env["gui"]:
             fail(409, "gui_unavailable")
         step = "open" if request.action == "start" else request.action
-        desktop = HomeDesktop(self)
-        if autonomous:
-            status = MacBridge(self).status()
+        background = autonomous or guard is not None
+
+        def check():
+            self._live(rid, prefs.revision, guard)
+            if background and not desktop_idle():
+                fail(409, "desktop_interrupted")
+
+        def report(stage, completed=0, total=0):
+            desktop_control.progress(self.db, rid, stage, completed, total)
+
+        feed = kind == "douyin" and (autonomous or step == "browse")
+        status = MacBridge(self).status() if background or feed else {}
+        desktop = HomeDesktop(self, before_dispatch=lambda: self._live(rid, prefs.revision, guard),
+                              require_idle=background and status.get("desktop_guard") is True,
+                              bind_window=feed and status.get("desktop_guard") is True)
+        if background:
             if not status["home_actions"]:
                 fail(409, "mac_bridge_helper_unavailable")
             if not status["execute_action_available"]:
                 fail(409, "mac_execute_not_enabled")
             if status["accessibility_permission"] is not True:
                 fail(409, "accessibility_permission_required")
-            if not desktop_idle():
-                fail(409, "home_stopped")
-        if kind == "douyin" and (autonomous or step == "browse"):
+        if desktop_steps:
+            from .desktop_plan import execute
+
+            return execute(self, rid, desktop_steps, status, check,
+                           lambda: self._live(rid, prefs.revision, guard))
+        if feed:
             from .home_feed import browse
 
-            def check():
-                self._live(rid, prefs.revision)
-                if autonomous and not desktop_idle():
-                    fail(409, "home_stopped")
-
-            if request.post_id and not MacBridge(self).status().get("feed_evidence"):
+            if request.post_id and not status.get("feed_evidence"):
                 fail(409, "mac_bridge_helper_unavailable")
-            return browse(desktop, request, check, autonomous=autonomous)
-        self._live(rid, prefs.revision)
+            return browse(desktop, request, check, autonomous=autonomous, progress=report)
+        report({"open": "opening", "observe": "observing", "scan": "observing"}.get(step, "acting"))
+        check()
         result = desktop.perform(
             kind, step, application=request.application, control=request.control
         )
@@ -440,7 +467,7 @@ class HomeService(Service):
         with self.db.tx() as s:
             row = self.get(s, rid, "home_activity")
             if row.status != "running":
-                return view(row)
+                return _activity(row)
             prefs, host = preferences(s)
             activity = view(row)["activity"]
             reading = details.pop("_book", None)
@@ -453,26 +480,30 @@ class HomeService(Service):
                     or (view(row).get("autonomous") and has_direction(s))
                 ):
                     code = "home_stopped"
+            uncertain = code in (
+                "outcome_unknown", "mac_home_timeout", "mac_home_invalid_output", "mac_home_action_failed",
+            )
+            epoch = view(row).get("desktop_revision")
+            if view(row).get("desktop_stop") and not uncertain:
+                code = "desktop_interrupted"
+            handed_off = (epoch is not None and desktop_control.state(s) != (False, epoch)
+                          or code in ("desktop_paused", "desktop_interrupted"))
             if (
                 not prefs.enabled
                 or prefs.revision != revision
                 or host != machine_id()
                 or code == "home_stopped"
+                or handed_off and not uncertain
             ):
                 _change(
                     row,
                     "cancelled",
-                    summary="活动已停止，不再继续。已发出的动作可能已生效。",
-                    verification="interrupted",
+                    summary=("已让出 Mac，停止后续操作。已发出的动作可能已生效。" if handed_off else
+                             "活动已停止，不再继续。已发出的动作可能已生效。"),
+                    verification="desktop_interrupted" if code == "desktop_interrupted" else "interrupted",
                     finished_at=now(),
                 )
             elif code:
-                uncertain = code in (
-                    "outcome_unknown",
-                    "mac_home_timeout",
-                    "mac_home_invalid_output",
-                    "mac_home_action_failed",
-                )
                 # The queue creates its own card with the final task revision.
                 # Never attach a new task to a previous, possibly refused request.
                 if task_owned and not uncertain:
@@ -513,7 +544,7 @@ class HomeService(Service):
                 _resolve(s, activity, operation=view(row).get("action", ""), application=application)
                 _change(row, "completed", **details, finished_at=now())
             self.db.emit(s, "owner", "home.activity_finished", {"id": rid, "status": row.status})
-            return view(row)
+            return _activity(row)
 
     def _options(self, s, prefs, current, busy):
         from .home_study import has_direction
@@ -530,7 +561,7 @@ class HomeService(Service):
         blocked = blockers(s)
         if "import" not in home_spaces.policy(s, "life")["tools"] or has_direction(s):
             blocked.add("read")
-        if busy or initiative._quiet_window(contact, current):
+        if busy or desktop_control.state(s)[0] or initiative._quiet_window(contact, current):
             blocked.update(("douyin", "music", "video"))
         from .home_life import prioritize
 
@@ -538,17 +569,25 @@ class HomeService(Service):
         options = choices(prefs, _automatic_history(s), blocked, feedback, current)
         return prioritize(s, options, current, feedback, prefs)
 
-    def run(self, request=None, *, key=None, current=None, guard=None):
+    def run(self, request=None, *, key=None, current=None, guard=None, desktop_steps=None):
         live_clock = current is None
         current = current or datetime.now(UTC)
         auto = request is None
         decision = {}
+        if desktop_steps:
+            from .desktop_plan import labels
+
+            if auto or guard is None or not request.requires_desktop():
+                fail(409, "desktop_plan_approval_required")
+            decision["desktop_labels"] = labels(desktop_steps)
         if auto:
             with self.db.sessions() as session:
                 cfg = check_enabled(session)
+                desktop_paused, desktop_revision = desktop_control.state(session)
             # Never wait for a desktop subprocess while holding the database writer lock.
             check_idle = (
                 cfg.autonomous
+                and not desktop_paused
                 and cfg.desktop_enabled
                 and bool(set(cfg.activities) & {"douyin", "music", "video"})
             )
@@ -579,9 +618,11 @@ class HomeService(Service):
                 if request.action == "browse":
                     payload.update(post_id=request.post_id, count=request.count)
                 body = {"op": "home.action", "request": payload}
+                if desktop_steps:
+                    body["desktop_steps"] = desktop_steps
                 replay = self.replay(s, key, body)
                 if replay:
-                    return view(self.get(s, replay["id"], "home_activity"))
+                    return _activity(self.get(s, replay["id"], "home_activity"))
             if _stale(s, self.db, current):
                 if auto:
                     return None
@@ -589,7 +630,8 @@ class HomeService(Service):
             history = _history(s)
             if auto:
                 # Selections are revalidated under the writer lock after the model returns.
-                eligible = self._options(s, prefs, current, busy)
+                changed = desktop_control.state(s)[1] != desktop_revision
+                eligible = self._options(s, prefs, current, busy or changed)
                 if cfg.revision != prefs.revision or not eligible:
                     return None
                 _, request, reason = eligible[0]
@@ -616,6 +658,9 @@ class HomeService(Service):
                 fail(403, "home_activity_denied")
             if request.activity == "read" and not request.requires_desktop():
                 home_spaces.require_tool(s, "life", "import")
+            if request.requires_desktop():
+                decision["desktop_revision"] = desktop_control.require_available(s)
+                decision["desktop_started_at"] = now()
             row = self.db.add(
                 s,
                 "owner",
@@ -636,10 +681,13 @@ class HomeService(Service):
         playback_stage = None
         try:
             self._live(rid, prefs.revision)
-            details = self._perform(request, rid, prefs, history, auto)
+            options = {"desktop_steps": desktop_steps} if desktop_steps else {}
+            details = self._perform(request, rid, prefs, history, auto, guard, **options)
             return self._finish(rid, prefs.revision, details, None, application=request.application)
         except HTTPException as error:
             code = error.detail
+            if code == "focus_mismatch" and (auto or guard is not None) and not desktop_idle():
+                code = "desktop_interrupted"
             if isinstance(error, PlaybackFocusError) and error.status_code == 409:
                 playback_stage = error.stage
         except ValueError as error:

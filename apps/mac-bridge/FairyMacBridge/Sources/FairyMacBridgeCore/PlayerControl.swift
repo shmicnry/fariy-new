@@ -69,11 +69,11 @@ func pressPlay(pid: pid_t, path: String, validate: () throws -> Void) throws {
         pending.append(contentsOf: children(item))
     }
     guard candidates.count == 1, let button = candidates.first else { throw noControl }
-    try validate()
     guard CFEqual(expected, try window()), eligible(button),
         let parent = attribute(button, kAXWindowAttribute as CFString),
         CFEqual(expected, parent)
     else { throw unsafePlayer }
+    try validate()
     guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else {
         throw BridgeError(errorDescription: "outcome_unknown")
     }

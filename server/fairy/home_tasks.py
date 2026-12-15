@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, text
 
-from . import home_consent, home_library
+from . import desktop_control, home_consent, home_library
 from .home import _change, check_enabled, host_active
 from .home_desktop import desktop_idle
 from .home_policy import Action, Activity
@@ -108,6 +108,8 @@ def busy(s, current=None):
 def _public(session, row):
     task = view(row)
     result = {k: task.get(k) for k in PUBLIC}
+    if task.get("desktop_steps"):
+        result["desktop_plan"] = True
     for field in ("knowledge_id", "result_id"):
         if task.get(field):
             status = session.scalar(
@@ -164,6 +166,10 @@ def _policy(s, task):
         if activity and activity not in prefs.activities:
             fail(403, "home_activity_denied")
     elif task["kind"] == "activity":
+        if task["desktop"]:
+            desktop_control.require_available(s)
+        if any(step["activity"] not in prefs.activities for step in task.get("desktop_steps", [])):
+            fail(403, "home_activity_denied")
         if task["activity"] == "read" and task["action"] == "start":
             require_tool(s, "life", "import")
         if task["activity"] not in prefs.activities or (task["desktop"] and not prefs.desktop_enabled):
@@ -184,7 +190,7 @@ def _policy_revision(s, prefs, space, *, include_config):
     return [prefs.revision, policy(s, space)["revision"], config]
 
 
-def _create(db, s, body):
+def _create(db, s, body, *, allow_grant=True, desktop_steps=None, desktop_topic=None):
     data = body.model_dump(mode="json")
     due = (body.due_at or datetime.now(UTC)).astimezone(UTC)
     desktop = body.kind == "activity" and _action(data).requires_desktop()
@@ -197,9 +203,13 @@ def _create(db, s, body):
         approved=False,
         code="",
     )
+    if desktop_topic and desktop:
+        data["desktop_topic"] = desktop_topic
+    if desktop_steps:
+        data["desktop_steps"] = desktop_steps
     data["policy_revision"] = _policy(s, data)
     status = "awaiting_approval" if desktop or body.url else "queued"
-    if status == "awaiting_approval" and (grant := home_consent.lookup(s, data)):
+    if allow_grant and status == "awaiting_approval" and (grant := home_consent.lookup(s, data)):
         data.update(approved=True, grant_id=grant.id)
         status = "queued"
     row = db.add(s, "owner", "home_task", data, status)
@@ -251,6 +261,8 @@ def ensure_running(s, task):
     ):
         fail(409, "task_interrupted")
     current = view(row)
+    if current["desktop"]:
+        desktop_control.require_available(s, current.get("desktop_revision", 0))
     if datetime.fromisoformat(current["lease_until"]) <= datetime.now(UTC):
         fail(409, "task_lease_expired")
     if _policy(s, current) != current["policy_revision"]:
@@ -297,6 +309,12 @@ def _recover(db, s, row):
     receipt = _receipt(s, task)
     if receipt and receipt.status == "completed":
         return _transition(db, s, row, "recovered", "completed", result_id=receipt.id, checkpoint=1)
+    if receipt and receipt.status == "cancelled" and view(receipt).get("verification") == "desktop_interrupted":
+        return _transition(db, s, row, "cancel", "cancelled", approved=False, code="desktop_interrupted")
+    if (task["desktop"] and not receipt and row.status == "running"
+            and desktop_control.state(s) != (False, task.get("desktop_revision", 0))):
+        # A handoff won the race before the first dispatch. No effect to reconcile.
+        return _transition(db, s, row, "pause", "paused", approved=False, grant_id=None, code="desktop_paused")
     if task["desktop"] or row.status == "unknown":
         return _transition(db, s, row, "recheck", "unknown", code="outcome_unknown")
     count = task["interruptions"] + 1
@@ -327,6 +345,8 @@ def stop_tasks(db, s):
 
 def _recheck(db, s, row, op, *, require_same_policy=False):
     task = view(row)
+    if task.get("desktop_steps") and task["attempts"]:
+        fail(409, "task_transition_denied")
     policy = _policy(s, task)
     if require_same_policy and policy != task["policy_revision"]:
         fail(409, "home_preferences_changed")
@@ -365,6 +385,9 @@ def _control(home, rid, op, revision):
             if receipt and receipt.status == "completed":
                 return _recover(home.db, s, row)
             if receipt and receipt.status == "running":
+                if task["desktop"]:
+                    request_stop(home.db, s, receipt)
+                    return _public(s, row)
                 _change(receipt, "cancelled")
             return _transition(
                 home.db, s, row, op, "paused" if op == "pause" else "cancelled", approved=False
@@ -374,6 +397,9 @@ def _control(home, rid, op, revision):
         if op == "approve":
             from .home_requests import require_current_approval
 
+            if task.get("desktop_steps"):
+                # Legacy task clients display only a single action. Require the full plan card.
+                fail(409, "desktop_plan_approval_required")
             require_current_approval(s, row)
             home_consent.decide(home.db, s, row, "allow_once")
             return _public(s, row)
@@ -385,6 +411,13 @@ def _control(home, rid, op, revision):
         return _recheck(home.db, s, row, op)
 
 
+def request_stop(db, s, receipt):
+    # Keep the worker slot reserved through the last native result.
+    if not view(receipt).get("desktop_stop"):
+        _change(receipt, "running", desktop_stop=True)
+        db.emit(s, "owner", "home.desktop_stop_requested", {"id": receipt.id})
+
+
 def _step(home, task):
     if task["kind"] != "activity":
         from .home_learning import step
@@ -393,9 +426,12 @@ def _step(home, task):
     if task["desktop"] and not desktop_idle():
         fail(409, "desktop_busy")
     # Revalidate inside the same transaction that creates the activity receipt.
-    receipt = home.run(_action(task), key=task["dispatch_key"], guard=lambda s: ensure_running(s, task))
+    options = {"desktop_steps": task["desktop_steps"]} if task.get("desktop_steps") else {}
+    receipt = home.run(_action(task), key=task["dispatch_key"], guard=lambda s: ensure_running(s, task), **options)
     if receipt["status"] == "completed":
         return {"status": "completed", "checkpoint": 1, "result_id": receipt["id"]}
+    if receipt["status"] == "cancelled" and receipt.get("verification") == "desktop_interrupted":
+        return {"status": "cancelled", "code": "desktop_interrupted"}
     status = "blocked" if receipt["status"] == "blocked" else "unknown"
     return {"status": status, "code": receipt.get("verification", "outcome_unknown")}
 
@@ -452,6 +488,7 @@ def tick(home, current=None):
             row,
             "running",
             attempts=task["attempts"] + 1,
+            desktop_revision=desktop_control.require_available(s) if task["desktop"] else None,
             code="",
             lease_until=(max(clock, datetime.now(UTC)) + LEASE).isoformat(),
             dispatch_key="home-task:" + uid(),
@@ -486,6 +523,8 @@ def tick(home, current=None):
         if not isinstance(result, dict):
             result = {}
         status = result.get("status")
+        if task["desktop"] and status == "cancelled":
+            return _recover(db, s, row)
         checkpoint = result.get("checkpoint", task["checkpoint"])
         if (
             status not in ("queued", "completed", "blocked", "unknown", "failed", "awaiting_approval")
@@ -562,6 +601,8 @@ def home_task_routes(home, owner, key):
                     k: data[k]
                     for k in ("application", "action", "activity", "source", "control", "url")
                 }
+                if data.get("desktop_steps"):
+                    task["approval"]["plan"] = home_consent.describe(data, s)["detail"]
             events = s.scalars(
                 select(Event)
                 .where(

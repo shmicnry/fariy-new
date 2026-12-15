@@ -1,6 +1,16 @@
 import AppKit
 import CoreGraphics
 
+extension HomeRequest {
+    // Recheck in the action process. A successful scheduler probe can be stale
+    // by the time Launch Services has started the helper.
+    func checkIdle(_ idle: @autoclosure () -> Bool, dispatched: Bool = false) throws {
+        guard requireIdle != true || idle() else {
+            throw BridgeError(errorDescription: dispatched ? "outcome_unknown" : "desktop_interrupted")
+        }
+    }
+}
+
 func isIdleSession(_ session: [String: Any]?, owner: uid_t, idleSeconds: Double, frontmost: String?) -> Bool {
     guard let session, idleSeconds.isFinite, idleSeconds >= 120,
         session[kCGSessionOnConsoleKey as String] as? Bool == true,

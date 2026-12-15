@@ -380,8 +380,8 @@ class Service:
                         latest_contact = True  # A hint only. Revalidate before reading the message.
                     continue
                 if (d.get("reminder") or route.get("provider") in (
-                        "iphone_location", "home", "douyin", "cards", "reminders", "card_layout", "card_style")
-                        or route.get("contact_status")):
+                        "iphone_location", "home", "douyin", "cards", "reminders", "card_layout", "card_style",
+                        "capabilities") or route.get("contact_status") or route.get("action_check")):
                     continue  # Private receipts and quotations never enter future model prompts.
                 origin = route.get("attachment_source_turn_id")
                 if not origin and d.get("media_type") in ("image", "file", "video"):
@@ -583,8 +583,13 @@ class Service:
                 metadata["owner_chat"] = owner_chat
             if owner_chat:
                 from .turn_cognition import initial_decision
+                from . import desktop_chat, desktop_control
 
                 metadata["cognition"] = initial_decision(ev.id, perception_channel or media_type, text)
+                if (perception_channel is None and not call_only
+                        and (media_type == "audio" or media_type == "text" and not media_ref)
+                        and desktop_chat.parse(text)):
+                    metadata["desktop_command_revision"] = desktop_control.state(s)[1]
                 # Keep the replay digest independent of the delivery transport.
                 if key and not call_only:
                     metadata["client_request_hash"] = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -637,8 +642,11 @@ class Service:
         growth_alias=None,
         failed_rule=None,
         briefing=False,
+        brief_read=None,
         card_style=None,
+        desktop_command=False,
         presentation=None,
+        capabilities=None,
     ):
         from . import dynamic_cards, growth, growth_chat
 
@@ -699,17 +707,38 @@ class Service:
             eligible = (data.get("owner_chat") and not data.get("call_only") and not data.get("hidden_roles")
                         and data.get("media_type", "text") in ("text", "audio"))
             rule = None
+            if desktop_command and not error:
+                from . import desktop_chat
+
+                if (not eligible or "desktop_command_revision" not in data
+                        or data.get("media_ref") and data.get("media_type") != "audio"):
+                    fail(403, "owner_chat_required")
+                text, metadata = desktop_chat.handle(self.db, s, r, data)
+                data.pop("desktop_command_revision", None)
             if card_style and not error:
                 if not eligible or data.get("media_type", "text") != "text" or data.get("media_ref"):
                     fail(403, "owner_chat_required")
                 text = dynamic_cards.adjust_recent(self.db, s, data, card_style)
                 metadata = {"provider": "card_style", "cloud_used": False}
-            if briefing and not error:
+            if (briefing or brief_read) and not error:
                 from . import briefings
 
                 if not eligible or data.get("media_type", "text") != "text" or data.get("media_ref"):
                     fail(403, "owner_chat_required")
-                text = briefings.handle(self.db, s, r, data["text"].strip().rstrip("。！!"), metadata)
+                words = data["text"].strip().rstrip("。！!")
+                if brief_read is not None:
+                    from .brief_intent import TOPICS
+                    if brief_read not in TOPICS or brief_read not in words:
+                        fail(422, "invalid_briefing_topic")
+                    words = brief_read + "简报"
+                prompt = text if brief_read and metadata.get("brief_draft") else None
+                text = briefings.handle(self.db, s, r, words, metadata, references=data["source_ids"])
+                if prompt:
+                    # Keep the confirmation visible in the same card as today's headlines.
+                    heading, separator, articles = text.partition("\n\n")
+                    text = heading + "\n" + prompt + separator + articles
+                if metadata.get("brief_unparsed"):
+                    growth_issue = "unparsed_briefing"
             if growth_alias and not error:
                 if not eligible:
                     fail(403, "owner_chat_required")
@@ -720,7 +749,10 @@ class Service:
                 if error == "model_failed":
                     growth_issue = "model_failed"
                 elif not error and not (reminder or todo_batch) and (metadata or {}).get("provider") in ("ollama", "cloud"):
-                    text, growth_issue = growth_chat.guard(data["text"], text)
+                    text, growth_issue = growth_chat.guard(data["text"], text, metadata=metadata,
+                                                          capabilities=capabilities)
+                    if growth_issue:
+                        proposals = []
                 if growth_issue and (not error or error == "model_failed"):
                     growth.record(self.db, s, growth_issue)
             r.status = "failed" if error else "completed"

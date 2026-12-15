@@ -1,5 +1,7 @@
 import json
 from datetime import datetime, timedelta, timezone
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +13,27 @@ from tests.db import postgres_url
 @pytest.fixture
 def db(tmp_path):
     return Store(postgres_url(tmp_path))
+
+
+def test_worker_sleep_cannot_cross_deadline_between_clock_reads(tmp_path, monkeypatch):
+    handlers, sleeps = {}, []
+
+    def sleep(delay):
+        sleeps.append(delay)
+        handlers[worker.signal.SIGTERM](None, None)
+
+    # The deadline is 1.5 ticks away. A second read before sleep would overshoot it.
+    clock = count(0, 0.125)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=clock.__next__, sleep=sleep))
+    monkeypatch.setattr(worker.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(worker.sys, "argv", ["worker", "--state-dir", str(tmp_path), "--interval", "0.1875"])
+    monkeypatch.setenv("FAIRY_DATABASE_URL", "isolated")
+    monkeypatch.setattr(worker, "Store", lambda _: None)
+    monkeypatch.setattr(worker, "run_cycle", lambda *a, **kw: True)
+    monkeypatch.setattr(worker, "background_cycle", lambda *a, **kw: True)
+    monkeypatch.setitem(worker.sys.modules, "fairy.contact_voice", SimpleNamespace(LocalVoice=lambda submit: None))
+    assert worker.main() == 0
+    assert sleeps == [0.0625]
 
 
 def enqueue(db, age=1):

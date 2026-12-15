@@ -196,8 +196,12 @@ def wechat_routes(home, owner, web_login):
         lease = ticket = reading = None
 
     def scope(request):
+        from .desktop_control import state
         with home.db.sessions() as session:
             prefs = check_enabled(session)
+            paused, revision = state(session)
+            if paused:
+                return None, "desktop_paused"
             config = next(
                 (view(r) for r in home.rows(session, "config") if r.status == "active"), {}
             )
@@ -216,7 +220,7 @@ def wechat_routes(home, owner, web_login):
             and not web_login.authenticated(credential)
         ):
             fail(401, "unauthorized")
-        return _fingerprint(credential, prefs.revision, config["id"], config["revision"]), ""
+        return _fingerprint(credential, revision, prefs.revision, config["id"], config["revision"]), ""
 
     def require_enabled(request):
         current, reason = scope(request)
@@ -280,18 +284,8 @@ def wechat_routes(home, owner, web_login):
             revoke()
             return {"enabled": False}
 
-    @router.post("/open")
-    def open_app(request: Request):
-        nonlocal ticket, reading
-        with exclusive():
-            with lock:
-                require_enabled(request)
-                ticket = reading = None
-            result = HomeDesktop(home).perform("desktop", "open", application="WeChat")
-            return {"verification": result["verification"]}
-
-    @router.post("/read")
-    def read(request: Request, body: Read):
+    @contextmanager
+    def begin_interaction(request):
         nonlocal ticket, reading
         with exclusive():
             with lock:
@@ -299,10 +293,29 @@ def wechat_routes(home, owner, web_login):
                 ticket = None
                 marker = reading = object()
             try:
-                return read_current(request, body, marker)
+                yield marker
             finally:
                 with lock:
                     reading = None
+
+    @router.post("/open")
+    def open_app(request: Request):
+        with begin_interaction(request) as marker:
+            authorize = permit(request, marker=marker)
+
+            def check():
+                # A renewed lease must never authorize the previous open request.
+                if authorize("open") <= 0:
+                    fail(409, "wechat_authorization_expired")
+
+            desktop = HomeDesktop(home, before_dispatch=check)
+            result = desktop.perform("desktop", "open", application="WeChat")
+            return {"verification": result["verification"]}
+
+    @router.post("/read")
+    def read(request: Request, body: Read):
+        with begin_interaction(request) as marker:
+            return read_current(request, body, marker)
 
     def read_current(request, body, marker):
         nonlocal ticket

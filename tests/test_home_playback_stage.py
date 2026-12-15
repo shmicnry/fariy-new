@@ -118,3 +118,18 @@ def test_focus_stage_does_not_carry_over_to_unverified_playback(media, monkeypat
     result = run(media)
     assert result["verification"] == "playback_unverified"
     assert "playback_stage" not in result
+
+
+def test_desktop_progress_tracks_playback_without_exporting_window_content(media):
+    from fairy import desktop_control
+    stages = []
+    def capture():
+        with media.home.db.sessions() as s:
+            state = desktop_control.snapshot(s)
+        assert "晨曲" not in str(state) and "私密" not in str(state)
+        stages.append(state["stage"])
+    media.after_probe = capture
+    media.trees = [tree(), tree(), tree(button="暂停", clock="00:01")]
+    result = run(media)
+    assert result["verification"] == "playback_progress_verified"
+    assert stages == ["observing", "observing", "verifying"]
