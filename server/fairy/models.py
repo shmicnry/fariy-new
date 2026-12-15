@@ -493,7 +493,8 @@ class ModelRouter:
         if context.get("choose_card"):
             instruction += (
                 "普通聊天用 presentation=text。比较、计划、清单等适合卡片时，可自主设计排版。"
-                "reply 首行是标题，之后各行给出全部内容。presentation 为英文小写主题|组件:非空行数，"
+                "卡片的标题和完整正文都写在同一个 reply 字符串里，首行标题，之后每项独占一行（用 \\n 分隔）。"
+                "即使重复提问也写全所要求的各项，不要只写标题。presentation 只写英文小写主题|组件:非空行数，"
                 "如 travel|timeline:3,details:1，按顺序覆盖标题后的所有非空行。"
                 "可选 text、heading、quote、details、list、timeline、metrics（每行名称：值）、table（竖线分列首行为表头）。"
                 "无法确定时省略，遵从用户的形式要求。"

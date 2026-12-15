@@ -45,7 +45,8 @@ def _valid(block):
 
 def checked(family, title, blocks):
     """Validate the whole layout. Callers control the family and authority to use articles."""
-    if _string(title, 100) and _array(blocks, 1, 16) and all(_valid(block) for block in blocks):
+    if (_string(title, 100) and _array(blocks, 1, 16) and all(_valid(block) for block in blocks)
+            and any(block["kind"] != "heading" for block in blocks)):
         return dict(family=family, title=title, blocks=blocks)
 
 

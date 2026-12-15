@@ -298,3 +298,16 @@ def test_inline_schedule_with_numeric_items(factory, separator, hint):
     assert turn["reply"] == reply
     assert turn["dynamic_card"]["title"] == "周末出行"
     assert turn["dynamic_card"]["blocks"] == [dict(kind="list", items=["7点出发", "10点休息"])]
+
+
+def test_heading_alone_is_not_a_completed_card(factory):
+    calls = []
+    def respond(req):
+        calls.append(json.loads(req.content))
+        return model_reply("# 骑行准备 🚴‍♀️", "cycling|list:3")
+    _, c = factory(respond)
+    turn = post(c, "turns", {"text": "用一张卡片列出三点，标题为骑行准备。"}).json()
+    assert turn["reply"] == "# 骑行准备 🚴‍♀️"
+    assert "dynamic_card" not in turn
+    assert history(c)[-1]["dynamic_card"] is None
+    assert len(calls) == 1
