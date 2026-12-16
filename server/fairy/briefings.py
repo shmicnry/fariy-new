@@ -1,15 +1,17 @@
 """Explicit owner subscriptions. Public feeds never receive the selected topic."""
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 import hashlib
 import json
 import re
 
+import httpx
 from sqlalchemy import func, select, tuple_
 
 from . import brief_intent as intent, capability_center, initiative, outlook
 from .service import Service
 from .store import Record
+from .weather import CityForecasts
 
 
 _READ = re.compile(r"(?:请)?(?:给我|帮我整理|看看|查看)?(?:一份)?(?:今天的?|最近的?)?" + intent.TOPIC + "简报")
@@ -32,7 +34,7 @@ def relevant(item, topic):
             or (topic == "国内" and item["section"] == "domestic"))
 
 
-def _articles(s, at, topic, *, daily=False):
+def _articles(s, at, topic, *, daily=False, balanced=False):
     info = outlook._state(s, at)
     rows = []
     for item in sorted(info["articles"], key=lambda a: a["published_at"], reverse=True):
@@ -40,14 +42,27 @@ def _articles(s, at, topic, *, daily=False):
             continue
         if relevant(item, topic):
             rows.append(item)
+    if balanced:
+        # Avoid crowding out the other section when the newest stories are all domestic.
+        domestic = [r for r in rows if r["section"] == "domestic"]
+        world = [r for r in rows if r["section"] == "world"]
+        rows = [group[i] for i in range(5) for group in (domestic, world) if i < len(group)]
     return rows[:5], info["status"]
 
 
-def _render(topic, rows):
-    lines = [f"{topic}简报 · {len(rows)} 条报道标题，尚未独立核实。"]
+def _render(topic, rows, *, weather=None):
+    heading = f"{topic}简报 · {len(rows)} 条报道标题，尚未独立核实。"
+    sections = {"domestic": "国内", "world": "国际"}
+    if weather:
+        for section, label in sections.items():
+            if not any(item["section"] == section for item in rows):
+                heading += f"{label}暂无近 24 小时内的报道。"
+        heading += "\n" + weather
+    lines = [heading]
     for item in rows:
         date = item["published_at"][:16].replace("T", " ")
-        lines.append(f'{item["title"]}\n{date} · {item["source"]} · {item["topic"]}\n{item["url"]}')
+        label = f'{sections[item["section"]]} · ' if weather else ""
+        lines.append(f'{item["title"]}\n{date} · {item["source"]} · {label}{item["topic"]}\n{item["url"]}')
     return "\n\n".join(lines)
 
 
@@ -64,6 +79,10 @@ def _receipt(turn_id, source, refs, schedule):
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
+def _accepted(schedule, city):
+    return dict(schedule, city=city) if city else schedule
+
+
 def _subscription(s, data):
     rid = data.get("brief_turn")
     if not rid or not data.get("news_enabled"):
@@ -78,13 +97,15 @@ def _subscription(s, data):
         return
     # Earlier releases kept the full command in the subscribing turn. The last
     # owner statement in a multi-turn request may contain only "确认".
-    if "brief_schedule" not in route and "brief_receipt" not in data:
+    if "brief_schedule" not in route and "brief_receipt" not in data and "brief_city" not in data:
         if schedule := _daily(request["text"], stored=True):
             return origin, *schedule, None
         return
     schedule = route.get("brief_schedule")
-    if (not isinstance(schedule, dict)
-            or data.get("brief_receipt") != _receipt(origin.id, request, request["source_ids"], schedule)):
+    city = data.get("brief_city")
+    if (not isinstance(schedule, dict) or bool(schedule.get("weather")) != bool(city)
+            or city and (not isinstance(city, str) or intent.city_name(city) != city)
+            or data.get("brief_receipt") != _receipt(origin.id, request, request["source_ids"], _accepted(schedule, city))):
         return
     topic, minute, start = schedule.get("topic"), schedule.get("minute"), schedule.get("start")
     if topic not in intent.TOPICS or type(minute) is not int or not 0 <= minute < 1440:
@@ -106,7 +127,9 @@ def _start(created_at, tomorrow):
         return (day + timedelta(days=1)).isoformat()
 
 
-def _description(topic, minute, start):
+def _description(topic, minute, start, city=None):
+    if city:
+        topic = f"国内和国际要闻与{city}气温"
     first = f"从 {start} 起，" if start else ""
     return f"{first}每天北京时间 {minute // 60:02}:{minute % 60:02} 的{topic}简报"
 
@@ -134,21 +157,56 @@ def propose(service, turn, topic, minute, *, snapshot, read_now=False):
                                brief_read=topic if read_now else None)
 
 
-def _prior(s, sid, created_at, turn_id):
-    # Never skip hidden turns or intervening replies to revive an old proposal.
-    previous = s.scalar(select(Record).where(
+def _prior(s, sid, created_at, turn_id, *, through_location=False, through_review=False):
+    # Only an explicit weather continuation may bridge phone permission checks.
+    # Never skip a hidden, failed or unrelated turn to revive an old proposal.
+    query = select(Record).where(
         Record.scope == "owner", Record.kind == "turn", Record.status != "call_summary",
         func.coalesce(initiative.DATA["session_id"].astext, "legacy") == sid,
         tuple_(Record.created_at, Record.id) < (created_at, turn_id),
-    ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
-    if not previous or previous.status != "completed":
-        return
-    payload = json.loads(previous.payload)
-    if payload.get("hidden_roles"):
-        return
-    route = payload.get("model_route") or {}
-    if route.get("brief_request") and (route.get("brief_draft") or route.get("daily_brief") or route.get("brief_status")):
-        return previous, route
+    ).order_by(Record.created_at.desc(), Record.id.desc()).limit(12 if through_review else 4 if through_location else 1)
+    reviewed = None
+    for index, previous in enumerate(s.scalars(query)):
+        payload = json.loads(previous.payload)
+        if previous.status != "completed" or payload.get("hidden_roles"):
+            return
+        route = payload.get("model_route") or {}
+        if route.get("draft_cancelled"):
+            return
+        if route.get("brief_request") and (
+                route.get("brief_draft") or route.get("weather_draft") or route.get("daily_brief") or route.get("brief_status")):
+            if reviewed and (reviewed != previous.id or not route.get("weather_draft")):
+                return
+            return previous, route
+        if payload.get("owner_chat") is not True or payload.get("call_only") or initiative._private(payload):
+            return
+        if through_review and (not through_location or reviewed or route.get("review_task_id")):
+            # A review is never an approval. Every intervening read must cite
+            # the very same, still-visible draft in this topic.
+            target = route.get("review_task_id")
+            refs = payload.get("source_ids", [])
+            suppressed = initiative._suppressed(s)
+            if (route.get("provider") != "capabilities" or route.get("review_level") not in ("verify", "recheck")
+                    or not target or target not in refs or reviewed and reviewed != target
+                    or route.get("location_result") or not initiative.eligible_owner_statement(s, previous, suppressed)
+                    or not _visible(s, refs, suppressed)):
+                return
+            reviewed = target
+            continue
+        if not through_location or index >= 3:
+            return
+        # A chain of location checks cannot be mixed with a chain of reviews.
+        through_review = False
+        from .device_location import asks_current_position, asks_location_status
+
+        words = payload.get("text", "")
+        if route.get("provider") in ("iphone_location", "open-meteo") and intent.weather_command(intent.normalize(words)):
+            # V17 could route an entire request to an ordinary weather lookup.
+            return previous, route
+        if (route.get("provider") not in ("iphone_location", "capabilities")
+                or not (asks_current_position(words) or asks_location_status(words))
+                or not _visible(s, [previous.id, *payload["source_ids"]], initiative._suppressed(s))):
+            return
 
 
 def continuation(service, turn, words):
@@ -165,7 +223,11 @@ class _ReceiptMismatch(Exception):
     pass
 
 
-def _save(db, s, row, data, turn_id, receipt=None):
+def _save(db, s, row, data, turn_id, receipt=None, city=None):
+    if city:
+        data["brief_city"] = city
+    else:
+        data.pop("brief_city", None)
     if turn_id:
         data.update(brief_turn=turn_id, brief_receipt=receipt)
     else:
@@ -177,7 +239,8 @@ def _save(db, s, row, data, turn_id, receipt=None):
             s.flush()
             s.refresh(row, attribute_names=["payload"])
             saved = outlook._data(row)
-            if saved.get("brief_turn") != turn_id or saved.get("brief_receipt") != receipt:
+            if (saved.get("brief_turn") != turn_id or saved.get("brief_receipt") != receipt
+                    or saved.get("brief_city") != city):
                 raise _ReceiptMismatch
     except _ReceiptMismatch:
         return False
@@ -240,6 +303,8 @@ def _followup(s, turn, source, data, words, refs, route):
 
 def handle(db, s, turn, words, route, *, references=None):
     """Run under finish_turn's owner lock, atomically with the receipt."""
+    from . import v18_brief
+
     route["brief_request"] = True
     if read := _READ.fullmatch(words):
         rows, status = _articles(s, outlook._now(), read[1])
@@ -257,11 +322,25 @@ def handle(db, s, turn, words, route, *, references=None):
             return "未设置每日简报。"
         origin, minute, topic, start = active
         route["brief_status"] = origin.id
+        if city := data.get("brief_city"):
+            v18_brief.task(route, "completed", "按已保存的城市查询预报")
+            if (json.loads(origin.payload).get("session_id") or "legacy") != (json.loads(turn.payload).get("session_id") or "legacy"):
+                return "已在其他话题设置新闻与气温简报。请回到原话题查看城市或修改订阅。"
+            return _description(topic, minute, start, city) + "。按你确认的城市查询，不会后台定位。发「取消每日简报」可关闭。"
         return _description(topic, minute, start) + "。发送「取消每日简报」可关闭。"
     source = json.loads(turn.payload)
     refs = references if references is not None else source["source_ids"]
-    schedule = None
-    if kind == "schedule":
+    schedule = city = None
+    if route.get("resume_checkpoint"):
+        from . import continuity
+        return continuity.resume(s, turn, source, words, route, refs, data)
+    if "_weather_input" in route:
+        result = v18_brief.resolve(s, turn, source, words, route, refs, data)
+        if isinstance(result, str):
+            return result
+        plan, start, city = result
+        schedule = plan, start
+    elif kind == "schedule":
         plan = intent.request(words)
         start = _start(turn.created_at, plan.tomorrow)
         if plan.minute is None or plan.confirm:
@@ -271,9 +350,14 @@ def handle(db, s, turn, words, route, *, references=None):
         schedule = _followup(s, turn, source, data, words, refs, route)
         if isinstance(schedule, str) and schedule != "cancel":
             return schedule
+        if schedule and data.get("brief_turn") in refs:
+            city = data.get("brief_city")
     if kind == "cancel" or schedule == "cancel":
+        combined = data.get("brief_city")
         if data.get("brief_turn") and not _save(db, s, row, data, None):
             return "无法核实取消结果，原有简报订阅不变。"
+        if combined:
+            v18_brief.task(route, "cancelled", "已关闭简报并移除订阅城市")
         return "已取消每日简报。"
     if not schedule:
         route["brief_unparsed"] = True
@@ -287,11 +371,22 @@ def handle(db, s, turn, words, route, *, references=None):
         return "当前话题不允许主动联系，未设置每日简报。"
     plan, start = schedule
     confirmed = dict(topic=plan.topic, minute=plan.minute, start=start)
-    if not _save(db, s, row, data, turn.id, _receipt(turn.id, source, refs, confirmed)):
+    if city:
+        confirmed["weather"] = True
+    replacing = bool(data.get("brief_turn"))
+    receipt = _receipt(turn.id, source, refs, _accepted(confirmed, city))
+    if not _save(db, s, row, data, turn.id, receipt, city):
+        if city:
+            v18_brief.task(route, "blocked", "重新核对订阅")
         return "无法核实订阅结果，未设置每日简报。"
     route["daily_brief"] = True
     route["brief_schedule"] = confirmed
-    return (f"已设置{_description(plan.topic, plan.minute, start)}，替换之前的订阅。"
+    if city:
+        v18_brief.task(route, "completed", "按已保存的城市查询预报并发送简报")
+        return (f"已设置{_description(plan.topic, plan.minute, start, city)}。按你确认的城市查询，不会后台定位。"
+                "在约定时间后两小时内空闲时发到本话题，遵守静默和联系额度。发「取消每日简报」可关闭。")
+    change = "，替换之前的订阅" if replacing else ""
+    return (f"已设置{_description(plan.topic, plan.minute, start)}{change}。"
             "只在之后两小时内空闲且有新报道时发到本话题，遵守静默和联系额度。发「取消每日简报」可关闭。")
 
 
@@ -301,7 +396,35 @@ def preferred_topic(s, data):
             return active[2]
 
 
-def due(s, current):
+@dataclass(frozen=True)
+class ForecastRequest:
+    origin: str
+    key: str
+    city: str
+
+    def fetch(self):
+        # Called by the worker between transactions. Do not retain a stale cache.
+        try:
+            return CityForecasts().fetch(self.city)
+        except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return None
+
+    def forecast(self, result, current):
+        if result:
+            try:
+                answer = CityForecasts.format(self.city, "今天", *result, current=current)
+                if answer:
+                    # The ordinary chat source link contains geocoder coordinates.
+                    return answer.splitlines()[0] + "（预报来源为 Open-Meteo）"
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+                pass
+
+
+def _edition_digest(origin, rows, reply, finished_at):
+    return hashlib.sha256(json.dumps([origin, rows, reply, finished_at], sort_keys=True).encode()).hexdigest()
+
+
+def due(s, current, *, weather=None):
     data = outlook._data(outlook._row(s))
     active = _subscription(s, data)
     if not active:
@@ -315,6 +438,25 @@ def due(s, current):
     key = f"news_brief:{local.date()}"
     if not initiative._unused(s, key):
         return
+    if city := data.get("brief_city"):
+        if capability_center.news_block(s, data):
+            return
+        request = ForecastRequest(origin.id, key, city)
+        if weather is None:
+            return request
+        if weather[0] != request:
+            return
+        rows, _ = _articles(s, current, topic, daily=True, balanced=True)
+        forecast = request.forecast(weather[1], current)
+        if not rows and not forecast:
+            return
+        note = "按已保存城市查询。" + (forecast or f"{city}今天的气温预报暂未获取。")
+        reply = _render("国内外新闻与气温", rows, weather=note)
+        digest = _edition_digest(origin.id, rows, reply, current.isoformat())
+        return origin, dict(key=key, trigger="news_brief", source_id=origin.id, refs=[],
+                            reason="按你设置的每日新闻与气温简报整理。", reply=reply, weather_receipt=digest)
+    if weather is not None:
+        return
     rows, _ = _articles(s, current, topic, daily=True)
     if rows:
         return origin, dict(key=key, trigger="news_brief", source_id=origin.id, refs=[],
@@ -322,8 +464,16 @@ def due(s, current):
 
 
 def live(s, payload, at):
-    active = _subscription(s, outlook._data(outlook._row(s)))
+    data = outlook._data(outlook._row(s))
+    active = _subscription(s, data)
     if not active or active[0].id != payload["model_route"]["source_turn_id"]:
         return False
+    if data.get("brief_city"):
+        sent = initiative._instant(payload.get("finished_at"))
+        if (not sent or outlook._day(sent) != outlook._day(at) or capability_center.news_block(s, data)):
+            return False
+        rows, _ = _articles(s, at, active[2], daily=True, balanced=True)
+        return payload["model_route"].get("weather_receipt") == _edition_digest(
+            active[0].id, rows, payload["reply"], payload["finished_at"])
     rows, _ = _articles(s, at, active[2], daily=True)
     return bool(rows and payload["reply"] == _render(active[2], rows))

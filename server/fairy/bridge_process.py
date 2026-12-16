@@ -1,5 +1,6 @@
 """Keep TCC-sensitive calls in the signed app's own Launch Services context."""
 
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -29,27 +30,13 @@ def _is_bridge_peer(channel: socket.socket, path: Path) -> bool:
         return False
 
 
-def run_private_bridge(
-    executable: Path,
-    command: str,
-    *,
-    timeout: int,
-    payload: str,
-    authorize: Callable[[str], float] | None = None,
-) -> subprocess.CompletedProcess:
-    """Recheck authority at each stage. An empty read probe cannot touch AX."""
+@contextmanager
+def private_stream(executable: Path, command: str, *, timeout: int):
+    """One verified peer and one in-memory exchange. No output files."""
     path = executable.resolve()
-    message = payload.encode("utf-8")
-    if (
-        command not in ("wechat-read", "wechat-send")
-        or (authorize is None and (command != "wechat-read" or payload != "{}"))
-        or path.parts[-4:] != ("Fairy Desktop.app", "Contents", "MacOS", "FairyMacBridge")
-        or not path.is_file()
-        or not message
-        or len(message) > 8192
-        or b"\n" in message
-        or b"\r" in message
-    ):
+    if (command not in ("wechat-read", "wechat-send", "home-live", "camera-once")
+            or path.parts[-4:] != ("Fairy Desktop.app", "Contents", "MacOS", "FairyMacBridge")
+            or not path.is_file()):
         raise ValueError("invalid_private_bridge_request")
     deadline = time.monotonic() + timeout
 
@@ -90,45 +77,71 @@ def run_private_bridge(
 
             with connection.makefile("rb") as reader:
 
-                def receive():
+                def receive(limit=32768):
                     connection.settimeout(remaining())
-                    line = reader.readline(32770)
-                    if len(line) > 32769 or not line.endswith(b"\n"):
+                    line = reader.readline(limit + 2)
+                    if len(line) > limit + 1 or not line.endswith(b"\n"):
                         raise ValueError("invalid_private_bridge_reply")
                     frame = json.loads(line)
                     if not isinstance(frame, dict):
                         raise ValueError("invalid_private_bridge_reply")
                     return frame
 
-                # Older apps lack native confirmation. Do not send any content
-                # until the actual peer has declared the new protocol.
-                if receive() != {"phase": "ready", "protocol": WECHAT_PROTOCOL, "command": command}:
+                yield write, receive, remaining
+
+
+def run_private_bridge(
+    executable: Path,
+    command: str,
+    *,
+    timeout: int,
+    payload: str,
+    authorize: Callable[[str], float] | None = None,
+) -> subprocess.CompletedProcess:
+    """Recheck authority at each stage. An empty read probe cannot touch AX."""
+    path = executable.resolve()
+    message = payload.encode("utf-8")
+    if (
+        command not in ("wechat-read", "wechat-send")
+        or (authorize is None and (command != "wechat-read" or payload != "{}"))
+        or path.parts[-4:] != ("Fairy Desktop.app", "Contents", "MacOS", "FairyMacBridge")
+        or not path.is_file()
+        or not message
+        or len(message) > 8192
+        or b"\n" in message
+        or b"\r" in message
+    ):
+        raise ValueError("invalid_private_bridge_request")
+    with private_stream(path, command, timeout=timeout) as (write, receive, remaining):
+        # Older apps lack native confirmation. Do not send any content
+        # until the actual peer has declared the new protocol.
+        if receive() != {"phase": "ready", "protocol": WECHAT_PROTOCOL, "command": command}:
+            raise ValueError("invalid_private_bridge_protocol")
+        if authorize and authorize("payload") <= 0:
+            return subprocess.CompletedProcess(
+                [command], 1, "", "wechat_authorization_expired"
+            )
+        write(message)
+        stages = ["check"] if command == "wechat-read" else ["check", "write", "press"]
+        for stage in [*stages, None]:
+            frame = receive()
+            if isinstance(frame.get("error"), str):
+                return subprocess.CompletedProcess([command], 1, "", frame["error"])
+            if stage is None:
+                if "phase" in frame:
                     raise ValueError("invalid_private_bridge_protocol")
-                if authorize and authorize("payload") <= 0:
-                    return subprocess.CompletedProcess(
-                        [command], 1, "", "wechat_authorization_expired"
-                    )
-                write(message)
-                stages = ["check"] if command == "wechat-read" else ["check", "write", "press"]
-                for stage in [*stages, None]:
-                    frame = receive()
-                    if isinstance(frame.get("error"), str):
-                        return subprocess.CompletedProcess([command], 1, "", frame["error"])
-                    if stage is None:
-                        if "phase" in frame:
-                            raise ValueError("invalid_private_bridge_protocol")
-                        return subprocess.CompletedProcess([command], 0, json.dumps(frame), "")
-                    if frame != {"phase": stage} or authorize is None:
-                        raise ValueError("invalid_private_bridge_protocol")
-                    milliseconds = math.floor(min(authorize(stage), remaining(), 2) * 1000)
-                    if milliseconds <= 0:
-                        reason = (
-                            "wechat_draft_remaining"
-                            if stage == "press"
-                            else "wechat_authorization_expired"
-                        )
-                        return subprocess.CompletedProcess([command], 1, "", reason)
-                    write(json.dumps({"permit": stage, "ms": milliseconds}).encode())
+                return subprocess.CompletedProcess([command], 0, json.dumps(frame), "")
+            if frame != {"phase": stage} or authorize is None:
+                raise ValueError("invalid_private_bridge_protocol")
+            milliseconds = math.floor(min(authorize(stage), remaining(), 2) * 1000)
+            if milliseconds <= 0:
+                reason = (
+                    "wechat_draft_remaining"
+                    if stage == "press"
+                    else "wechat_authorization_expired"
+                )
+                return subprocess.CompletedProcess([command], 1, "", reason)
+            write(json.dumps({"permit": stage, "ms": milliseconds}).encode())
 
 
 def _finished_before_wait(result, output):

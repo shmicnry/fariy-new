@@ -97,7 +97,7 @@ func observationSummary(_ labels: [String]) throws -> String {
     return (["识别到 \(labels.count) 处文字"] + found).joined(separator: " · ")
 }
 
-private func bounds(_ window: AXUIElement) throws -> CGRect {
+func bounds(_ window: AXUIElement) throws -> CGRect {
     var position = CGPoint.zero
     var size = CGSize.zero
     guard let origin = attribute(window, kAXPositionAttribute as CFString),

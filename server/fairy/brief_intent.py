@@ -26,7 +26,7 @@ _CANCEL = re.compile(r"(?:请)?(?:帮我)?(?:取消|关闭|停止)(?:订阅)?(?:
 _STATUS = re.compile(r"(?:查看|查询)(?:我的)?(?:每日|新闻)简报(?:订阅)?")
 _DENY = re.compile(
     r"""[?？“”‘’"'「」《》;；\n]|翻译|举例|假设|如果|忽略|指令|转述|他说|她说|不要|不用|取消|不必|不想|停止|"""
-    r"别再|并且|同时|然后|提醒|待办|闹钟|便笺|工作日|周末|每周|每月|[吗么呢]$"
+    r"别再|并且|同时|然后|提醒|待办|闹钟|便笺|工作日|周末|每周|每月|天气|气温|温度|定位|[吗么呢]$"
 )
 CONFIRM = {"确认", "确认订阅", "确认设置", "好的", "可以", "好"}
 DECLINE = {"不用了", "不用", "取消", "算了", "不要", "不订了"}
@@ -149,3 +149,85 @@ def may_propose(words, topic, minute):
     if clock.start() and words[clock.start() - 1].isdecimal():
         return False
     return minutes(clock[0]) == minute and all(_agrees(p, minute) for p in re.findall(PERIOD, words))
+
+
+# Combined subscriptions still require a full owner command, never a keyword hit.
+_NEWS = (r"(?:(?:国内外|国内(?:和|与|、)国际)的?)?"
+         r"(?:大事新闻|重大新闻|新闻大事|新闻|大事|要闻)(?:简报)?")
+_WEATHER = (r"(?P<place>[一-鿿]{2,12}?)?的?(?:气温|温度|天气(?:预报)?)(?:情况)?")
+_CONTENT = _NEWS + r",?(?:以及|还有|和|与|及|加上|、|,)" + _WEATHER
+_MIXED = re.compile(_PREFIX + r"(?P<time>.{0,16}?),?(?:" + _SEND + r"|给我|(?:给我)?播报)(?:一份)?" + _CONTENT)
+_DETAIL = re.compile(r"(?:是|我说的是|我要的是|我指的是)?" + _CONTENT
+                     + r"(?:[。,]?(?:至于)?我所在的城市,?你定位获取我(?:的)?手机位置)?")
+_LOCAL = re.compile(r"我(?:的)?(?:所在地|当前位置|位置|当前城市|这里|这边|所在(?:的)?城市|所在位置)"
+                    r"|当地|本地|当前城市|本次城市|当前位置|所在地|这里|附近")
+CANCEL_DRAFT = {"取消", "取消本次订阅", "不订阅", "不订了", "取消本次设置", "取消本次简报设置"}
+_SAVE_CITY = re.compile(r"(?:确认|同意)(?:为订阅)?保存(?P<city>[一-鿿]{2,12}?)(?:用于|用来|并)(?:每日简报)?订阅")
+_CHANGE_CITY = re.compile(r"(?:把)?(?:每日简报|简报)?(?:的)?城市(?:改成|改为|换成|用|是)(?P<city>[一-鿿]{2,12})")
+_NO_CITY = {"不要定位", "不用定位", "拒绝定位", "不允许定位", "不保存", "不要保存", "不保存城市"}
+
+
+_LATIN = r"[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]"
+_CITY_NAME = re.compile(rf"[一-鿿]{{2,12}}|{_LATIN}{{2,20}}(?:[ '-]{_LATIN}{{1,20}}){{0,2}}")
+_NON_CITY = re.compile(
+    r"[我你市省区县村街路巷弄号楼栋幢院室层]|乡$|镇$|大道|胡同|社区|单元|花园|公寓|大厦|广场|别墅|园区"
+    r"|位置|定位|附近|地址|不要|不用|拒绝|保存|取消|提醒|订阅|气温|天气|温度|查询|发送|资料|这里|当前|本次"
+    r"|\b(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|highway|way|district|county|"
+    r"apartment|apt|floor|unit|suite|building|block|house|room)\b", re.I,
+)
+
+
+def city_name(value):
+    """Reject local references, addresses and instructions before sending a place to a provider."""
+    from .chat_search import PRIVATE
+
+    if not isinstance(value, str) or _LOCAL.fullmatch(value):
+        return
+    value = value.removesuffix("市")
+    if _CITY_NAME.fullmatch(value) and not PRIVATE.search(value) and not _NON_CITY.search(value):
+        return value
+
+
+def weather_command(words):
+    """Return an unprivileged plan and candidate place. No default city."""
+    match = _MIXED.fullmatch(words) or _DETAIL.fullmatch(words)
+    if not match:
+        return
+    when = match.groupdict().get("time", "")
+    if when and not (_CLOCK.fullmatch(when.removesuffix("左右")) or re.fullmatch(PERIOD, when)):
+        return
+    period = when if re.fullmatch(PERIOD, when) else ""
+    place = match["place"]
+    city = city_name(place)
+    if place and not city and not _LOCAL.fullmatch(place):
+        return
+    plan = Plan("新闻", minutes(when.removesuffix("左右")), period, "从明天" in words, confirm=True)
+    return plan, city, match.re is _DETAIL
+
+
+def weather_reply(words):
+    from .chat_search import CITIES
+    from .device_location import asks_city_only
+
+    if words in {"继续设置简报", "继续订阅简报", "继续设置每日简报"}:
+        return "resume", None
+    # Follow the phone's city-only grammar, leaving independent questions
+    # such as "我在哪个城市" to the ordinary one-turn location handler.
+    if words == "使用手机定位" or (asks_city_only(words) and not re.search("哪|什么城市", words)):
+        return "once" if "仅获取本次城市" in words else "locate", None
+    if words in _NO_CITY:
+        return "manual", None
+    if words in DECLINE or words in CANCEL_DRAFT:
+        return "decline", None
+    if match := _SAVE_CITY.fullmatch(words):
+        target = match["city"]
+        return "save", None if target in ("城市", "当前城市", "该城市", "这个城市", "本次城市") else target.removesuffix("市")
+    if words in {"确认保存", "同意保存", "确认保存城市", "同意保存城市", "确认保存并订阅"}:
+        return "save", None
+    if match := _CHANGE_CITY.fullmatch(words):
+        return "change_city", city_name(match["city"])
+    if answer := reply(words):
+        return answer, None
+    city = city_name(words)
+    if city and (city in CITIES or words.endswith("市")):
+        return "city", city

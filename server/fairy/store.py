@@ -121,6 +121,8 @@ class Store:
                 .where(ScopeLock.id == scope)
                 .values(version=ScopeLock.version + 1)
             )
+            if guard := getattr(self, "guard_host", None):
+                guard(s)
             yield s
         # A revoked chat or course source can also have an exported home view.
         # Refresh once, only after committing and releasing the writer connection.

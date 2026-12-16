@@ -50,6 +50,7 @@ def test_bundle_layout_localized_names_and_signature_selection(release, tmp_path
         assert labels["CFBundleDisplayName"] == labels["CFBundleName"] == "Fairy V7"
         for key in (
             "NSScreenCaptureUsageDescription",
+            "NSCameraUsageDescription",
             "NSAccessibilityUsageDescription",
         ):
             assert labels[key] and info[key]

@@ -360,6 +360,8 @@ class HomeService(Service):
 
     def _live(self, rid, revision, guard=None):
         with self.db.sessions() as s:
+            if host_guard := getattr(self.db, "guard_host", None):
+                host_guard(s)
             cfg, host = preferences(s)
             row = self.get(s, rid, "home_activity")
             if (
@@ -420,6 +422,7 @@ class HomeService(Service):
         status = MacBridge(self).status() if background or feed else {}
         desktop = HomeDesktop(self, before_dispatch=lambda: self._live(rid, prefs.revision, guard),
                               require_idle=background and status.get("desktop_guard") is True,
+                              live=status.get("desktop_live") is True,
                               bind_window=feed and status.get("desktop_guard") is True)
         if background:
             if not status["home_actions"]:

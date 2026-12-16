@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from . import chat_capabilities, desktop_control, home, home_spaces, initiative, outlook, world_news
 from .store import Record
+from .device_location import LOCATION, WEATHER
 
 
 _LABELS = {
@@ -13,7 +14,8 @@ _LABELS = {
     "documents": "文档与表格分析", "research": "日线分析",
     "memory": "经确认保存记忆", "learning": "后台学习", "history": "历史会话",
     "voice": "语音朗读", "voice_call": "语音通话", "video_call": "视频通话",
-    "search": "联网查询",
+    "search": "联网查询", "location": "手机定位", "weather": "城市天气",
+    "briefings": "每日简报", "knowledge": "知识库", "initiative": "主动联系", "desktop": "Mac 桌面协作",
 }
 
 _UNAVAILABLE = {
@@ -115,7 +117,7 @@ def snapshot(db, actions, *, worker_ready: bool) -> Snapshot:
     # The delivery capability is independent of whether there is a subscription.
     # A paused worker still accepts explicit reminders and authorized subscriptions.
     deliver = worker_ready and prefs["enabled"] and not pause
-    brief = reason or ("可订阅每日简报。" + contact + "只在约定时间之后两小时内空闲且有新报道时发到原话题。")
+    brief = reason or ("可订阅每日简报。" + contact + "约定后两小时内空闲时发到原话题。新闻简报需有新报道，组合简报可单独发预报或新闻并标明缺项。")
     status = {
         "reminders": Status(True, "可建卡，到点由后台投递。手机锁屏提醒需单独设置。" + health),
         "initiative": Status(deliver, contact + health),
@@ -124,6 +126,8 @@ def snapshot(db, actions, *, worker_ready: bool) -> Snapshot:
         "desktop": desktop,
     }
     result = Snapshot(actions, status)
+    result["location"] = LOCATION
+    result["weather"] = WEATHER
     result["initiative"] = chat_capabilities.contact_answer(prefs, pause, worker_ready)
     result["knowledge"] = knowledge.detail
     result["desktop"] = desktop.detail + "聊天和通话中可说「我来接管 Mac」暂停操作。"
@@ -144,7 +148,7 @@ def answer(snapshot: Snapshot, feature: str) -> str:
 
 def compact(snapshot: Snapshot) -> list[str]:
     """Describe supported features, never the owner's detailed settings or a receipt."""
-    tools = "、".join(label for key, label in _LABELS.items() if key in snapshot)
+    tools = "、".join(label for key, label in _LABELS.items() if key in snapshot and (key == "reminders" or key not in snapshot.status))
     states = snapshot.status
     return [
         f"Fairy 支持{tools}。",
@@ -152,5 +156,38 @@ def compact(snapshot: Snapshot) -> list[str]:
         "每日简报按北京时间订阅。" + states["briefings"].detail,
         states["knowledge"].detail,
         states["desktop"].detail,
+        ("视频通话打开镜头后可陪看，关镜头即停止共享。" if "video_call" in snapshot and "voice_call" in snapshot else "")
+        + "外接摄像头需单独选定并在 Mac 确认，查书目须明确指定已配对设备。",
+        "定位按次授权，查天气只需城市。简报仅用确认保存的城市，不能后台定位。",
         "未执行不等于没有能力。权限不足时说明条件，信息不全时追问，只有实际回执才能证明已执行。",
     ]
+
+
+# Used by discovery, review, task planning and the read-only mind view. A link
+# expresses a possible combination, never consent or a successful execution.
+_RELATED = {
+    "location": ("weather",), "weather": ("location", "briefings"),
+    "briefings": ("weather", "cards", "initiative"), "reminders": ("cards",),
+    "research": ("knowledge", "documents"), "desktop": ("cards",),
+    "voice_call": ("voice", "location"), "video_call": ("voice_call", "location"),
+    "memory": ("history",), "learning": ("knowledge",),
+}
+
+
+def directory(snapshot):
+    rows = []
+    for key, label in _LABELS.items():
+        status = snapshot.status.get(key)
+        if key == "location":
+            state = "需核实"
+        elif key not in snapshot:
+            state = "暂不可用"
+        elif status and not status.available:
+            state = "暂不可用"
+        elif key in ("weather", "desktop", "briefings", "initiative", "voice_call", "video_call"):
+            state = "有条件"
+        else:
+            state = "可用"
+        rows.append(dict(key=key, label=label, state=state, detail=status.detail if status else answer(snapshot, key),
+                         related=[_LABELS[dep] for dep in _RELATED.get(key, ())]))
+    return rows

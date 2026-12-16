@@ -5,15 +5,22 @@ import re
 import unicodedata
 
 from .chat_reminders import local_zone
-from .device_location import asks_current_position
+from .device_location import asks_city_only, asks_current_position, asks_local_weather, asks_location_status
 
 
-_SIMPLE = str.maketrans("現幾點鐘時間這裡麼嗎掛話處當體實獲經緯顯結束撥電話號對訴個兒",
-                        "现几点钟时间这里么吗挂话处当体实获经纬显结束拨电话号对诉个儿")
+_SIMPLE = str.maketrans("現幾點鐘時間這裡麼嗎掛話處當體實獲經緯顯結束撥電話號對訴個兒斷幫請視訊頻語見們頭"
+                        "氣溫詢樣問後兩來邊發報給爾煩攝",
+                        "现几点钟时间这里么吗挂话处当体实获经纬显结束拨电话号对诉个儿断帮请视讯频语见们头"
+                        "气温询样问后两来边发报给尔烦摄")
+# Only whole commands, including a small set of Mandarin ASR homophones.
+# Do not strip quotation marks or accept a match inside a question/negation.
 _HANG_UP = re.compile(
-    r"(?:(?:好|嗯|行|那|再见|拜拜)[，,、]*)?(?:(?:我|咱们|我们)(?:就|要|先)?|你(?:先)?|请|帮我|可以)?"
-    r"(?:挂(?:断)?(?:电话|通话)?(?:了|啦|吧)|挂断(?:电话|通话)?|结束(?:这次|本次)?(?:电话|通话))(?:啊|哈)?"
-    r"(?:[，,、。]*(?:拜拜|再见|晚安|回头聊))*"
+    r"(?:刮断|挂段|挂短|卦断)|"
+    r"(?:fairy)?(?:好的?|嗯|行|那|再见|拜拜)?(?:请)?(?:你|我|咱们|我们)?"
+    r"(?:现在|就|要|先|可以)?(?:帮我)?"
+    r"(?:(?:挂断|挂掉|挂断挂断)(?:(?:这次|本次)?(?:视频|语音)?(?:电话|通话))?"
+    r"|(?:挂|结束)(?:这次|本次)?(?:视频|语音|视讯)?(?:电话|通话)|挂(?:了|啦|吧))"
+    r"(?:了|啦|吧)?(?:啊|哈)?(?:拜拜|再见|晚安|回头聊)*", re.I
 )
 _TIME = re.compile(
     r"(?:请问|告诉我|帮我看一下|看一下)?(?:(?P<host>你(?:那边|那里|这边|这里|那儿|这儿|当地)|后台|服务端)"
@@ -27,24 +34,24 @@ _HOST_POSITION = re.compile(
     r"(?:在(?:哪里|哪儿|哪|哪个城市|哪个地方|什么地方|什么位置)|的位置(?:在哪(?:里|儿)?)?|所处(?:的)?地点)"
     r"(?:吗|呢|啊)?", re.I,
 )
-_PHONE_POSITION = re.compile(
-    r"(?:(?:你)?(?:知不知道|知道|能不能告诉我|能告诉我|可以告诉我)|"
-    r"(?:请问|麻烦|请)?(?:帮我|给我)?(?:查一下|查查|看看|告诉我|获取|查询)?)?"
-    r"[，,、：:]?我(?:[，,、：:]?我)?(?:现在|当前|此刻|目前)?(?:具体|到底)?"
-    r"(?:(?:处在|在)(?:哪(?:里|儿|个城市|个地方|个区)?|什么(?:地方|位置|城市))|"
-    r"(?:所处|所在)的(?:地点|位置|城市)(?:是哪里|在哪里|在哪)?)"
-    r"(?:吗|呢|吧|啊)?"
-)
+
+
+def call_phrase(text):
+    phrase = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).translate(_SIMPLE)).strip("。?!，,.")
+    return re.sub(r"^(?:嘿|嗨)?fairy[,，、:：]", "", phrase, flags=re.I)
 
 
 def call_intent(text):
-    phrase = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).translate(_SIMPLE)).strip("。?!，,.")
-    phrase = re.sub(r"^(?:嘿|嗨)?fairy[,，、:：]", "", phrase, flags=re.I)
-    if _HANG_UP.fullmatch(phrase):
+    phrase = call_phrase(text)
+    if len(phrase) <= 48 and _HANG_UP.fullmatch(re.sub(r"[,、。.!…]", "", phrase)):
         return "hang_up"
     if match := _TIME.fullmatch(phrase):
         return "host_time" if match["host"] else "phone_time"
-    if asks_current_position(phrase) or _PHONE_POSITION.fullmatch(phrase):
+    if asks_location_status(phrase):
+        return "location_status"
+    if asks_local_weather(phrase) or asks_city_only(phrase):
+        return "local_weather"
+    if asks_current_position(phrase):
         return "phone_position"
     if _HOST_POSITION.fullmatch(phrase):
         return "host_position"

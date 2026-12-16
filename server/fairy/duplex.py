@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import math
+import re
 import sys
 import time
 import wave
@@ -29,10 +30,10 @@ from uuid import uuid4
 from fastapi import HTTPException, WebSocket
 from pydantic import ValidationError
 
-from . import chat_capabilities, initiative
-from .call_intents import call_fact, call_intent
+from . import awareness, chat_capabilities, initiative, live_senses, live_priority
+from .call_intents import call_fact, call_intent, call_phrase
 from .chat_voice import compact_voice
-from .device_location import DeviceLocation, location_answer
+from .device_location import DeviceLocation, asks_local_weather, location_answer, status_answer, weather_period
 from .service import fail
 from .store import now, view
 from .speech_text import bounded_phrases, split_sentences, spoken_answer
@@ -41,6 +42,73 @@ from .voice import TranscriptionInput
 FRAME_BYTES = 640  # 20ms of PCM16LE mono @16kHz
 LOG = logging.getLogger("uvicorn.error")
 CALL_FOLLOWUP_IDLE_SECONDS = 18
+HANGUP_PROBE_INTERVAL = 1.25
+FAREWELL_TIMEOUT = 2.5
+WEATHER_FOLLOWUP_SECONDS = 120
+
+# Confusions observed in Mandarin ASR. Match the entire city slot, never
+# replace a substring in the user's general conversation or a location fix.
+_ORDOS_SPOKEN = re.compile(r"(?:[鄂赫厄俄偶额]尔多斯|二多[斯丝]|二耳朵丝)(?:史|是|时)?")
+_CITY_SCRIPT = str.maketrans("絲額內區", "丝额内区")
+
+
+def _weather_request(phrase):
+    day, count = weather_period(phrase)
+    # A day-specific request keeps the daily range unless it also asks for now.
+    now = re.search("现在|当前|目前|此刻|实时", phrase)
+    temperature = re.search("气温|温度|几度|多少度|摄氏度", phrase)
+    current = (day == "今天" and count == 1 and not re.search("预报|最高|最低|未来|一周", phrase)
+               and bool(now or ("今天" not in phrase and temperature)))
+    return day, count, current
+
+
+def _spoken_city(phrase, pending):
+    """A complete city/weather question or a short answer to this call's clarification."""
+    from .brief_intent import city_name
+    from .chat_search import CITIES, COMMAND
+
+    phrase = phrase.replace(",", "").replace("，", "").translate(_CITY_SCRIPT)
+    question = COMMAND.sub("", phrase, count=1)
+    question = re.sub(r"^(?:请问|告诉我|我想知道)", "", question)
+    when = r"(?:今天|明天|后天|现在|当前|此刻|目前|实时)"
+    city_form = (r"(?:我(?:现在|目前|当前)?(?:在|所在的?城市是|的?位置是|这边是)|是|就在|那就查|城市是)?"
+                 r"(?:内蒙古(?:自治区)?)?([\u4e00-\u9fff]{2,8}?)市?")
+    match = re.fullmatch(
+        rf"(?:{when})?{city_form}的?(?:{when})?的?"
+        rf"(?:天气(?:预报)?|气温|温度|几度|多少度)(?:{when})?"
+        r"(?:怎么样|如何|(?:是|有)?(?:多少(?:摄氏)?度?|几(?:摄氏)?度))?(?:呢|呀|啊|吗)?",
+        question)
+    explicit = bool(match)
+    if match:
+        request = _weather_request(question)
+    elif pending and pending[0] > time.monotonic():
+        match = re.fullmatch(city_form + r"(?:呢|啊|呀)?", phrase)
+        request = pending[1]
+    else:
+        return
+    if match:
+        # Exact ASR variants observed in Mandarin calls. Never fuzzy-match
+        # arbitrary speech, addresses, or a distinct place such as 俄罗斯.
+        name = match[1]
+        if _ORDOS_SPOKEN.fullmatch(name):
+            name = "鄂尔多斯"
+        city = city_name(name)
+        if city in CITIES:
+            return city, request
+        # A plausible but unverified name must not reach a search provider.
+        # Never treat an unrelated reply to a clarification as a new request.
+        if (explicit and city and re.search(r"气温|天气", question)
+                and not re.search(r"不|别|勿|翻译|每天|定时|转发|帮|能否|可以|会查|为什么|怎么", name)):
+            return None, request
+
+
+def _final_asr(result):
+    return not (result.get("partial") or result.get("is_partial") or result.get("final", True) is not True
+                or result.get("is_final", True) is not True)
+
+
+def _local_asr(result):
+    return result.get("provider", "local_whisper") == "local_whisper" and result.get("cloud_used", False) is False
 
 
 def valid_camera_jpeg(image):
@@ -132,7 +200,7 @@ class DuplexSession:
     """One WebSocket conversation: VAD -> ASR -> turn -> chunked TTS playback."""
 
     def __init__(self, ws, runtime: "DuplexRuntime", session_id: str, turn_options=None, *,
-                 client_speech=False, segmented_audio=False, camera_timeout=4, device_location=False) -> None:
+                 client_speech=False, segmented_audio=False, camera_timeout=4, device_location=False, location_status=False) -> None:
         self.ws = ws
         self.runtime = runtime
         self.session_id = session_id
@@ -145,16 +213,23 @@ class DuplexSession:
         self.audio_tail = b""
         self.control_audio: deque[tuple[bytes, float]] = deque(maxlen=8)
         self.utterance = bytearray()
+        self.utterance_generation = 0
         self.turn_task: asyncio.Task | None = None
+        self.hangup_probe: asyncio.Task | None = None
+        self.next_hangup_probe = 0.0
         self.playback: dict | None = None
         self.speech_lock = asyncio.Lock()
         self.camera_enabled = False
+        self.scene = live_senses.Scene(self)
         self.call_only = self.turn_options.get("call_only", False)
         self.client_speech = client_speech and not self.call_only
         self.segmented_audio = segmented_audio and self.call_only
         self.camera_timeout = camera_timeout
         self.frame_request = None
         self.location_enabled = device_location
+        self.location_status = location_status
+        self.last_location = None
+        self.weather_pending = None
         self.location_request = None
         self.call_followup_task: asyncio.Task | None = None
         self.heard_call_followup: str | None = None
@@ -205,6 +280,13 @@ class DuplexSession:
         started = any(e["event"] == "speech_start" for e in events)
         ended = [e for e in events if e["event"] in ("speech_end", "speech_discarded")]
         if started:
+            self.utterance_generation = self.scene.generation
+            if self.scene.inference and not self.scene.inference.done():
+                self.scene.inference.cancel()
+                if self.playback and self.playback["item_id"] in self.scene.speakers:
+                    if item := self._stop_playback():
+                        await self.send(item)
+                    await self._set_state("listening")
             self.last_call_activity = time.monotonic()
             if (self.playback and self.playback["kind"] == "initiative"
                     and self.segmented_audio and not self.playback["started"]):
@@ -234,6 +316,15 @@ class DuplexSession:
     async def _on_speech_finished(self, event: dict) -> None:
         audio = bytes(self.utterance)
         self.utterance = bytearray()
+        if ((self.state == "speaking" or event["event"] == "speech_discarded")
+                and self.call_only and self.turn_options.get("owner_chat") is True
+                and not event.get("truncated") and 120 <= event.get("voiced_ms", 0) < 500
+                and (not self.hangup_probe or self.hangup_probe.done())
+                and time.monotonic() >= self.next_hangup_probe):
+            # A short command can be shorter than the normal speech/barge-in
+            # threshold. Never queue noise or interrupt the current answer on a guess.
+            self.next_hangup_probe = time.monotonic() + HANGUP_PROBE_INTERVAL
+            self.hangup_probe = asyncio.create_task(self._check_short_hangup(audio))
         if self.state == "speaking":
             # Short burst during playback: backchannel, not a new turn.
             await self.send({"type": "backchannel", "duration_ms": event["duration_ms"]})
@@ -244,20 +335,27 @@ class DuplexSession:
             return
         if self.turn_task and not self.turn_task.done():
             self.turn_task.cancel()
-        self.turn_task = asyncio.create_task(self._process(audio, event))
+        self.turn_task = asyncio.create_task(self._process(audio, dict(event, generation=self.utterance_generation)))
+
+    async def _transcribe(self, audio):
+        body = TranscriptionInput(audio_base64=base64.b64encode(wav_wrap(audio)).decode(),
+                                  media_type="audio/wav", language="zh")
+        return await asyncio.to_thread(self.runtime.voice.transcribe, body)
+
+    async def _check_short_hangup(self, audio):
+        try:
+            result = await self._transcribe(audio)
+        except Exception:
+            return  # A discarded sound must never raise a call error.
+        if (not self.closed and not self.ending and _final_asr(result) and _local_asr(result)
+                and call_intent(result.get("text") or "") == "hang_up"):
+            await self._hang_up()
 
     async def _process(self, audio: bytes, event: dict) -> None:
         await self._set_state("thinking")
         started = time.monotonic()
         try:
-            result = await asyncio.to_thread(
-                self.runtime.voice.transcribe,
-                TranscriptionInput(
-                    audio_base64=base64.b64encode(wav_wrap(audio)).decode(),
-                    media_type="audio/wav",
-                    language="zh",
-                ),
-            )
+            result = await self._transcribe(audio)
         except HTTPException as exc:
             if self.call_only:
                 LOG.info("Mobile call ASR returned HTTP %d", exc.status_code)
@@ -272,8 +370,7 @@ class DuplexSession:
             return
         if self.closed or self.ending:
             return
-        if (result.get("partial") or result.get("is_partial") or result.get("final", True) is not True
-                or result.get("is_final", True) is not True):
+        if not _final_asr(result):
             await self._set_state("idle")
             return
         text = (result.get("text") or "").strip()
@@ -283,14 +380,23 @@ class DuplexSession:
             await self.send({"type": "asr_error", "detail": "empty_transcript"})
             await self._set_state("idle")
             return
-        if (self.turn_options.get("owner_chat") is True and event["event"] == "speech_end"
-                and result.get("provider", "local_whisper") == "local_whisper"
-                and not event.get("truncated") and result.get("cloud_used", False) is False):
+        local_command = (self.turn_options.get("owner_chat") is True and event["event"] == "speech_end"
+                         and not event.get("truncated") and _local_asr(result))
+        if self.call_only:
+            intent = call_intent(text)
+            if not local_command and (intent or _spoken_city(call_phrase(text), self.weather_pending)):
+                self.weather_pending = None
+                await self._set_state("idle")
+                return
+            if intent == "hang_up":
+                await self._hang_up()
+                return
+        if local_command:
             if await self._desktop_intervention(audio, event, text, started):
                 return
         if not self.call_only:
             await self.send({"type": "transcript", "text": text})
-        self._start_turn(text, channel="audio")
+        self._start_turn(text, channel="audio", generation=event.get("generation"))
 
     async def _desktop_intervention(self, audio, event, text, started):
         """Only server-side final ASR enters here, before the camera and model gate."""
@@ -325,14 +431,23 @@ class DuplexSession:
         await self._deliver_reply(result, started, 0.0)
         return True
 
-    def _start_turn(self, text: str, channel: str = "text") -> None:
+    def _start_turn(self, text: str, channel: str = "text", generation=None) -> None:
         current = asyncio.current_task()
         if self.turn_task and self.turn_task is not current and not self.turn_task.done():
             self.turn_task.cancel()
-        self.turn_task = asyncio.create_task(self._turn_body(text, channel))
+        generation = self.scene.generation if generation is None else generation
+        self.turn_task = asyncio.create_task(self._turn_body(text, channel, generation))
 
-    async def _turn_body(self, text: str, channel: str) -> None:
+    async def _turn_body(self, text: str, channel: str, generation=None) -> None:
         intent = call_intent(text) if self.call_only else None
+        city_request = None
+        if self.call_only and self.turn_options.get("owner_chat") and channel == "audio":
+            if not intent:
+                city_request = _spoken_city(call_phrase(text), self.weather_pending)
+                if city_request:
+                    intent = "city_weather"
+            if intent != "location_status":
+                self.weather_pending = None
         if intent == "hang_up":
             await self._hang_up()
             return
@@ -346,8 +461,27 @@ class DuplexSession:
                 self.heard_call_followup = None
             if self.call_only and initiative.pauses_call_followup(text):
                 self.call_followups_paused = True
-            if self.camera_enabled and intent is None and not (
-                    options.get("owner_chat") and chat_capabilities.asks_about_contact(text)):
+            changed = generation is not None and generation != self.scene.generation
+            inquiry = False
+            if options.get("owner_chat") and intent is None and (self.camera_enabled or changed):
+                # Check the original question first. Punctuation distinguishes some
+                # capability questions from statements. ASR can also add spaces.
+                for words in (text, call_phrase(text)):
+                    if (chat_capabilities.feature_inquiry(words) or chat_capabilities.asking_for_overview(words)
+                            or awareness.capability_list(words)
+                            or (self.call_only and channel == "audio" and chat_capabilities.checks_call_audio(words))):
+                        text = words
+                        inquiry = True
+                        break
+            if intent is None and changed and not inquiry:
+                await self._deliver_reply({"id": "call-"+uuid4().hex, "reply":"镜头状态已改变，请再问一次。"}, started, 0)
+                return
+            voice_only = (self.call_only and self.scene.mode == "natural"
+                          and live_senses.conversational(call_phrase(text)))
+            if self.camera_enabled and intent is None and not inquiry and not voice_only:
+                if self.scene.generation:
+                    await self.scene.turn(text)
+                    return
                 request_id = uuid4().hex
                 frame = asyncio.get_running_loop().create_future()
                 self.frame_request = (request_id, frame)
@@ -371,8 +505,20 @@ class DuplexSession:
                         self.frame_request = None
             queue_seconds = 0.0
             if intent:
-                reply = await self._phone_position(text) if intent == "phone_position" else call_fact(
-                    intent, self.turn_options.get("timezone_name"))
+                if city_request:
+                    city, (day, count, current) = city_request
+                    if city is None:
+                        self.weather_pending = (time.monotonic() + WEATHER_FOLLOWUP_SECONDS, city_request[1])
+                        reply = "我能查天气，刚才没听清城市名。请单独说一下城市名。"
+                    elif current:
+                        reply = await self.runtime.forecasts.current_temperature(city) or f"暂时没查到{city}的最新气温。"
+                    else:
+                        answer = await self.runtime.forecasts.reply(city, day, count)
+                        reply = answer.partition("[预报来源")[0].strip() if answer else f"暂时没查到{city}的预报。"
+                elif intent in ("phone_position", "location_status", "local_weather"):
+                    reply = await self._phone_position(text)
+                else:
+                    reply = call_fact(intent, self.turn_options.get("timezone_name"))
                 result = {"id": "call-" + uuid4().hex, "reply": reply, "model_route": {"provider": intent}}
                 followup_id = None
             else:
@@ -420,22 +566,56 @@ class DuplexSession:
                 await self._set_state("idle")
 
     async def _phone_position(self, text):
+        intent = call_intent(text)
+        check = intent == "location_status"
+        purpose = "weather" if intent == "local_weather" else "position"
+        phrase = call_phrase(text)
+        weather = _weather_request(phrase) if purpose == "weather" and asks_local_weather(phrase) else None
+        if weather:
+            if not 1 <= weather[1] <= 7:
+                return "目前可以查未来 1 至 7 天的逐日预报。"
+            # Only keep the requested period and metric. Never carry a fix across turns.
+            self.weather_pending = (time.monotonic() + WEATHER_FOLLOWUP_SECONDS, weather)
+            if not self.location_enabled or not self.location_status:
+                return "这通电话暂时取不到手机所在城市。告诉我城市名，我可以直接查。"
+        if check and not (self.location_enabled and self.location_status):
+            return status_answer()
+        if purpose == "weather" and not self.location_status:
+            return "查询天气只需要城市。请在新版 iPhone 聊天里查询当地天气。"
         if not self.location_enabled:
             return "这个版本的 App 还无法在通话中传定位，你可以在聊天里用位置功能。"
         request_id = uuid4().hex
         result = asyncio.get_running_loop().create_future()
-        self.location_request = (request_id, result)
+        self.location_request = (request_id, result, purpose, check)
         try:
-            await self.send({"type": "request_location", "id": request_id})
+            event = {"type": "request_location", "id": request_id}
+            if self.location_status:
+                event.update(text=text, purpose=purpose, status_only=check)
+            await self.send(event)
             try:
                 fix = await asyncio.wait_for(result, timeout=33)
             except TimeoutError:
                 LOG.info("Mobile call received no phone location response before timeout")
-                fix = DeviceLocation(purpose="position", status="unavailable")
+                fix = DeviceLocation(purpose=purpose, status="unavailable")
         finally:
             if self.location_request and self.location_request[0] == request_id:
                 self.location_request = None
-        reply, _ = await location_answer(fix, text, None)
+        if check:
+            last = getattr(self, "last_location", None)
+            if fix.status in ("denied", "restricted", "undetermined", "authorized") and (
+                    fix.status != "authorized" or last and last[0] not in ("precise", "approximate", "city")):
+                self.last_location = None
+            return status_answer(fix.status, last[0] if last and time.monotonic() - last[1] < 180 else None)
+        reply, route = await location_answer(fix, phrase,
+                                            self.runtime.forecasts if purpose == "weather" else None,
+                                            prefer_current=bool(weather and weather[2]))
+        if weather and route.get("weather_city"):
+            self.weather_pending = None
+        if "location_result" not in route:
+            return reply
+        self.last_location = (route["location_result"], time.monotonic())
+        if purpose == "weather":
+            return reply.partition("[预报来源")[0].strip()
         if fix.status in ("precise", "approximate") and "过期" not in reply and (fix.address or fix.city):
             place = (fix.address if fix.status == "precise" else None) or fix.city
             if place and not any(word in text for word in ("经纬度", "經緯度")):
@@ -443,13 +623,18 @@ class DuplexSession:
         return reply
 
     async def _hang_up(self):
+        if self.ending or self.closed:
+            return
         self.ending = True
         self.call_followups_paused = True
+        self.scene.close()
+        if self.turn_task and self.turn_task is not asyncio.current_task() and not self.turn_task.done():
+            self.turn_task.cancel()
         if item := self._stop_playback():
             await self.send(item)
         await self._set_state("ending")
         try:
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(FAREWELL_TIMEOUT):
                 async with self.speech_lock:
                     await self.speak("farewell-" + uuid4().hex, "好，再见。", kind="farewell")
         except TimeoutError:
@@ -503,6 +688,7 @@ class DuplexSession:
                 part_size = 3072
                 fragment_count = (len(audio_b64) + part_size - 1) // part_size if self.segmented_audio and audio_b64 else 0
                 await self.send({
+                    **({"generation": self.scene.speakers[item_id]} if item_id in self.scene.speakers else {}),
                     "type": "speech", "item_id": item_id, "playback_id": pb["playback_id"], "kind": kind,
                     "seq": seq, "total": len(chunks), "text": "" if self.call_only else chunk,
                     "audio_base64": None if fragment_count else audio_b64,
@@ -604,6 +790,8 @@ class DuplexSession:
 
     async def handle_json(self, msg: dict) -> None:
         kind = msg.get("type")
+        if self.closed or (self.ending and kind not in ("playback_ack", "playback_started")):
+            return
         if kind == "text":
             text = str(msg.get("text") or "").strip()[:16000]
             if not text:
@@ -618,12 +806,11 @@ class DuplexSession:
             if not self.turn_options.get("owner_chat") or self.turn_options.get("routing") != "local_only":
                 await self.send({"type": "error", "detail": "owner_camera_required"})
                 return
-            self.camera_enabled = msg.get("enabled") is True
-            if not self.camera_enabled and self.frame_request:
-                pending = self.frame_request[1]
-                if not pending.done():
-                    pending.set_result(None)
+            await self.scene.configure(msg)
         elif kind == "camera_frame":
+            if self.scene.generation:
+                self.scene.receive(msg)
+                return
             if self.camera_enabled and self.frame_request and msg.get("id") == self.frame_request[0]:
                 future = self.frame_request[1]
                 if not future.done():
@@ -636,7 +823,10 @@ class DuplexSession:
                     fix = DeviceLocation.model_validate(msg.get("location"))
                 except ValidationError:
                     return
-                if not future.done() and fix.purpose == "position":
+                purpose, check = self.location_request[2:]
+                valid = (fix.status in ("authorized", "undetermined", "restricted", "denied", "unavailable")
+                         if check else fix.status not in ("authorized", "undetermined"))
+                if not future.done() and fix.purpose == purpose and valid:
                     LOG.info("Mobile call phone location result: %s", fix.status)
                     future.set_result(fix)
         elif kind == "interrupt":
@@ -673,6 +863,11 @@ class DuplexSession:
 
     def close(self) -> None:
         self.closed = True
+        self.weather_pending = None
+        self.scene.close()
+        live_priority.stop(self)
+        if self.hangup_probe and self.hangup_probe is not asyncio.current_task() and not self.hangup_probe.done():
+            self.hangup_probe.cancel()
         if self.turn_task and self.turn_task is not asyncio.current_task() and not self.turn_task.done():
             self.turn_task.cancel()
         if self.call_followup_task and not self.call_followup_task.done():
@@ -697,7 +892,8 @@ class DuplexRuntime:
         self.sessions: set[DuplexSession] = set()
         self.turn_gate = asyncio.Lock()
         self.poll_interval = 0.5
-        self._recover()
+        if not getattr(db, "standby", False):
+            self._recover()
 
     def _recover(self) -> None:
         with self.db.tx() as s:
@@ -840,6 +1036,7 @@ class DuplexRuntime:
 
     def adopt_completed(self, session: DuplexSession) -> None:
         if session.call_only and session.turn_options.get("owner_chat") and session.call_followup_task is None:
+            live_priority.start(self.db, session)
             session.call_followup_task = asyncio.create_task(session.watch_call_followups())
         for work in self.service.list("duplex_work"):
             if work.get("state") == "COMPLETED" and work["id"] not in self.works:

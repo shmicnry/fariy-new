@@ -56,9 +56,9 @@ func permitDuration(_ data: Data, phase: String) throws -> Int {
 private struct PrivateChannel {
     let file: FileHandle
 
-    func write(_ frame: [String: Any]) throws {
-        var encoded = try JSONSerialization.data(withJSONObject: frame)
-        guard encoded.count <= 32768 else { throw channelFailure }
+    func write(_ frame: [String: Any], maximum: Int = 32768) throws {
+        var encoded = try JSONSerialization.data(withJSONObject: frame, options: [.withoutEscapingSlashes])
+        guard encoded.count <= maximum else { throw channelFailure }
         encoded.append(10)
         try file.write(contentsOf: encoded)
     }
@@ -89,7 +89,7 @@ private struct PrivateChannel {
     }
 }
 @MainActor
-public func exchangePrivateChat(endpoint: String, send: Bool) async throws {
+private func connectPrivate(endpoint: String) throws -> PrivateChannel {
     guard endpoint.range(
         of: #"^/private/tmp/fairy-ipc-[a-zA-Z0-9_-]{6,24}/channel$"#,
         options: .regularExpression) != nil, !endpoint.contains("\n")
@@ -105,7 +105,7 @@ public func exchangePrivateChat(endpoint: String, send: Bool) async throws {
     }
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw channelFailure }
-    defer { close(fd) }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     var timeout = timeval(tv_sec: 4, tv_usec: 0)
     var noSignal: Int32 = 1
     let length = socklen_t(MemoryLayout<timeval>.size)
@@ -119,7 +119,37 @@ public func exchangePrivateChat(endpoint: String, send: Bool) async throws {
     var uid: uid_t = 0
     var gid: gid_t = 0
     guard connected == 0, getpeereid(fd, &uid, &gid) == 0, uid == geteuid() else { throw channelFailure }
-    let channel = PrivateChannel(file: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
+    return PrivateChannel(file: file)
+}
+
+let liveProtocol = "fairy-live-v1"
+
+@MainActor
+public func exchangeLive(endpoint: String, command: String) async throws {
+    guard command == "camera-once" || command == "home-live" else { throw channelFailure }
+    let channel = try connectPrivate(endpoint: endpoint)
+    defer { try? channel.file.close() }
+    try channel.write(["phase": "ready", "protocol": liveProtocol, "command": command])
+    let data = try channel.receive(maximum: 32768)
+    let response: [String: Any]
+    do {
+        if command == "camera-once" {
+            response = try captureExternal(data, permit: channel.permit)
+        } else {
+            response = try await homeAction(data, permit: channel.permit)
+        }
+    } catch let error as BridgeError {
+        response = ["error": error.errorDescription ?? "outcome_unknown"]
+    } catch {
+        response = ["error": "outcome_unknown"]
+    }
+    try channel.write(response, maximum: command == "camera-once" ? 401000 : 32768)
+}
+
+@MainActor
+public func exchangePrivateChat(endpoint: String, send: Bool) async throws {
+    let channel = try connectPrivate(endpoint: endpoint)
+    defer { try? channel.file.close() }
     try channel.write(["phase": "ready", "protocol": "native-v1", "command": send ? "wechat-send" : "wechat-read"])
     let data = try channel.receive(maximum: 8192)
     let response: [String: Any]

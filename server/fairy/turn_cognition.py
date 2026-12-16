@@ -280,4 +280,11 @@ def finish_decision(decision, focus, metadata, reminder, snapshot):
     if route_focus:
         decision["self"]["stance"] = "依据工具回执回应"
         workspace["source_ids"] = list(snapshot or {})[:4]
+    from .awareness import task_summary
+    if task := task_summary(metadata, reminder):
+        workspace["task"] = task
+        if (metadata or {}).get("v18_task"):
+            workspace["focus"] = task["goal"]
+    if (metadata or {}).get("review_level"):
+        decision["self"]["review"] = metadata["review_level"]
     return workspace["focus"]

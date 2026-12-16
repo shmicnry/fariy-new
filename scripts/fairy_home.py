@@ -376,6 +376,8 @@ def _replay(stage, pg, socket, groups):
         db = Store(local.database_url("postgresql+psycopg", socket=socket))
         try:
             with db.tx() as session:
+                from fairy.handover import isolate
+                isolate(db, session)
                 _fence_tasks(db, session)
                 _apply_withdrawals(db, session, groups)
             FairyHome().sync(db)

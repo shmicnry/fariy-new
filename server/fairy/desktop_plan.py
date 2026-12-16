@@ -1,5 +1,5 @@
 """Finite owner-approved desktop plans. Neither pixels nor model text can add steps."""
-from time import sleep
+from time import monotonic, sleep
 
 from fastapi import HTTPException
 
@@ -12,16 +12,20 @@ _CONDITIONS = {"播放按钮": "play", "暂停按钮": "pause", "数字键盘": 
 
 def labels(steps):
     result = []
-    for step in steps:
+    for index, step in enumerate(steps):
         name = step["application"]
         target = f"抖音（{name}）" if step["activity"] == "douyin" else _LOCALIZED.get(name, name)
         prefix = f"仅在看到{step['condition']}时" if step.get("condition") else ""
+        condition = index + 1 < len(steps) and steps[index + 1].get("condition")
+        samples = "最多 4 次，含条件复核" if condition else "2 至 3 次"
         result.append(prefix + {
             "open": f"打开{target}",
             "observe": f"核对{target}前台窗口",
             "click": f"点击计算器按钮「{step['control']}」",
+            "point": f"短暂标出计算器按钮「{step['control']}」，不点击",
+            "watch": f"连续观察{target}前台窗口（最多 6 次采样）",
             "prepare": f"核对{target}，需要时打开并复核",
-            "visual": f"观察{target}窗口（本机采样 2 至 3 次）",
+            "visual": f"观察{target}窗口（本机采样{samples}）",
         }[step["action"]])
     return result
 
@@ -31,7 +35,10 @@ def execute(home, rid, steps, status, check, before_dispatch):
         fail(409, "desktop_guard_required")
     if any(step["action"] == "prepare" for step in steps) and status.get("desktop_prepare") is not True:
         fail(409, "desktop_guard_required")
-    if any(step["action"] == "visual" for step in steps):
+    live = status.get("desktop_live") is True
+    if not live and any(step["action"] in ("watch", "point") for step in steps):
+        fail(409, "desktop_guard_required")
+    if any(step["action"] in ("visual", "watch") for step in steps):
         if status.get("desktop_vision") is not True:
             fail(409, "desktop_vision_required")
         if status.get("screen_recording_permission") is not True:
@@ -42,34 +49,80 @@ def execute(home, rid, steps, status, check, before_dispatch):
 
     proofs = []
     controls = ()
+    fresh_until = None
     for index, step in enumerate(steps):
         if step.get("condition") and _CONDITIONS[step["condition"]] not in controls:
             fail(409, "visual_condition_unmet")
         controls = ()
         kind, app, action = step["activity"], step["application"], step["action"]
+        def mark(op):
+            nonlocal fresh_until
+            before_dispatch()
+            if step.get("condition") and live and (not fresh_until or monotonic() >= fresh_until):
+                fail(409, "visual_condition_unmet")
+            report("opening" if op == "open" else "acting", index, issued=True)
+            fresh_until = None
+
         # Each observation sequence owns a fresh private window binding.
-        desktop = HomeDesktop(home, require_idle=True, before_dispatch=before_dispatch)
+        desktop = HomeDesktop(home, require_idle=True, before_dispatch=before_dispatch, live=live,
+                              before_issue=mark)
 
         def perform(op, **kwargs):
             check()
             return desktop.perform(kind, op, application=app, **kwargs)
 
-        report({"visual": "scanning", "prepare": "observing", "open": "opening",
+        report({"visual": "scanning", "watch": "scanning", "point": "observing", "prepare": "observing", "open": "opening",
                 "observe": "observing", "click": "acting"}[action], index)
-        if action == "visual":
-            previous = None
-            for sample in range(1, 4):
+        if (live and index and action in ("visual", "watch", "point")
+                and steps[index - 1]["action"] == "open"
+                and steps[index - 1]["application"] == app and app in ("Calculator", "Chess")):
+            # The frontmost-app receipt precedes the end of the launch animation.
+            # Allow AX and Quartz to settle before binding the first window.
+            # A failed identity check still stops the plan without retrying.
+            for _ in range(8):
+                sleep(0.1)
+                before_dispatch()
+        if action in ("visual", "watch"):
+            previous = baseline = None
+            limit = 6 if action == "watch" else 3
+            deadline = monotonic() + 15
+            for sample in range(1, limit + 1):
+                if action == "watch" and monotonic() >= deadline:
+                    fail(409, "visual_unstable")
                 state = perform("scan", visual=True)["visual_state"]
                 check()
                 stable = state == previous and bool(state["controls"] or state["regions"])
-                report("scanning", index, vision=desktop_vision.summary(state, sample, stable))
+                summary = desktop_vision.summary(state, sample, stable)
+                if action == "watch":
+                    summary["watch"] = True
+                report("scanning", index, vision=summary)
                 if stable:
-                    controls = state["controls"]
-                    break
-                if sample == 3:
+                    if action == "visual" or sample == limit or baseline and baseline != state:
+                        controls = state["controls"]
+                        break
+                    baseline = state
+                if sample == limit:
                     fail(409, "visual_unstable")
                 previous = state
-                sleep(0.5)
+                # Stop a live watch early after takeover, cancellation or a
+                # changed host. A short sampled view keeps the V17 contract.
+                for _ in range(5 if live else 1):
+                    sleep(0.1 if live else 0.5)
+                    if live:
+                        before_dispatch()
+            # The owner condition permits an extra, pinned check. Never treat
+            # yesterday's visible control or an earlier tab as permission.
+            if live and index + 1 < len(steps) and (condition := steps[index + 1].get("condition")):
+                if _CONDITIONS[condition] not in controls:
+                    fail(409, "visual_condition_unmet")
+                fresh = perform("scan", visual=True)["visual_state"]
+                check()
+                summary = desktop_vision.summary(fresh, sample + 1, fresh == state)
+                summary["rechecked"] = True
+                report("scanning", index, vision=summary)
+                if fresh != state:
+                    fail(409, "visual_condition_unmet")
+                fresh_until = monotonic() + 2
             proof = "visual_verified"
         elif action == "prepare":
             # Only an observed absence may trigger the approved launch.
@@ -78,13 +131,12 @@ def execute(home, rid, steps, status, check, before_dispatch):
             except HTTPException as exc:
                 if exc.status_code != 409 or exc.detail not in ("target_not_frontmost", "application_not_running"):
                     raise
-                report("opening", index)
                 perform("open")
-                report("verifying", index)
+                report("verifying", index, issued=True)
                 perform("observe")
                 proof = "opened_and_verified"
         else:
-            proof = perform(action, **({"control": step["control"]} if action == "click" else {}))["verification"]
+            proof = perform(action, **({"control": step["control"]} if action in ("click", "point") else {}))["verification"]
         proofs.append(proof)
         report("verifying", index + 1)
     return {"verification": "desktop_plan_verified", "step_receipts": proofs,

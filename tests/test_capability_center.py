@@ -72,6 +72,9 @@ def test_minimal_local_context_contains_only_capability_facts(diary, monkeypatch
     for private in ("11:13", "13:48", "private example", "do not forward", "视频通话", "联网查"):
         assert private not in summary
     assert len(summary) < 400
+    assert "陪看" not in summary
+    video = capability_center.snapshot(db, dict(raw, video_call="enabled"), worker_ready=True)
+    assert "打开镜头后可陪看，关镜头即停止共享" in "".join(capability_center.compact(video))
     initiative.set_preferences(db, enabled=False)
     changed = capability_center.snapshot(db, raw, worker_ready=False)
     offline = "".join(capability_center.compact(changed))

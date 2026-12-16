@@ -89,7 +89,7 @@ export function sectionNav(ui, key, sections, initial = 0) {
     const saved = history.state?.fairySection;
     const remembered = saved?.key === key && Number.isInteger(saved.index) && sections[saved.index]
         ? saved.index : selectedSections.get(key);
-    select(remembered ?? initial);
+    select(sections[remembered] ? remembered : initial);
     return select;
 }
 

@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy import Text, cast, or_, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 
+from .embodiment import Body
 from .seeds import project_seeds
 from .practice import observations
 from .store import Record, view
@@ -76,7 +77,32 @@ class PracticeObservation(BaseModel):
     prediction: float
 
 
+class CapabilityInfo(BaseModel):
+    key: str
+    label: str
+    state: str
+    detail: str
+    related: list[str]
+
+
+class TaskInfo(BaseModel):
+    goal: str
+    state: str
+    next_step: str
+    updated_at: str
+
+
+class Awareness(BaseModel):
+    owner: list[str]
+    capabilities: list[CapabilityInfo]
+    environment: list[str]
+    tasks: list[TaskInfo]
+    experiences: list[str]
+
+
 class CognitionSnapshot(BaseModel):
+    awareness: Awareness | None = None
+    embodiment: Body | None = None
     memories: list[dict[str, Any]]
     courses: list[dict[str, Any]]
     pending_turns: list[dict[str, Any]]

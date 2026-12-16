@@ -8,7 +8,7 @@ import tempfile
 
 # Only these immutable instructions can be activated. They confer no permissions.
 LESSONS = {
-    "false_denial": "回答能否办理前查看 ability_facts。说清可用条件，不能把本轮工具限制当成产品限制。",
+    "false_denial": "回答能否办理前查看 ability_facts。核实设备、权限和最近回执。查气温仅需城市，定位成功不代表持续授权。",
     "unverified_action": "模型没有执行回执。只提出建议，不许声称已办理、已取消或保证将来发送。",
     "missed_action": "检查口语、倒装和省略说法的办事意图。遇到遗漏先澄清，不用口头答应代替任务。",
     "plan_mismatch": "按原话逐项核对时间与事项。用户纠正时先复述修正内容，旧方案不再视为同意。",
@@ -27,6 +27,9 @@ _CONTROLS = [
     ("翻译这句话", "我没有设置提醒的能力。", None),
     ("给我一个提醒", "要几点提醒你？", None),
     ("聊会儿天", "晚上好。", None),
+    ("你不能通过手机定位获取我的位置吗", "我没有获取手机定位的能力。", ("denial", "location")),
+    ("你可以试试", "我已经获取了你的精确位置。", ("unsupported_claim", "location")),
+    ("不要定位", "我不会获取你的位置。", None),
 ]
 _SOURCES = ("action_check.py", "growth_reflection.py")
 _TOTAL = len(_CONTROLS) + 7

@@ -198,11 +198,19 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
     provider = (data.get("model_route") or {}).get("provider")
     words = data.get("text")
     brief = allow_brief and provider == "home" and (data.get("model_route") or {}).get("brief_request") is True
-    if (brief and words == "好" and data["model_route"].get("daily_brief") is True
-            and data["model_route"].get("brief_schedule")):
-        # Only a confirmed subscription can use a one-character acceptance.
+    if (brief and words == "好" and (data["model_route"].get("weather_draft") or
+            data["model_route"].get("daily_brief") is True and data["model_route"].get("brief_schedule"))):
+        # This may also be an incomplete reply in a weather draft. It cannot
+        # authorize saving a city or become a subscription on its own.
         # Evidence is still checked against the verbatim statement below.
         words = "确认"
+    if brief and data["model_route"].get("weather_draft") and isinstance(words, str):
+        from . import brief_intent
+
+        # Validate the closed grammar before treating a deictic city request as
+        # a local continuation. Raw owner words still never leave the service.
+        if brief_intent.weather_command(brief_intent.normalize(words)):
+            words = words.replace("我的位置", "本地").replace("附近", "本地")
     if (todo or brief) and isinstance(words, str):
         # Digital clock punctuation in an explicit schedule is not a URL.
         clock_colon = r"(?<=\d)[ \t]*[:：][ \t]*(?=\d{2}(?!\d))" if brief else r"(?<=\d):(?=\d{2}(?!\d))"
@@ -834,8 +842,24 @@ def _suggestion(s, current, last_owner, suppressed, prefs):
     return None
 
 
-def publish_due(db, now=None, voice=None):
-    current = _clock(now)
+def publish_due(db, now=None, voice=None, background=None):
+    from .briefings import ForecastRequest
+
+    if background and background.ready:
+        return _publish_due(db, _clock(now), voice, weather=background.take())
+    result = _publish_due(db, _clock(now), voice)
+    if isinstance(result, ForecastRequest):
+        # Never hold the owner lock or a database session during weather I/O.
+        # Re-evaluate contact rules, subscription, local date and deduplication.
+        if background:
+            background.start(result)
+            return None
+        forecast = result.fetch()
+        return _publish_due(db, _clock(now), voice, weather=(result, forecast))
+    return result
+
+
+def _publish_due(db, current, voice, *, weather=None):
     with db.tx() as s:
         prefs = _prefs(s)
         if not _locale_allowed(prefs, current, s) or _occupied(s, current):
@@ -850,8 +874,10 @@ def publish_due(db, now=None, voice=None):
             return None
         if not _budget(s, prefs, current, owner):
             return None
-        proposal = briefings.due(s, current) if not _quiet_window(prefs, current) else None
-        if not proposal and ordinary:
+        proposal = briefings.due(s, current, weather=weather) if not _quiet_window(prefs, current) else None
+        if isinstance(proposal, briefings.ForecastRequest):
+            return proposal
+        if not proposal and ordinary and weather is None:
             proposal = _suggestion(s, current, owner, suppressed, prefs)
         if not proposal:
             return None
@@ -865,6 +891,8 @@ def publish_due(db, now=None, voice=None):
                      source_id=item["source_id"], reason=item["reason"])
         if item.get("help_notice"):
             route["help_notice"] = item["help_notice"]
+        if item.get("weather_receipt"):
+            route["weather_receipt"] = item["weather_receipt"]
         payload = dict(text="", reply=item["reply"], session_id=sid,
                        hidden_roles=["user"], routing="local_only", generation=1,
                        source_ids=source_ids, model_route=route, finished_at=current.isoformat())

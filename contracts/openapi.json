@@ -5,6 +5,149 @@
     "version": "0.3.0"
   },
   "paths": {
+    "/cognition/continuity/{id}": {
+      "post": {
+        "summary": "Continuity",
+        "operationId": "continuity_cognition_continuity__id__post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/fairy__embodiment__Change"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/cognition/cameras": {
+      "get": {
+        "summary": "Cameras",
+        "operationId": "cameras_cognition_cameras_get",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/cognition/cameras/once": {
+      "post": {
+        "summary": "Camera Once",
+        "operationId": "camera_once_cognition_cameras_once_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CameraOnce"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/notifications": {
       "get": {
         "summary": "Notifications",
@@ -11232,7 +11375,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Change"
+                "$ref": "#/components/schemas/fairy__home_life__Change"
               }
             }
           }
@@ -12011,6 +12154,272 @@
             "schema": {
               "type": "string",
               "title": "Path"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/resources": {
+      "get": {
+        "summary": "Status",
+        "operationId": "status_resources_get",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/resources/research": {
+      "post": {
+        "summary": "Research",
+        "operationId": "research_resources_research_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/resources/installation": {
+      "post": {
+        "summary": "Propose",
+        "operationId": "propose_resources_installation_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/resources/installation/{rid}": {
+      "post": {
+        "summary": "Decide",
+        "operationId": "decide_resources_installation__rid__post",
+        "parameters": [
+          {
+            "name": "rid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rid"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolChoice"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/resources/peers": {
+      "post": {
+        "summary": "Pair",
+        "operationId": "pair_resources_peers_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairBooks"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/resources/peers/{rid}": {
+      "delete": {
+        "summary": "Revoke",
+        "operationId": "revoke_resources_peers__rid__delete",
+        "parameters": [
+          {
+            "name": "rid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rid"
             }
           },
           {
@@ -13057,6 +13466,114 @@
         ],
         "title": "Attention"
       },
+      "Awareness": {
+        "properties": {
+          "owner": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Owner"
+          },
+          "capabilities": {
+            "items": {
+              "$ref": "#/components/schemas/CapabilityInfo"
+            },
+            "type": "array",
+            "title": "Capabilities"
+          },
+          "environment": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Environment"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/TaskInfo"
+            },
+            "type": "array",
+            "title": "Tasks"
+          },
+          "experiences": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Experiences"
+          }
+        },
+        "type": "object",
+        "required": [
+          "owner",
+          "capabilities",
+          "environment",
+          "tasks",
+          "experiences"
+        ],
+        "title": "Awareness"
+      },
+      "Body": {
+        "properties": {
+          "identity": {
+            "type": "string",
+            "title": "Identity"
+          },
+          "host": {
+            "type": "string",
+            "title": "Host"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "health": {
+            "type": "string",
+            "title": "Health"
+          },
+          "senses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Senses"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tools"
+          },
+          "goals": {
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array",
+            "title": "Goals"
+          },
+          "experiences": {
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array",
+            "title": "Experiences"
+          }
+        },
+        "type": "object",
+        "required": [
+          "identity",
+          "host",
+          "state",
+          "health",
+          "senses",
+          "tools",
+          "goals",
+          "experiences"
+        ],
+        "title": "Body"
+      },
       "CallFrame": {
         "properties": {
           "text": {
@@ -13086,6 +13603,34 @@
           "jpeg"
         ],
         "title": "CallFrame"
+      },
+      "CameraOnce": {
+        "properties": {
+          "camera_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Camera Id"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Revision"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "camera_id",
+          "revision",
+          "text"
+        ],
+        "title": "CameraOnce"
       },
       "Cancel": {
         "properties": {
@@ -13146,6 +13691,42 @@
           "revision"
         ],
         "title": "CandidateChoice"
+      },
+      "CapabilityInfo": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "related": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Related"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "label",
+          "state",
+          "detail",
+          "related"
+        ],
+        "title": "CapabilityInfo"
       },
       "Card": {
         "properties": {
@@ -13385,21 +13966,6 @@
         ],
         "title": "CardTemplateUpdate"
       },
-      "Change": {
-        "properties": {
-          "revision": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Revision"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "revision"
-        ],
-        "title": "Change"
-      },
       "Choice": {
         "properties": {
           "revision": {
@@ -13621,6 +14187,26 @@
       },
       "CognitionSnapshot": {
         "properties": {
+          "awareness": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Awareness"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "embodiment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Body"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "memories": {
             "items": {
               "additionalProperties": true,
@@ -14296,7 +14882,10 @@
               "city",
               "denied",
               "unavailable",
-              "stale"
+              "stale",
+              "authorized",
+              "undetermined",
+              "restricted"
             ],
             "title": "Status"
           },
@@ -15172,6 +15761,39 @@
         ],
         "title": "Installation"
       },
+      "Item": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "revision",
+          "title",
+          "detail",
+          "state"
+        ],
+        "title": "Item"
+      },
       "LinkInput": {
         "properties": {
           "url": {
@@ -15565,6 +16187,106 @@
             ],
             "title": "Enabled"
           },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2147483647.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
+          },
+          "lens": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "front",
+                  "back"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lens"
+          },
+          "watch": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "once",
+                  "quiet",
+                  "active",
+                  "natural"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch"
+          },
+          "volume_labels": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "maxLength": 20
+                },
+                "type": "array",
+                "maxItems": 4
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volume Labels"
+          },
+          "point_x": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Point X"
+          },
+          "point_y": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Point Y"
+          },
+          "age_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Age Ms"
+          },
           "id": {
             "anyOf": [
               {
@@ -15699,6 +16421,11 @@
           "device_location": {
             "type": "boolean",
             "title": "Device Location",
+            "default": false
+          },
+          "location_status": {
+            "type": "boolean",
+            "title": "Location Status",
             "default": false
           },
           "history_id": {
@@ -15997,6 +16724,33 @@
           "unread"
         ],
         "title": "NoticeChange"
+      },
+      "PairBooks": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[\\w .-]{1,30}$",
+            "title": "Name"
+          },
+          "token_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Token Hash"
+          },
+          "catalog": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Catalog"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "token_hash",
+          "catalog"
+        ],
+        "title": "PairBooks"
       },
       "Policy": {
         "properties": {
@@ -17182,6 +17936,34 @@
         ],
         "title": "Start"
       },
+      "TaskInfo": {
+        "properties": {
+          "goal": {
+            "type": "string",
+            "title": "Goal"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "next_step": {
+            "type": "string",
+            "title": "Next Step"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "goal",
+          "state",
+          "next_step",
+          "updated_at"
+        ],
+        "title": "TaskInfo"
+      },
       "TaskRoute": {
         "properties": {
           "local": {
@@ -17285,6 +18067,33 @@
           "revision"
         ],
         "title": "TodoReference"
+      },
+      "ToolChoice": {
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "deny",
+              "download",
+              "install",
+              "trial",
+              "uninstall"
+            ],
+            "title": "Action"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision",
+          "action"
+        ],
+        "title": "ToolChoice"
       },
       "TopicNotes": {
         "properties": {
@@ -17702,6 +18511,59 @@
           "revision"
         ],
         "title": "_Change"
+      },
+      "fairy__embodiment__Change": {
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Revision"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "confirm",
+              "forget",
+              "cancel"
+            ],
+            "title": "Action"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision",
+          "action"
+        ],
+        "title": "Change"
+      },
+      "fairy__home_life__Change": {
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision"
+        ],
+        "title": "Change"
       }
     },
     "securitySchemes": {

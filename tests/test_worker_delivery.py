@@ -15,7 +15,7 @@ def db(tmp_path):
     return Store(postgres_url(tmp_path))
 
 
-def test_worker_sleep_cannot_cross_deadline_between_clock_reads(tmp_path, monkeypatch):
+def test_worker_sleep_cannot_cross_deadline_between_clock_reads(tmp_path, monkeypatch, db):
     handlers, sleeps = {}, []
 
     def sleep(delay):
@@ -28,7 +28,7 @@ def test_worker_sleep_cannot_cross_deadline_between_clock_reads(tmp_path, monkey
     monkeypatch.setattr(worker.signal, "signal", handlers.__setitem__)
     monkeypatch.setattr(worker.sys, "argv", ["worker", "--state-dir", str(tmp_path), "--interval", "0.1875"])
     monkeypatch.setenv("FAIRY_DATABASE_URL", "isolated")
-    monkeypatch.setattr(worker, "Store", lambda _: None)
+    monkeypatch.setattr(worker, "Store", lambda _: db)
     monkeypatch.setattr(worker, "run_cycle", lambda *a, **kw: True)
     monkeypatch.setattr(worker, "background_cycle", lambda *a, **kw: True)
     monkeypatch.setitem(worker.sys.modules, "fairy.contact_voice", SimpleNamespace(LocalVoice=lambda submit: None))

@@ -2,7 +2,7 @@
 import asyncio
 import math
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -22,12 +22,26 @@ class CityForecasts:
     def __init__(self, transport=None):
         self.transport = transport
         self.cache = {}
+        self._temperatures = {}
+
+    @staticmethod
+    def _recent(cache, city):
+        row = cache.get(city)
+        if row and time.monotonic() - row[0] < 600:
+            return row[1:]
+
+    @staticmethod
+    def _remember(cache, city, forecast):
+        cache.pop(city, None)
+        if len(cache) >= 128:
+            cache.pop(next(iter(cache)))
+        cache[city] = (time.monotonic(), *forecast)
 
     async def reply(self, city, day, count=1):
         try:
-            cached = self.cache.get(city)
-            if cached and time.monotonic() - cached[0] < 600:
-                answer = self.format(city, day, *cached[1:], count=count)
+            cached = self._recent(self.cache, city)
+            if cached:
+                answer = self.format(city, day, *cached, count=count)
                 if answer:
                     return answer
             async with asyncio.timeout(6):
@@ -37,35 +51,89 @@ class CityForecasts:
             data, lat, lon = forecast
             answer = self.format(city, day, data, lat, lon, count=count)
             if answer:
-                self.cache.pop(city, None)
-                if len(self.cache) >= 128:
-                    self.cache.pop(next(iter(self.cache)))
-                self.cache[city] = (time.monotonic(), data, lat, lon)
+                self._remember(self.cache, city, forecast)
             return answer
         except (TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, AttributeError):
             return None
 
     def fetch(self, city):
-        with httpx.Client(transport=self.transport, trust_env=False, timeout=4) as client:
-            found = client.get("https://geocoding-api.open-meteo.com/v1/search",
-                                     params={"name": city, "language": "zh", "count": 5})
-            found.raise_for_status()
-            place = next((p for p in found.json().get("results", []) if
-                          p.get("name", "").removesuffix("市").casefold() == city.casefold()
-                          and p.get("feature_code", "").startswith(("PPL", "ADM"))), None)
-            if not place:
+        return self._request(city, current=False)
+
+    async def current_temperature(self, city: str) -> str | None:
+        """Read only a validated public city. Daily extremes cannot answer this question."""
+        from .brief_intent import city_name
+
+        city = city_name(city)
+        if not city:
+            return None
+        try:
+            cached = self._recent(self._temperatures, city)
+            if cached and (answer := self._format_current(city, cached[0])):
+                return answer
+            async with asyncio.timeout(6):
+                result = await asyncio.to_thread(self._request, city, current=True)
+            if result and (answer := self._format_current(city, result[0])):
+                self._remember(self._temperatures, city, result)
+                return answer
+        except (TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return None
+        return None
+
+    @staticmethod
+    def _format_current(city, data):
+        current = data["current"]
+        value = current["temperature_2m"]
+        if (data["current_units"]["temperature_2m"] != "°C" or type(value) not in (int, float)
+                or not -90 <= value <= 60):
+            return None
+        # Open-Meteo reports local wall time. Compare absolute instants across DST
+        # transitions and check the declared offset against the city's time zone.
+        zone = ZoneInfo(data["timezone"])
+        wall = datetime.fromisoformat(current["time"])
+        if wall.tzinfo or "T" not in current["time"]:
+            return None
+        stamp = wall.replace(tzinfo=zone).astimezone(UTC)
+        if "utc_offset_seconds" in data:
+            offset = data["utc_offset_seconds"]
+            if type(offset) is not int or abs(offset) > 14 * 3600:
                 return None
-            lat, lon = float(place["latitude"]), float(place["longitude"])
+            stamp = wall.replace(tzinfo=UTC) - timedelta(seconds=offset)
+        if stamp.astimezone(zone).replace(tzinfo=None) != wall:
+            return None
+        if not timedelta() <= datetime.now(UTC) - stamp <= timedelta(minutes=30):
+            return None
+        return f"{city}当地{wall.month}月{wall.day}日 {wall:%H:%M}，气温{value:g}°C。"
+
+    def _request(self, city, *, current):
+        # Reuse public city coordinates across lookups, never weather values.
+        other = self._recent(self.cache if current else self._temperatures, city)
+        with httpx.Client(transport=self.transport, trust_env=False, timeout=4) as client:
+            if other:
+                _, lat, lon = other
+            else:
+                found = client.get("https://geocoding-api.open-meteo.com/v1/search",
+                                   params={"name": city, "language": "zh", "count": 5})
+                found.raise_for_status()
+                place = next((p for p in found.json().get("results", []) if
+                              p.get("name", "").removesuffix("市").casefold() == city.casefold()
+                              and p.get("feature_code", "").startswith(("PPL", "ADM"))), None)
+                if not place:
+                    return None
+                lat, lon = float(place["latitude"]), float(place["longitude"])
+            if not -90 <= lat <= 90 or not -180 <= lon <= 180:
+                return None
+            fields = ({"current": "temperature_2m,weather_code"} if current else
+                      {"forecast_days": 7, "daily": "weather_code,temperature_2m_min,temperature_2m_max"})
             response = client.get("https://api.open-meteo.com/v1/forecast", params={
-                "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 7,
-                "daily": "weather_code,temperature_2m_min,temperature_2m_max",
+                "latitude": lat, "longitude": lon, "timezone": "auto", **fields,
             })
             response.raise_for_status()
             return response.json(), lat, lon
 
     @staticmethod
-    def format(city, day, data, lat, lon, count=1):
-        local_date = datetime.now(ZoneInfo(data["timezone"])).date()
+    def format(city, day, data, lat, lon, count=1, *, current=None):
+        zone = ZoneInfo(data["timezone"])
+        local_date = (current.astimezone(zone) if current else datetime.now(zone)).date()
         start = local_date + timedelta(days={"明天": 1, "后天": 2}.get(day, 0))
         daily = data["daily"]
         lines = []

@@ -12,6 +12,21 @@ _DOMAINS = (
     ("desktop", re.compile(r"(?:操作|控制|接管|暂停|打开|点击|核对).{0,9}mac(?![a-z])|"
                            r"(?<![a-z])mac(?:\s*mini)?.{0,10}(?:桌面|接管|操作|打开|点击|核对)", re.I)),
     ("search", re.compile(r"联网(?:查|搜)?|搜索网页|网上搜索")),
+    ("location", re.compile(r"手机定位|定位(?:权限|功能|能力|服务|到|你|我|过)|(?:获取|读取|查询|共享|查看|访问|支持|使用|查到|拿到).{0,9}(?:定位|位置|经纬度)|精确位置|当前位置")),
+    ("weather", re.compile(r"天气|气温|天气预报")),
+    ("video_call", re.compile("视频通话")),
+    ("voice_call", re.compile("语音通话")),
+    ("voice", re.compile(r"语音(?:回复|朗读)|朗读文字")),
+    ("learning", re.compile("自主学习|后台学习")),
+    ("memory", re.compile("长期记忆|记忆功能")),
+    ("history", re.compile("聊天记录|历史会话")),
+    ("research", re.compile("分析K线|日线分析|分题调研")),
+)
+_DEVICE_CLAIM = re.compile(
+    r"(?:我|手机|你)(?:已经|已|刚才|刚|刚刚|成功|刚才已经|刚刚已经).{0,9}(?:获取|拿到|定位到|读取|查到|查过|查了|测到|查询了|授权|允许)"
+    r"|(?:手机)?定位(?:权限)?(?:已开启|已关闭|已允许|被拒绝|已授予|成功了)"
+    r"|(?:我|你)(?:已|已经|现在|目前)?(?:没有|有|获得了|开启了|关闭了|授予了|给了我)(?:手机|精确)?定位权限"
+    r"|(?:我会|我可以|我能).{0,10}(?:后台|自动|实时|持续).{0,8}(?:定位|跟踪你|获取你的位置)"
 )
 _DENY = re.compile(
     r"我(?:现在|目前|还|暂时|本身|也)?(?:没有|没法|无法|不能|不支持|没办法|不具备|不会|做不到)"
@@ -31,7 +46,7 @@ _TIMED_PROMISE = re.compile(
 )
 _QUOTING = re.compile(r"翻译|改写|润色|解释这句|这句话|举个例子|写一段|写个故事|模拟对话|扮演")
 _EXAMPLE = re.compile(r"「[^」]*」|“[^”]*”|‘[^’]*’|《[^》]*》|\"[^\"]*\"")
-_OPT_OUT = re.compile(r"(?:不要|不用|不必|无需|不需要|别)(?:再|给我|帮我|你)?(?:提醒|叫醒|通知|设置提醒|发简报|推送)")
+_OPT_OUT = re.compile(r"(?:不要|不用|不必|无需|不需要|别)(?:再|给我|帮我|你)?(?:提醒|叫醒|通知|设置提醒|发简报|推送|定位|获取.{0,5}位置)")
 _NEGATIVE = re.compile(r"不要|不用|不必|无需|不需要|别再|别帮|如果|假如|他说|她说|转述|[?？]|[吗么呢]$")
 _UNCERTAIN = re.compile(r"还没|尚未|未能|未设置|未开启|未订阅|没设置|请确认|请告诉|需要确认|想让我|几点|[?？]")
 _LIMITATION = re.compile(r"(?:不|无法)(?:能|会)?保证|权限|未授权|锁屏|手机系统|第三方|(?:这次|本轮|目前).{0,4}没有(?:给你|为你|帮你)?(?:设置|创建|订阅|修改|取消)|没有(?:收到|看到|找到)")
@@ -41,6 +56,10 @@ _REQUEST = re.compile(r"(?:请|麻烦|帮我|替我|给我|为我).{0,24}(?:提�
 _PAUSE_PREVIEW = re.compile(r"我(?:还|本身|现在|目前|也|暂时)?(?:不|没|已|会|将|无法|帮你|做不到)|已经|已为|已设|已订|已帮|已给|到点|到时|届时")
 
 
+def domains(words):
+    return [feature for feature, pattern in _DOMAINS if pattern.search(words)]
+
+
 def domain(words):
     for feature, pattern in _DOMAINS:
         if pattern.search(words):
@@ -48,7 +67,11 @@ def domain(words):
 
 
 def needs_check(words):
-    return bool(_REQUEST.search(words) or domain(words) in ("briefings", "reminders", "cards", "initiative", "desktop"))
+    # Ordinary discussion of read-only subjects can still use filtered previews.
+    # Hold the entire response for actions, device data and explicit ability checks.
+    return bool(_REQUEST.search(words) or any(key in (
+        "briefings", "reminders", "cards", "initiative", "desktop", "location", "weather",
+    ) for key in domains(words)))
 
 
 def tentative(reply):
@@ -82,6 +105,8 @@ def classify(words, reply):
             continue
         for clause in _EXAMPLE.sub("", sentence).split(","):
             feature = domain(clause)
+            if (feature or topic) in ("location", "weather") and _DEVICE_CLAIM.search(clause):
+                return "unsupported_claim", feature or topic
             if ((feature or topic) == "desktop" and _MAC_CLAIM.search(clause)
                     and not _UNCERTAIN.search(clause)):
                 return "unsupported_claim", "desktop"
@@ -91,6 +116,12 @@ def classify(words, reply):
                     and (_CLAIM.search(clause) or _TIMED_PROMISE.search(clause))
                     and not _UNCERTAIN.search(clause)):
                 return "unsupported_claim", feature or topic
+    # A short denial can inherit the subject of a direct question. Never infer a
+    # claim from quotes, conditions, opt-outs or a legitimate temporary limit.
+    if (not opted_out and domain(words) and re.fullmatch(
+            r"(?:抱歉,|对不起,)?(?:我)?(?:做不到|办不到|无法做到|没这个功能|没有这个能力|不会|不支持)"
+            r"(?:,我(?:没这个功能|没有这个能力|做不到))?[。! ]*", body.strip())):
+        return "denial", domain(words)
     if mismatched(words):
         return "misunderstood", domain(words)
     if (not opted_out and _REQUEST.search(words) and not _NEGATIVE.search(words)
@@ -103,6 +134,10 @@ def classify(words, reply):
 
 
 def correction(feature, capabilities):
+    if feature == "location":
+        return capabilities.get(feature, "我支持通过 iPhone 按需定位。") + "本次没有读取位置或确认新的授权。"
+    if feature == "weather":
+        return capabilities.get(feature, "我支持按城市查询天气。") + "这次还没有取得天气预报。"
     if feature == "desktop":
         state = capabilities.get(feature, "我可以按授权操作后端 Mac。")
         return state + "本轮没有执行桌面操作。发「Mac 操作进度」可以核对状态。"

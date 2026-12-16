@@ -56,7 +56,7 @@ from .evolution import EvolutionService, ExperimentInput
 from . import action_check, growth, growth_chat, growth_api
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
-from . import capability_center, chat_capabilities, chat_search, initiative, storage_layout, web_search
+from . import resource_tools, live_senses, embodiment, awareness, capability_center, chat_capabilities, chat_search, initiative, storage_layout, web_search
 from .weather import CityForecasts
 from .voice import SpeechInput, TranscriptionInput, VoiceService
 from .semantic import SemanticService
@@ -412,6 +412,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     if not database_url:
         raise RuntimeError("database_url_required")
     db = Store(database_url)
+    embodiment.bind(db)
     service = MemoryService(db)
     devices = DeviceService(db, service)
     model_settings = ModelSettings(db, secrets_dir=secrets_dir)
@@ -423,7 +424,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     autonomy = AutonomyService(db)
     evolution = EvolutionService(db)
     from .home import HomeService
-    from . import briefings, home_chat, market_history, outlook, task_plan
+    from . import briefings, home_chat, market_history, outlook, task_plan, v18_brief
     home = HomeService(db, semantic=semantic)
     db.sync_home_views = lambda: home.storage.sync(db)
     voice = VoiceService()
@@ -432,13 +433,23 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        async def warm_voice():
+        from .handover import serving
+        if db.standby:
+            yield
+            return
+        with serving(db):
+            async with running():
+                yield
+
+    @asynccontextmanager
+    async def running():
+        async def start():
             try:
                 await asyncio.to_thread(voice.warm_up)
             except Exception as exc:
                 logging.getLogger("uvicorn.error").warning("Local voice warm-up failed: %s", type(exc).__name__)
 
-        warmup = asyncio.create_task(warm_voice())
+        warmup = asyncio.create_task(start())
         try:
             yield
         finally:
@@ -545,7 +556,39 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 raise
             except Exception:
                 return service.finish_turn(r["id"], error="camera_analysis_failed")
-        if device_location is not None and owner_chat:
+        if owner_chat and not camera_image and not question and not metadata.get("call_only"):
+            if not device_location and (handled := await resource_tools.handle(service, r, text, file_root)):
+                return handled
+            if not metadata.get("media_ref") and not device_location:
+                from . import bookstore, continuity
+                if handled := bookstore.compare(service, r, text):
+                    return handled
+                if handled := continuity.handle(service, r, text):
+                    return handled
+                if handled := await embodiment.answer(service, r, text, current_body, lambda: chat_actions(True)):
+                    return handled
+            try:
+                combined = await v18_brief.handle(service, r, text, device_location, forecasts)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Briefing verification failed: %s", type(exc).__name__)
+                return service.finish_turn(r["id"], error="briefing_unavailable")
+            if combined is not None:
+                return combined
+        reviewed = None
+        if (owner_chat and not camera_image and (not metadata.get("call_only") or awareness.capability_list(text)) and
+                metadata.get("media_type", "text") in ("text", "audio")):
+            try:
+                reviewed = awareness.followup(service, r, question or text, device_location, lambda: chat_actions(True))
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Capability verification failed: %s", type(exc).__name__)
+                return service.finish_turn(r["id"], error="capability_check_unavailable")
+        if reviewed is not None:
+            finished = reviewed
+        elif device_location is not None and owner_chat:
             try:
                 reply, route = await location_answer(device_location, question or text, forecasts)
                 finished = service.finish_turn(r["id"], text=reply, metadata=route)
@@ -823,10 +866,20 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 if media_type == "text" and not chat_voice.voice_answer_question(r["text"]):
                     context["choose_card"] = True
                     context["choose_plan"] = not verified and not metadata.get("media_ref")
+            review = None
+            if capabilities and not requested and not verified and not metadata.get("call_only"):
+                review = awareness.prepare_review(service, r, text, context, snapshot, capabilities, decision)
+                if review:
+                    preview = None
+                    # Neither a challenge nor research is a new execution instruction.
+                    if review in ("recheck", "research"):
+                        context["choose_plan"] = False
             # Do not stream a tentative promise before checking a scheduling receipt.
             if owner_chat and conversational and (growth_chat.needs_receipt(text) or action_check.needs_check(text)):
                 preview = None
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
+            if review:
+                result.route["review_level"] = review
             if (context.get("choose_plan") and result.route.get("provider") == "ollama"
                     and not result.route.get("cloud_used") and not result.error and getattr(result, "action_plan", None)):
                 planned = task_plan.offer(service, r, result.action_plan, timezone_name, snapshot, capabilities)
@@ -863,6 +916,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         )
 
     duplex = DuplexRuntime(db, service, run_turn, voice)
+    async def see(image, words, evidence):
+        return await live_senses.observe(router, image, words, evidence)
+    duplex.see = see
+    duplex.forecasts = forecasts
     mobile_calls = MobileCalls(duplex)
     app.state.duplex = duplex
 
@@ -947,7 +1004,33 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def file_owner(session=Depends(auth)):
         owner_only(session)
 
-    api = FastAPI(dependencies=[Depends(auth)])
+    def host_check(request: Request, session=Depends(auth)):
+        if db.standby:
+            # On a restored copy only the master can inspect the local projections.
+            # No camera, peer, active session, refresh, call or tool request is admitted.
+            path = request.url.path.removeprefix("/v2").removeprefix("/api/v1")
+            if session.get("device_id") or session.get("web_session"):
+                fail(403, "master_token_required")
+            if request.method == "GET" and (path in ("/files/content", "/cognition/snapshot") or
+                                            path.startswith(("/home/spaces/", "/home/gaps/"))):
+                return
+            if request.method == "POST" and path == "/home/sync":
+                with db.sessions() as s:
+                    row = embodiment.authority(s)
+                    if row and row.status == "active" and view(row)["host"] == embodiment.host_id():
+                        return
+            fail(409, "host_read_only")
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            with db.sessions() as s:
+                embodiment.require_active(s)
+
+    api = FastAPI(dependencies=[Depends(auth), Depends(host_check)])
+    embodiment.register(api, file_owner, service)
+    live_senses.register(api, file_owner, db, duplex, auth, web_login.authenticated)
+
+    def current_body():
+        return embodiment.project(service, duplex, file_root, mac_bridge)
+
     register_mobile_status(api, db, app.state.worker_state_dir, file_owner)
     growth_api.register(api, db, file_owner, app.state.worker_state_dir, lambda: chat_actions(True))
     api.add_exception_handler(RequestValidationError, validation_error)
@@ -969,6 +1052,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "storage": db.engine.dialect.name,
             "data_directory": os.getenv("FAIRY_DATA_ROOT"),
             "web_search": bool(web_search.search_url()),
+            "location_status": True,
             "mobile_inbox": True,
             "mobile_inbox_actions": True,
             "session_history": True,
@@ -1769,6 +1853,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     def cognition(response: Response, session=Depends(auth)):
         response.headers["Cache-Control"] = "no-store"
         snapshot = cognition_snapshot(service)
+        if session["principal"] == "owner" and not session["device_id"]:
+            snapshot["awareness"] = awareness.project(service, snapshot, chat_actions(True))
+            snapshot["embodiment"] = current_body()
+        elif session["device_id"]:
+            # A focus title, failure or checkpoint can reveal an owner's device state.
+            snapshot["last_decision"] = None
         if session["device_id"] and snapshot["pending_turns"]:
             # The route is unknown until completion and pending inputs have
             # no device attribution. Never project their raw text or links.
@@ -1834,6 +1924,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     api.include_router(life_routes(home, file_owner))
     api.include_router(continuity_routes(home, file_owner, app.state.worker_state_dir))
     register_mobile_files(api, file_root, file_owner, audit_file_delete)
+    resource_tools.register(app, api, db, file_owner, file_root, busy=lambda: bool(duplex.sessions))
 
     @api.get("/devices")
     def device_list():
@@ -2005,6 +2096,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             turn_options["call_only"] = True
         if isinstance(hello.get("timezone"), str):
             turn_options["timezone_name"] = hello["timezone"]
+        with db.sessions() as s:
+            if not embodiment.matches(embodiment.authority(s)):
+                await websocket.close(code=4403)
+                return
         session = DuplexSession(websocket, duplex, "dx-" + secrets.token_hex(8), turn_options,
                                 client_speech=hello.get("client_speech") is True,
                                 segmented_audio=hello.get("segmented_audio") is True)
@@ -2018,6 +2113,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "state": "idle",
             "voice": voice.status(),
             "capabilities": {"barge_in": True, "backchannel_ignore": True, "delegation": True,
+                             "live_vision": device_id is None and turn_options.get("routing") == "local_only",
+                             "natural_vision": device_id is None and turn_options.get("routing") == "local_only",
                              "camera_frames": device_id is None and turn_options.get("routing") == "local_only"},
         })
         duplex.adopt_completed(session)

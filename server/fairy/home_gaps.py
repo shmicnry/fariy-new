@@ -266,7 +266,9 @@ def gap_routes(home, owner):
 
     @router.get("/{space}")
     def listing(space: Space):
-        with home.db.tx() as s:
+        # A restore drill may inspect preferences but must not advance live checkpoints.
+        context = home.db.sessions if getattr(home.db, "standby", False) else home.db.tx
+        with context() as s:
             lifecycle.check_enabled(s)
             return _public(s, space)
 

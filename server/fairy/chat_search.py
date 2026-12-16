@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, text as sql, tuple_
 
 from . import web_search
+from .brief_intent import city_name
 from .store import Record
 
 
@@ -35,7 +36,8 @@ CITY = r"(?P<city>[\u4e00-\u9fff]{2,8}?)市?"
 DAY = r"今天|今日|明天|后天"
 SPAN = r"(?:未来|接下来|今后|近)?(?:(?:[0-9]{1,3}|[一二两三四五六七八九十]{1,3})天|一周)"
 PERIOD = rf"(?P<period>{DAY}|{SPAN})"
-WEATHER_END = r"的?天气(?:预报)?(?:怎么样|咋样|如何)?"
+WEATHER_END = r"的?(?:天气(?:预报)?|气温|温度)(?:怎么样|咋样|如何|是多少|多少度|多少)?"
+CITY_ONLY = "查天气只需城市名，请仅提供城市。这次没有向外部服务发送地址。"
 WEATHER = re.compile(rf"(?:{CITY})?(?:的?{PERIOD})?{WEATHER_END}")
 WEATHER_PERIOD_FIRST = re.compile(rf"{PERIOD}(?:的?{CITY})?{WEATHER_END}")
 CHINESE_DAYS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "一周": 7}
@@ -45,7 +47,9 @@ CLARIFY = "请单独告诉我要搜索的公开主题，例如「联网查 Swift
 def previous_weather_request(db, session_id, turn_id):
     with db.sessions() as session:
         current = session.get(Record, turn_id)
-        if current is None:
+        # Spoken weather follow-ups live only inside the active DuplexSession.
+        # A text topic may survive a hang-up or be shared by different calls.
+        if current is None or json.loads(current.payload).get("call_only"):
             return None
         prior = session.execute(select(Record.payload, Record.status).where(
             Record.scope == "owner", Record.kind == "turn",
@@ -56,7 +60,7 @@ def previous_weather_request(db, session_id, turn_id):
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1)).first()
     if prior and prior.status == "completed":
         data = json.loads(prior.payload)
-        if not data.get("hidden_roles"):
+        if not data.get("hidden_roles") and not data.get("call_only"):
             route = data.get("model_route") or {}
             if route.get("weather_day"):
                 return route
@@ -72,7 +76,10 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
     if (command or weather) and re.search(r"(?:不要|不用|禁止|勿|别|不允许|不).{0,4}(?:联网|上网|搜索|外传|发给)", phrase):
         return "好的，这次查询会留在本机。", {}
     configured = web_search.search_url() if command or weather else None
-    if weather and configured and not PRIVATE.search(subject):
+    if re.search(r"天气|温度|气温", subject) and re.search(
+            r"街道|门牌|小区|大厦|公寓|号院|(?:路|巷|街|弄|大道).{0,12}(?:号|栋|楼|幢|单元|室)", subject):
+        return CITY_ONLY, {}
+    if weather and not PRIVATE.search(subject) and (configured or weather["city"] in CITIES):
         place, period = weather["city"] or "", weather["period"] or "今天"
         day, count = period, 1
         if re.fullmatch(SPAN, period):
@@ -83,6 +90,8 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
             day = "今天"
         if not place:
             return "你想查哪个城市的天气？", {"weather_day": day, "forecast_days": count}
+        if not city_name(place):
+            return CITY_ONLY, {}
         if place in CITIES or await router.public_search_keywords(place, city_only=True) == place:
             return await weather_reply(place, day, forecasts, router, count)
     if not command:
@@ -94,7 +103,11 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
         if not followup and (not re.fullmatch(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z -]{1,24}", city) or PRIVATE.search(city)):
             return None
         requested = previous_weather_request(db, session_id, turn_id)
-        if not requested or not web_search.search_url():
+        if not requested:
+            return None
+        if not web_search.search_url() and not (city in CITIES or (followup and requested.get("weather_city"))):
+            return None
+        if not followup and not city_name(city):
             return None
         if followup:
             place = requested.get("weather_city")
@@ -121,9 +134,17 @@ async def chat_reply(message, session_id, turn_id, db, router, forecasts):
 
 
 async def weather_reply(city, day, forecasts, router, count):
+    city = city_name(city)
+    if not city:
+        return CITY_ONLY, {}
     answer = await forecasts.reply(city, day, count)
     if answer:
         return answer, {"provider": "open-meteo", "weather_city": city, "weather_day": day, "forecast_days": count}
+    if not web_search.search_url():
+        return f"暂时没有取得{city}的天气预报。", {
+            "provider": "open-meteo", "weather_city": city, "weather_day": day,
+            "forecast_days": count, "forecast_missing": True,
+        }
     period = day if count == 1 else f"未来{count}天"
     reply, route = await search_reply(f"{city} {period} 天气", router, weather=True)
     return reply, {**route, "weather_city": city, "weather_day": day, "forecast_days": count}

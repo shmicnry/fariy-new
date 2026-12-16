@@ -76,25 +76,28 @@ def parse(text):
         if (steps[-2].application != "Calculator" if condition == "数字键盘" else steps[-2].activity != "douyin"):
             return None
         steps = steps[:-1] + (steps[-1]._replace(condition=condition),)
-    if len(steps) == 1 and steps[0].action not in ("visual", "prepare"):
+    if len(steps) == 1 and steps[0].action not in ("visual", "prepare", "watch", "point"):
         return steps[0]
     return Command(op, steps=steps)
 
 
 def _step(op, clause):
-    match = re.fullmatch(r"(打开|启动|核对|检查|点击|观察|看看|准备)(.+)", clause)
+    match = re.fullmatch(r"(打开|启动|核对|检查|点击|观察|看看|准备|连续观察|标出|指一下)(.+)", clause)
     if not match:
         return None
     verb, target = match.groups()
+    if verb in ("标出", "指一下"):
+        button = re.fullmatch(r"(?:计算器|calculator)的(?:按钮)?(ac|等号|[0-9+×÷.=-])", target)
+        return Command(op, "point", "Calculator", button[1].upper().replace("等号", "=")) if button else None
     if verb == "点击":
         button = re.fullmatch(r"(?:计算器|calculator)的(?:按钮)?(ac|[0-9+×÷.=-])", target)
         return Command(op, "click", "Calculator", button[1].upper()) if button else None
-    visual = verb in ("观察", "看看")
+    visual = verb in ("观察", "看看", "连续观察")
     if visual:
         target = re.sub(r"(?:的)?(?:当前)?(?:画面|窗口|界面)$", "", target)
     if verb in ("核对", "检查"):
         target = re.sub(r"(?:的)?(?:前台)?窗口$", "", target)
-    action = ("visual" if visual else "prepare" if verb == "准备" else
+    action = ("watch" if verb == "连续观察" else "visual" if visual else "prepare" if verb == "准备" else
               "observe" if verb in ("核对", "检查") else "open")
     if target == "抖音":
         return Command(op, action, activity="douyin")
@@ -129,7 +132,7 @@ def _apply(db, s, turn, data, command, audio, route):
         return desktop_control.spoken_status(s)
     if op == "help":
         return ("我可以按授权准备多个应用、观察目标窗口或点击计算器按钮。"
-                "例如「在 Mac 上先打开抖音，再观察抖音画面」。你可以说「我来接管 Mac」。\n"
+                "例如「在 Mac 上连续观察抖音画面」或「在 Mac 上标出计算器的等号」。你可以说「我来接管 Mac」。\n"
                 + desktop_control.snapshot(s)["summary"])
     if audio and op in ("resume", "replace", "cancel", "redirect", "stop"):
         return "这项变更请用文字发送，避免语音识别出错。本次没有改动。"
@@ -190,8 +193,8 @@ def enqueue(db, s, command, topic, *, allow_grant):
         if step.condition:
             steps[-1]["condition"] = step.condition
     first = dict(steps[0])
-    if first["action"] in ("prepare", "visual"):
-        first["action"] = "observe"
+    if first["action"] in ("prepare", "visual", "watch", "point"):
+        first.update(action="observe", control="")
     body = home_tasks.HomeTaskInput(kind="activity", **first)
     task = home_tasks._create(db, s, body, allow_grant=allow_grant and not command.steps,
                               desktop_steps=steps if command.steps else None, desktop_topic=topic)

@@ -118,7 +118,18 @@ def snapshot(s):
         summary = f"已完成 {plan['completed']}/{len(plan['steps'])} 步。" + info.get("summary", summary)
     elif plan and not use_task and plan["status"] == "completed":
         summary = f"已完成 {plan['completed']} 步 Mac 操作。"
-    return dict(enabled=enabled, paused=paused, revision=revision, running=running, plan=plan, vision=vision,
+    attention = None
+    if plan and not use_task and info.get("desktop_observed_at"):
+        verified = plan["completed"]
+        unconfirmed = int(verified < len(plan["steps"]) and bool(info.get("desktop_issued"))
+                          and (expired or plan["status"] in ("running", "unknown", "cancelled", "blocked")))
+        left = len(plan["steps"]) - verified - unconfirmed
+        attention = dict(source="mac_window", completed=verified, uncertain=unconfirmed, remaining=left,
+                         observed_at=info["desktop_observed_at"],
+                         summary=f"已核对 {verified} 步，{unconfirmed} 步待核实，{left} 步尚未执行。")
+        if unconfirmed and (paused or expired or not running):
+            summary += attention["summary"]
+    return dict(attention=attention, enabled=enabled, paused=paused, revision=revision, running=running, plan=plan, vision=vision,
                 stage=stage, completed=done if running else 0, total=total if running else 0,
                 summary=summary)
 
@@ -157,7 +168,7 @@ def change(db, s, pause, expected):
     return snapshot(s)
 
 
-def progress(db, rid, stage, completed=0, total=0, *, vision=None):
+def progress(db, rid, stage, completed=0, total=0, *, vision=None, issued=False):
     from .home import _change
     if stage not in _STAGES or not 0 <= completed <= total <= 5:
         raise ValueError("invalid desktop progress")
@@ -169,4 +180,5 @@ def progress(db, rid, stage, completed=0, total=0, *, vision=None):
         if view(row).get("desktop_stop"):
             fail(409, "desktop_interrupted")
         extra = {"desktop_vision": vision} if vision else {}
-        _change(row, "running", desktop_stage=stage, desktop_completed=completed, desktop_total=total, **extra)
+        _change(row, "running", desktop_stage=stage, desktop_observed_at=datetime.now(UTC).isoformat(),
+                desktop_issued=issued, desktop_completed=completed, desktop_total=total, **extra)

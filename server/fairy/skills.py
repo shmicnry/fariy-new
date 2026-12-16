@@ -121,6 +121,8 @@ BUILTINS = (
 class SkillService(Service):
     def __init__(self, store):
         super().__init__(store)
+        if getattr(store, "standby", False):
+            return
         with self.db.tx() as session:
             existing = {
                 json.loads(row.payload).get("key")

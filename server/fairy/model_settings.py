@@ -391,6 +391,8 @@ class ModelSettings:
         self.vault = CredentialVault(
             secrets_dir or storage_layout.state_dir() / "credentials"
         )
+        if getattr(db, "standby", False):
+            return
         with db.tx() as s:
             if not self.service.rows(s, "model_config"):
                 conf = ModelConfig(

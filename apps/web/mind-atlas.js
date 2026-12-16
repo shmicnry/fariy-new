@@ -1,3 +1,43 @@
+export const capabilityNote = '能力和组合仅供查看。执行时仍需核实授权、设备和服务状态。';
+
+// These are display records, not evidence, new memories or executable actions.
+function awarenessRecords(data) {
+    const rows = key => Array.isArray(data?.[key]) ? data[key] : [];
+    const facts = (key, category) => rows(key).map((title, index) => ({
+        id:'awareness:' + key + ':' + index, category, title
+    }));
+    const capabilities = rows('capabilities').map(item => ({
+        id:'awareness:capability:' + item.key, category:'能力与限制', kind:'capability', title:item.label,
+        state:item.state, detail:item.detail, related:[...new Set(item.related || [])]
+    }));
+    // A turn has one task and its timestamp stays fixed as newer turns arrive.
+    const tasks = rows('tasks').map((task, index) => ({
+        id:'awareness:task:' + (task.updated_at || index), category:'心流 · 近期任务', kind:'task', title:task.goal,
+        state:task.state, detail:task.next_step, updated_at:task.updated_at,
+        detailLabel:['已完成','已取消'].includes(task.state) ? '回执' : '下一步'
+    }));
+    return {
+        capabilities, tasks, owner:facts('owner','主人的目标与偏好'),
+        environment:facts('environment','环境与执行回执'), experiences:facts('experiences','经验与改进')
+    };
+}
+
+// Only resolve explicit, unique labels. Combinations do not imply a dependency or permission.
+function combinations(capabilities) {
+    const labels = new Map();
+    for (const item of capabilities) labels.set(item.title, labels.has(item.title) ? null : item.id);
+    const pairs = new Map();
+    for (const item of capabilities) {
+        for (const label of item.related) {
+            const target = labels.get(label);
+            if (!target || target === item.id) continue;
+            const pair = [item.id, target].sort();
+            pairs.set(JSON.stringify(pair), pair);
+        }
+    }
+    return [...pairs.values()];
+}
+
 // The web console renders all atlas nodes from one snapshot.
 export function mindTopology(snapshot) {
     const memories = snapshot.memories || [], courses = snapshot.courses || [];
@@ -7,11 +47,24 @@ export function mindTopology(snapshot) {
         const ids = memories.filter(m => m.subject === subject).map(m => m.id);
         return ids.length ? [{id:'subject:'+subject,kind:'subject_summary',title,memory_ids:ids}] : [];
     });
+    const awareness = awarenessRecords(snapshot.awareness);
+    const {capabilities, tasks} = awareness;
+    // Additional atlas nodes must not change the independent owner and history lists.
+    const owner = [...awareness.owner], environment = [...awareness.environment], experiences = [...awareness.experiences];
+    const body = snapshot.embodiment;
+    if (body) {
+        const fact = (id, title, category, detail) => ({id:'body:'+id, title, category, detail});
+        owner.push(fact('identity', body.identity+' · '+body.host, '当前身体', body.state+' · '+body.health));
+        body.senses.forEach((title,i)=>environment.push(fact('sense'+i,title,'感官状态','按当前共享状态核对')));
+        body.tools.forEach((title,i)=>environment.push(fact('tool'+i,title,'可用工具','执行前重新核对范围')));
+        body.experiences.filter(x=>x.state==='已确认').forEach(x=>experiences.push(fact(x.id,x.title,'共同经历',x.detail)));
+    }
+    const checkpoints = (body?.goals || []).map(item=>({...item,id:'checkpoint:'+item.id,category:'待续目标'}));
     const groups = [
-        ['前五识 · 感知接入','输入与原文',[...turns,...sources]],
-        ['意识层 · 工作面','课程与目标',[...courses,...goals]],
-        ['末那识 · 自我与关系','按已确认主体归集',subjects],
-        ['阿赖耶识 · 藏识与种子','确认记忆与种子线索',[...memories,...seeds]]
+        ['前五识 · 感知接入',environment.length?'输入、原文与回执':'输入与原文',[...turns,...sources,...environment]],
+        ['意识层 · 工作面',tasks.length?'课程、目标与任务':'课程与目标',[...courses,...goals,...tasks,...checkpoints]],
+        ['末那识 · 自我与关系',owner.length || capabilities.length?'主体、偏好与能力':'按已确认主体归集',[...subjects,...owner,...capabilities]],
+        ['阿赖耶识 · 藏识与种子',experiences.length?'记忆、种子与经验':'确认记忆与种子线索',[...memories,...seeds,...experiences]]
     ];
     const all = new Map(groups.flatMap(([name,,entries],layer) => entries.map(record => [record.id,{record,name,layer}])));
     const nodeTitle = r => r.title || r.text || (r.kind === 'evidence' ? '对话原文' : r.id);
@@ -19,7 +72,8 @@ export function mindTopology(snapshot) {
     const edges = [...all.values()].flatMap(({record}) => [...new Set([
         ...(record.memory_ids || []), ...(record.source_ids || []), ...(record.evidence_id ? [record.evidence_id] : [])
     ])].filter(id => all.has(id) && id !== record.id).map(id=>[id,record.id]));
-    return {memories,courses,turns,goals,sources,seeds,groups,all,sourceRecords,nodeTitle,edges};
+    edges.push(...combinations(capabilities));
+    return {memories,courses,turns,goals,sources,seeds,groups,all,sourceRecords,nodeTitle,edges,awareness};
 }
 
 // Settle the visible records once per filter/page. Camera movement only projects these positions.
@@ -66,8 +120,8 @@ function layoutNetwork(ids, edges) {
     return points;
 }
 
-export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onLocate, state={}} = {}) {
-    const {groups, all, sources, seeds, nodeTitle, edges} = mindTopology(snapshot);
+export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onLocate, state={}, topology=mindTopology(snapshot)} = {}) {
+    const {groups, all, sources, seeds, nodeTitle, edges} = topology;
     const colors = ['#85c1ff','#ffd28b','#ffafcf','#c5adff'];
     const peers = new Map([...all.keys()].map(id=>[id,[]]));
     for (const [a,b] of edges) { peers.get(a).push(b); peers.get(b).push(a); }
@@ -181,6 +235,11 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         else {highlight();inspect();}
         if(focus)selectionButtons.get(id)?.focus({preventScroll:true});
     }
+    function locate(id) {
+        neighbourhood=all.get(id)?.record.kind==='capability' && peers.get(id)?.length ? id : null;
+        term.value='';scope.value='';anchor=id;page=0;selected=id;paint();
+        selectionButtons.get(id)?.focus({preventScroll:true});
+    }
     function highlight(){
         for(const [id,b] of selectionButtons)b.setAttribute('aria-pressed',String(id===selected));
         const width=field.clientWidth,height=field.clientHeight;
@@ -221,8 +280,11 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
         detail.replaceChildren();const entry=all.get(selected);
         if(!entry){detail.append(el('p','暂无可查看的节点'));return;}
         const {record,name,layer}=entry;
-        const eyebrow=el('small',name);eyebrow.style.color=colors[layer];
+        const eyebrow=el('small',record.category || name);eyebrow.style.color=colors[layer];
         detail.append(eyebrow,el('h3',nodeTitle(record)));
+        if(record.category && record.state)detail.append(el('strong',record.state));
+        if(record.category && record.detail)detail.append(el('p',(record.detailLabel?record.detailLabel+' · ':'')+record.detail));
+        if(record.kind==='capability')detail.append(el('p',capabilityNote));
         if(record.kind==='tendency_seed')detail.append(el('p',record.memory_count+' 条确认记忆 · '+record.source_count+' 个来源簇'));
         const attention=snapshot.attention, point=[attention?.focus,...(attention?.alternatives||[])].find(x=>x?.node_id===selected);
         if(point)detail.append(el('p',(point===attention.focus?'心光 · ':'备选 · ')+point.reason));
@@ -232,12 +294,13 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
             const focus=control(neighbourhood===selected?'返回全图':'聚焦这些关联',()=>{
                 neighbourhood=neighbourhood===selected?null:selected;anchor=selected;page=0;paint();
             });detail.append(focus);
-            const links=el('details');links.open=true;links.append(el('summary','关联节点 · '+linked.length));
+            const caption=record.kind==='capability'?'可组合的能力':'关联节点';
+            const links=el('details');links.open=true;links.append(el('summary',caption+' · '+linked.length));
             const batch=el('div',undefined,'atlas-links');links.append(batch);
             let shown=0;const add=()=>{
                 more.remove();
                 for(const id of linked.slice(shown,shown+8)){
-                    batch.append(control(nodeTitle(all.get(id).record),()=>{term.value='';scope.value='';neighbourhood=null;anchor=id;page=0;selected=id;paint();selectionButtons.get(id)?.focus({preventScroll:true});}));
+                    batch.append(control(nodeTitle(all.get(id).record),()=>locate(id)));
                 }
                 shown+=8;if(shown<linked.length)batch.append(more);
             };const more=control('查看更多关联',add);add();detail.append(links);
@@ -312,5 +375,5 @@ export function mountMindAtlas(root, snapshot, {readSource, showLayers=true, onL
     let lastWidth=field.clientWidth;
     const observer=new ResizeObserver(()=>{if(field.clientWidth!==lastWidth){lastWidth=field.clientWidth;paint();}else highlight()});
     observer.observe(field);paint();setZoom(zoom);
-    return {dispose(){observer.disconnect();cancelAnimationFrame(frame);closeExpanded()},refresh:paint};
+    return {dispose(){observer.disconnect();cancelAnimationFrame(frame);closeExpanded()},refresh:paint,locate};
 }

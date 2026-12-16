@@ -50,6 +50,8 @@ def capabilities(db, state_dir, actions=None):
 
     item("cards", "卡片", True, "便笺、待办、提醒、纪念日和事项确认。")
     item("reminders", "定时提醒", *view.status["reminders"])
+    item("location", "手机定位", "location" in view, view["location"])
+    item("weather", "城市天气", "weather" in view, view["weather"])
     item("worker", "后台投递和试验", ready, worker["advice"])
     item("initiative", "主动联系", *view.status["initiative"])
     item("briefings", "每日简报投递", *view.status["briefings"])

@@ -14,7 +14,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import storage_layout
+from . import live_priority, storage_layout
 from .store import Store, now
 from .service import Service
 from .autonomy import AutonomyService
@@ -364,8 +364,30 @@ def tick(db):
     return False
 
 
+class _Forecasts:
+    """Keep at most one in-flight city forecast, with no open database session."""
+
+    def __init__(self, submit):
+        self.submit = submit
+        self.pending = None
+
+    def start(self, request):
+        if self.pending is None:
+            self.pending = request, self.submit(request.fetch)
+
+    @property
+    def ready(self):
+        return self.pending is not None and self.pending[1].done()
+
+    def take(self):
+        request, future = self.pending
+        self.pending = None
+        return request, future.result()
+
+
 def run_cycle(
-    db, autonomy, state_dir, started_at, cycle, *, check_initiative=True, heartbeat=None, contact_voice=None
+    db, autonomy, state_dir, started_at, cycle, *, check_initiative=True, heartbeat=None,
+    contact_voice=None, forecasts=None
 ):
     error = None
     summary = {
@@ -383,12 +405,14 @@ def run_cycle(
         error = summary["reminder_error"] = type(exc).__name__
     try:
         summary["model_invocations_recovered"] = len(recover_stale_invocations(db, Service(db)))
-        summary["tick_processed"] = tick(db)
-        source_result = refresh_due_source(db, autonomy)
-        if source_result is not None:
-            summary["source_refresh_status"] = source_result["status"]
+        if not live_priority.busy(db):
+            summary["tick_processed"] = tick(db)
+            source_result = refresh_due_source(db, autonomy)
+            if source_result is not None:
+                summary["source_refresh_status"] = source_result["status"]
         summary["autonomy_goals_stopped"] = len(autonomy.enforce_budget())
-        summary["autonomy_candidates_created"] = len(autonomy.refresh())
+        if not live_priority.busy(db):
+            summary["autonomy_candidates_created"] = len(autonomy.refresh())
     except Exception as exc:
         summary["background_error"] = type(exc).__name__
         error = error or summary["background_error"]
@@ -401,11 +425,15 @@ def run_cycle(
             except Exception:
                 # A database outage must not prevent writing the worker heartbeat.
                 pass
-    if check_initiative:
+    if check_initiative or (forecasts and forecasts.ready):
         from .initiative import publish_due, reflect_idle
         try:
-            summary["idle_reflections_created"] = reflect_idle(db)
-            summary["initiative_created"] = bool(publish_due(db, None, contact_voice))
+            if check_initiative and not live_priority.busy(db):
+                summary["idle_reflections_created"] = reflect_idle(db)
+            summary["initiative_created"] = bool(publish_due(db, None, contact_voice, forecasts))
+            if check_initiative:
+                from .embodiment import expire_drafts
+                expire_drafts(db)
         except Exception as exc:
             error = error or type(exc).__name__
         try:
@@ -502,7 +530,11 @@ def _save_home_marker(state_dir, marker):
 def background_cycle(db, state_dir, *, once=False, marker=None):
     # This runs in the existing single background thread, after home duties.
     # Reminder dispatch and the worker heartbeat never wait for an experiment.
+    if live_priority.busy(db):
+        return True
     result = home_cycle(db, state_dir, once=once, marker=marker)
+    if live_priority.busy(db):
+        return result
     try:
         from . import growth, growth_storage, outlook
 
@@ -607,6 +639,9 @@ def main():
     if not database_url:
         parser.error("FAIRY_DATABASE_URL is required")
     db = Store(database_url)
+    from . import embodiment
+    if not embodiment.bind(db):
+        parser.error("host_read_only")
     autonomy = AutonomyService(db)
     started_at = now()
     stopping = False
@@ -618,10 +653,14 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    with WorkerLock(state_dir), ThreadPoolExecutor(max_workers=1, thread_name_prefix="fairy-home") as pool:
+    from .handover import serving
+    with (serving(db), WorkerLock(state_dir),
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="fairy-home") as pool,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="fairy-forecast") as forecast_pool):
         from .contact_voice import LocalVoice
 
         voice = None if args.once else LocalVoice(pool.submit)
+        forecasts = None if args.once else _Forecasts(forecast_pool.submit)
         watch = _HomeWatch()
         home_marker = _home_marker(state_dir)
         cycle = 0
@@ -640,6 +679,7 @@ def main():
                 cycle,
                 check_initiative=due,
                 contact_voice=voice,
+                forecasts=forecasts,
                 heartbeat=watch.heartbeat,
             )
             # A slow reader or native app must not delay reminders and the worker heartbeat.

@@ -17,7 +17,7 @@ function desktopPlan({plan, paused, stage}) {
 }
 
 function observation(vision) {
-    if (!Number.isInteger(vision?.samples) || vision.samples < 1 || vision.samples > 3
+    if (!Number.isInteger(vision?.samples) || vision.samples < 1 || vision.samples > (vision.watch === true ? 6 : vision.rechecked === true ? 4 : 3)
         || typeof vision.stable !== 'boolean' || typeof vision.summary !== 'string' || !vision.summary.trim()) return '';
     return '目标窗口 · 采样 ' + vision.samples + ' 次 · ' +
         (vision.stable ? '画面特征已确认' : '画面特征尚未确认') + ' · ' + vision.summary;
@@ -37,7 +37,7 @@ export function desktopPanel({ui, home, note}, initial) {
     const row = el('div', undefined, 'home-day');
     const heading = el('strong'), summary = el('span'), progress = el('progress'), actions = el('div');
     const hint = '接管后，Fairy 将暂停桌面操作。解除接管不会重做之前的任务。';
-    const notice = note(hint);
+    const notice = note(hint), checkpoint = note('');
     progress.setAttribute('aria-label', '桌面操作进度');
     summary.setAttribute('role', 'status');
     notice.setAttribute('role', 'status');
@@ -51,13 +51,19 @@ export function desktopPanel({ui, home, note}, initial) {
     const examples = el('details', undefined, 'record-disclosure');
     examples.append(el('summary', '怎样让 Fairy 操作 Mac？'),
         note('在手机或网页对话里说「在 Mac 上先打开计算器，再打开预览」或「在 Mac 上观察抖音画面」。'),
+        note('新版桥接也支持「在 Mac 上连续观察抖音画面」和「在 Mac 上标出计算器的等号」。标出按钮不会点击它。'),
         note('请到「求助与授权」核对步骤，批准后才会执行。想暂停时可以说「我来接管 Mac」。'));
-    home.append(row, planTitle, steps, vision, notice, examples);
+    home.append(row, planTitle, steps, vision, checkpoint, notice, examples);
 
     const visible = () => !stopped && home.isConnected && !home.hidden && !doc.hidden;
     const observer = new view.MutationObserver(visibility);
     let previousPlan = '';
-    function details(plan, sample) {
+    function details(plan, sample, attention) {
+        const time = new Date(attention?.observed_at);
+        const available = attention?.source === 'mac_window' && typeof attention.summary === 'string'
+            && Number.isFinite(time.getTime()) && !summary.textContent.includes(attention.summary);
+        checkpoint.hidden = !available;
+        checkpoint.textContent = available ? attention.summary + ' · ' + time.toLocaleString('zh-CN') : '';
         // Keep unchanged steps in place for screen readers across polls.
         const key = JSON.stringify(plan);
         if (key !== previousPlan) {
@@ -90,7 +96,7 @@ export function desktopPanel({ui, home, note}, initial) {
             progress.max = next.total;
             progress.value = next.completed;
         }
-        if (visible()) details(plan, next.vision);
+        if (visible()) details(plan, next.vision, next.attention);
         else details();
         if (state?.paused !== next.paused) actions.replaceChildren(next.paused ? resume : pause);
         state = {paused: next.paused, revision: next.revision, running};

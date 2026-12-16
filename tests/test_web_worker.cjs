@@ -27,10 +27,11 @@ test('only public shell requests enter the offline handler', () => {
         });
         return claimed;
     };
-    for (const path of ['/api/v1/health', '/auth/session', '/v2/cards', '/custom-page', '/?preview=1']) {
+    for (const path of ['/api/v1/health', '/auth/session', '/v2/cards', '/v2/cognition/snapshot', '/custom-page', '/?preview=1']) {
         assert.equal(handled(path), false, path);
     }
-    for (const path of ['/', '/assets/app.js', '/assets/todo-group.js', '/assets/todo-sky.js']) {
+    for (const path of ['/', '/assets/app.js', '/assets/todo-group.js', '/assets/todo-sky.js',
+        '/assets/mind-atlas.js', '/assets/mind-awareness.js', '/assets/mind-resources.js', '/assets/cognition-pages.css']) {
         assert.equal(handled(path), true, path);
     }
 });

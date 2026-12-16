@@ -112,6 +112,8 @@ class MemoryService(Service):
 
     def __init__(self, store):
         super().__init__(store)
+        if getattr(store, "standby", False):
+            return
         with self.db.tx() as s:
             if not self.rows(s, "memory_policy"):
                 self.db.add(s, "owner", "memory_policy", {"suppressed_source_ids": []})

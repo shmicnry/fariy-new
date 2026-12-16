@@ -184,7 +184,10 @@ def allowed_target(name, application, allowed):
 
 
 class HomeDesktop:
-    def __init__(self, service, *, before_dispatch=None, require_idle=False, bind_window=False):
+    def __init__(self, service, *, before_dispatch=None, require_idle=False, bind_window=False, live=False,
+                 before_issue=None):
+        self.before_issue = before_issue
+        self.live = live
         self.bridge = MacBridge(service)
         self.before_dispatch = before_dispatch or (self.bridge.require_desktop if service is not None else None)
         self.require_idle = require_idle
@@ -244,6 +247,9 @@ class HomeDesktop:
         if prepare_probe and (not self.require_idle or activity not in ("desktop", "douyin")
                               or action != "observe" or self.bind_window):
             fail(422, "mac_home_action_denied")
+        pointing = action == "point"
+        if pointing and (not self.live or not self.require_idle or activity != "desktop" or application != "Calculator"):
+            fail(403, "mac_home_action_denied")
         if visual and (visual is not True or action != "scan" or self.bind_window
                        or activity not in ("desktop", "douyin", "game")
                        or activity == "desktop" and application != "Calculator"):
@@ -259,11 +265,11 @@ class HomeDesktop:
         if (
             activity not in CONTROLS
             or not player
-            and not visual
+            and not visual and not pointing
             and action not in {"open", "observe"} | CONTROLS[activity]
             or not player
             and expected_pid is not None
-            or (control and action != "click")
+            or (control and action != "click" and not pointing)
             or (path and action != "open" and not player)
             or not isinstance(post_id, str)
             or (
@@ -287,7 +293,7 @@ class HomeDesktop:
             # V7 only accepts bundle-pinned play_file. Do not silently widen
             # a path-specific grant or send a command the helper must reject.
             fail(409, "player_path_control_unavailable")
-        if action == "click" and (name != "Calculator" or control not in _CALCULATOR):
+        if action in ("click", "point") and (name != "Calculator" or control not in _CALCULATOR):
             fail(403, "mac_home_action_denied")
         target = {"activity": activity, "action": action, "bundle_id": bundle}
         request = {**target, **media}
@@ -320,12 +326,23 @@ class HomeDesktop:
         if self.before_dispatch:
             self.before_dispatch()
         try:
-            process = run_bridge(
-                mac_bridge_helper(),
-                "home",
-                payload=json.dumps(request),
-                timeout=30 if action == "scan" else 15,
-            )
+            if self.live:
+                from .mac_bridge_live import home_action
+
+                if not self.before_dispatch:
+                    fail(409, "desktop_guard_required")
+                reply = home_action(mac_bridge_helper(), request, check=self.before_dispatch,
+                                    before_issue=self.before_issue)
+                process = subprocess.CompletedProcess(["home-live"], 0, reply, "")
+            else:
+                if self.before_issue and action in ("click", "open"):
+                    self.before_issue(action)
+                process = run_bridge(
+                    mac_bridge_helper(),
+                    "home",
+                    payload=json.dumps(request),
+                    timeout=30 if action == "scan" else 15,
+                )
         except subprocess.TimeoutExpired:
             fail(504, "mac_home_timeout")
         except (ValueError, OSError):
@@ -346,6 +363,7 @@ class HomeDesktop:
             "observe": "foreground_observed",
             "scan": "calculator_controls_observed" if visual and activity == "desktop" else "window_ocr_observed",
             "click": "button_pressed",
+            "point": "button_highlighted",
             "play_file": "button_pressed",
         }.get(action, "input_posted_effect_unverified")
         if (
@@ -356,6 +374,8 @@ class HomeDesktop:
             or result.get("verification") != proof
             or not isinstance(result.get("observation"), str)
         ):
+            fail(503, "mac_home_invalid_output")
+        if pointing and (result["observation"] or result.get("post_id")):
             fail(503, "mac_home_invalid_output")
         if self.bind_window or visual:
             token = result.get("window_token")

@@ -7,7 +7,7 @@ import logging
 import struct
 import zlib
 from collections import deque
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -40,6 +40,7 @@ class MobileCallStart(BaseModel):
     timezone: str = Field(default="UTC", max_length=128)
     call_id: str | None = Field(default=None, pattern=r"^mc-[0-9a-f]{32}$")
     device_location: bool = False
+    location_status: bool = False
     history_id: UUID | None = None
     call_mode: Literal["voice", "video"] = "voice"
 
@@ -74,6 +75,13 @@ class MobileCallControl(BaseModel):
     model_config = ConfigDict(extra="forbid")
     type: Literal["camera_mode", "camera_frame", "device_location", "playback_started", "playback_ack"]
     enabled: bool | None = None
+    generation: int | None = Field(default=None, ge=1, le=2147483647)
+    lens: Literal["front","back"] | None = None
+    watch: Literal["once","quiet","active","natural"] | None = None
+    volume_labels: list[Annotated[str, Field(max_length=20)]] | None = Field(default=None, max_length=4)
+    point_x: float | None = Field(default=None, ge=0, le=1)
+    point_y: float | None = Field(default=None, ge=0, le=1)
+    age_ms: int | None = Field(default=None, ge=0, le=2000)
     id: str | None = Field(default=None, max_length=64)
     jpeg: str | None = Field(default=None, max_length=400000)
     location: DeviceLocation | None = None
@@ -92,6 +100,8 @@ class MobileCall:
         self.id = start.call_id or "mc-" + uuid4().hex
         self.topic = start.session_id
         self.events = deque(maxlen=128)
+        self.consumed = 0
+        self.drained = asyncio.Event()
         self.cursor = 0
         self.changed = asyncio.Event()
         self.audio_lock = asyncio.Lock()
@@ -101,7 +111,8 @@ class MobileCall:
         self.session = DuplexSession(self, registry.duplex, self.id,
                                      {"session_id": self.topic, "routing": "local_only", "owner_chat": True,
                                       "call_only": True, "timezone_name": start.timezone},
-                                     segmented_audio=True, camera_timeout=16, device_location=start.device_location)
+                                     segmented_audio=True, camera_timeout=16, device_location=start.device_location,
+                                     location_status=start.location_status)
         self.loop = asyncio.get_running_loop()
         self.last_audio = self.loop.time()
         self.first_audio = None
@@ -116,7 +127,8 @@ class MobileCall:
     def ready(self):
         return {"type": "ready", "session_id": self.id, "topic_id": self.topic,
                 "routing": "local_only", "mobile_call": True, "voice": self.registry.duplex.voice.status(),
-                "capabilities": {"camera_frames": True, "audio_deflate": True, "audio_mulaw_8k": True}}
+                "capabilities": {"camera_frames": True, "live_vision": True, "natural_vision": True,
+                                 "audio_deflate": True, "audio_mulaw_8k": True}}
 
     async def accept_audio(self, sequence, pcm, wire_bytes):
         async with self.audio_lock:
@@ -187,10 +199,25 @@ class MobileCall:
         self.save_summary(result)
         self.expiry.cancel()
         self.session.close()
+        self.drained.set()
         self.changed.set()
         self.registry.calls.pop(self.id, None)
 
     async def send_json(self, payload):
+        if self.ended:
+            return
+        # Reserve event space for interrupts and camera changes. Never evict the
+        # speech header before a slow HTTP consumer has requested the next page.
+        if payload["type"] == "speech_audio":
+            while self.cursor - self.consumed >= 96:
+                if self.session.closed or (self.session.playback or {}).get("stopped"):
+                    return
+                self.drained.clear()
+                try:
+                    await asyncio.wait_for(self.drained.wait(), 8)
+                except TimeoutError:
+                    self.close()
+                    return
         if payload["type"] == "call_ended":
             self.save_summary("finished")
         self.cursor += 1
@@ -203,13 +230,20 @@ class MobileCall:
             self.expiry = self.loop.call_at(self.expires, self.expire)
 
     async def page(self, after, audio_batch=False):
+        if self.consumed < after <= self.cursor:
+            self.consumed = after
+            self.drained.set()
         if after == self.cursor and not self.session.closed:
             self.changed.clear()
             try:
                 await asyncio.wait_for(self.changed.wait(), 3)
             except TimeoutError:
                 pass
-        if self.session.closed and not (self.ended and after < self.cursor):
+        if self.ended and after < self.cursor:
+            # No more media can play after hang-up. Send a terminal page even
+            # when the phone is behind, preserving cursor delta == event count.
+            return {"cursor": after + 1, "events": [self.events[-1][1]]}
+        if self.session.closed:
             fail(404, "call_closed")
         if after > self.cursor or (self.events and after < self.events[0][0] - 1):
             fail(409, "call_event_cursor_expired")
@@ -293,7 +327,9 @@ class MobileCalls:
 
         @api.post("/{call_id}/control")
         async def mobile_call_control(call_id: str, body: MobileCallControl, principal=Depends(auth)):
-            await find(call_id, principal).session.handle_json(body.model_dump(exclude_none=True))
+            call = find(call_id, principal, allow_ended=True)
+            if not call.ended:
+                await call.session.handle_json(body.model_dump(exclude_none=True))
             return {"ok": True}
 
         @api.delete("/{call_id}")

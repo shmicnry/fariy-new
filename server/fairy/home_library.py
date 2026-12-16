@@ -160,6 +160,7 @@ def revoke(s, row):
             retire_contact(s, turn)
         elif route.get("provider") == "home":
             data["reply"] = "本次引用的资料已撤回。"
+            data.pop("dynamic_card", None)
             turn.payload = json.dumps(data, ensure_ascii=False)
             turn.revision += 1
             for round_record in dependents("round", turn.id):

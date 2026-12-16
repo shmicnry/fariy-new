@@ -273,7 +273,10 @@ class Service:
             ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
             if not previous or previous.status != "completed":
                 return False
-            live = self._live_contact(s, previous, json.loads(previous.payload))
+            payload = json.loads(previous.payload)
+            if (payload.get("model_route") or {}).get("weather_receipt"):
+                return False  # A saved subscription city is not an open-ended model cue.
+            live = self._live_contact(s, previous, payload)
             if not live:
                 return False
             item, sources = live
@@ -381,7 +384,8 @@ class Service:
                     continue
                 if (d.get("reminder") or route.get("provider") in (
                         "iphone_location", "home", "douyin", "cards", "reminders", "card_layout", "card_style",
-                        "capabilities") or route.get("contact_status") or route.get("action_check")):
+                        "capabilities") or route.get("contact_status") or route.get("action_check")
+                        or route.get("location_result") or route.get("v18_task")):
                     continue  # Private receipts and quotations never enter future model prompts.
                 origin = route.get("attachment_source_turn_id")
                 if not origin and d.get("media_type") in ("image", "file", "video"):
@@ -743,6 +747,11 @@ class Service:
                 if not eligible:
                     fail(403, "owner_chat_required")
                 text, reminder, rule = growth_chat.authorize(self.db, s, growth_alias, text, reminder)
+            if (data.get("call_only") and data.get("owner_chat") and not error
+                    and (metadata or {}).get("provider") in ("ollama", "cloud")):
+                text, _ = growth_chat.guard(data["text"], text, metadata=metadata, capabilities=capabilities)
+                if metadata.get("action_check"):
+                    proposals = []
             if eligible:
                 if failed_rule:
                     growth.rollback_failed(self.db, s, *failed_rule)
@@ -838,6 +847,8 @@ class Service:
                 if data.get("owner_chat") and study_topic is None:
                     from .initiative import observe_completed_turn
 
+                    from . import continuity
+                    continuity.track(self.db, s, r, data)
                     observe_completed_turn(self.db, s, r, data)
                 self.db.add(
                     s,

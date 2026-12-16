@@ -5,6 +5,7 @@ import ssl
 import threading
 from datetime import datetime, timedelta
 from email.utils import format_datetime
+from unittest.mock import patch
 
 import pytest
 
@@ -213,17 +214,29 @@ def test_empty_local_ca_store_gets_trusted_roots_without_disabling_tls(monkeypat
         monkeypatch.delenv(name, raising=False)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     monkeypatch.setattr(ssl, "create_default_context", lambda: context)
-    news.connection(CNS, "1.1.1.1").close()
+    # Some platform builds preload a CA even for a new SSLContext. Exercise
+    # discovery of an empty store while retaining the real TLS loader.
+    with patch.object(context, "cert_store_stats", return_value={"x509_ca": 0}), \
+            patch.object(context, "load_verify_locations", wraps=context.load_verify_locations) as load:
+        news.connection(CNS, "1.1.1.1").close()
+        load.assert_called_once_with(cafile=news.certifi.where())
     assert context.cert_store_stats()["x509_ca"] > 0
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
 
 
-def test_explicit_ca_settings_are_never_overridden(monkeypatch):
-    monkeypatch.setenv("SSL_CERT_FILE", "configured")
+@pytest.mark.parametrize("setting", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+def test_explicit_ca_settings_are_never_overridden(monkeypatch, setting):
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(setting, "configured")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    before = context.get_ca_certs(binary_form=True)
     monkeypatch.setattr(ssl, "create_default_context", lambda: context)
-    news.connection(TV, "1.1.1.1").close()
-    assert not context.cert_store_stats()["x509_ca"]
+    with patch.object(context, "cert_store_stats", return_value={"x509_ca": 0}), \
+            patch.object(context, "load_verify_locations", wraps=context.load_verify_locations) as load:
+        news.connection(TV, "1.1.1.1").close()
+        load.assert_not_called()
+    assert context.get_ca_certs(binary_form=True) == before
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
 
 

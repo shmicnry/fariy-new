@@ -1,5 +1,9 @@
 # Fairy · fariy-new
 
+[V19 实时协作与识海](docs/implementation/Fairy-V19-协作与识海.md) 把通话中的观察、确认过的共同经历、待续目标和当前主机连起来。支持按需看、限时陪看、单次查看指定外接镜头、受控桌面协作，以及[视频副本与跨机书目查询](docs/implementation/V19-resources.md)。
+
+[V18 识海觉知](docs/implementation/Fairy-V18-识海觉知.md) 把主人目标、当前能力、环境和任务回执接入心智识海。支持复查定位权限、续办简报，以及在确认城市后组合每日新闻与气温。
+
 [Mac 桌面协作](docs/implementation/Fairy-Mac桌面协作.md) 支持按目标组合跨应用操作、本地观察指定窗口、在语音通话中暂停或改目标。多步操作要先确认整份计划，接管后不会重放旧任务。
 
 [V17 能力与任务执行](docs/implementation/Fairy-V17-能力与任务执行.md) 让 Fairy 在普通对话中核对当前功能、提出安排、根据追问调整时间，并用实际回执说明办理结果。文档列出了需要确认的场景和隔离测试方法。

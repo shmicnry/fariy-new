@@ -15,10 +15,12 @@ EXECUTABLE = "FairyMacBridge"
 LABELS = {"CFBundleName": NAME, "CFBundleDisplayName": NAME}
 USAGE = {
     "zh-Hans": {
+        "NSCameraUsageDescription": "按你的单次授权，用指定外接摄像头采集一帧供本机分析。",
         "NSAccessibilityUsageDescription": "按你的指令读取选定应用的界面并执行已授权的操作。",
         "NSScreenCaptureUsageDescription": "识别你授权的应用窗口中的文字和当前状态。",
     },
     "en": {
+        "NSCameraUsageDescription": "Capture one frame from the external camera you select for local analysis.",
         "NSAccessibilityUsageDescription": "Read the selected app interface and perform actions you authorize.",
         "NSScreenCaptureUsageDescription": "Recognize text and status in app windows you authorize.",
     },

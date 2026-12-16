@@ -1,4 +1,6 @@
-import {mountMindAtlas, mindTopology} from './mind-atlas.js';
+import {capabilityNote, mountMindAtlas, mindTopology} from './mind-atlas.js';
+import {renderAwareness, renderBody} from './mind-awareness.js';
+import {renderResources} from './mind-resources.js';
 import {sectionNav, linkMindRecord} from './workspace.js';
 
 const short = (value, length = 52) => {
@@ -152,7 +154,8 @@ export async function renderCognitionGraph(ui) {
     goToMemory.href = '#memories';
     toolbar.append(goToMemory);
 
-    const {memories, courses, turns, goals, seeds, groups, all, sourceRecords, nodeTitle, edges} = mindTopology(snapshot);
+    const topology = mindTopology(snapshot);
+    const {memories, turns, goals, seeds, groups, all, sourceRecords, nodeTitle, edges, awareness} = topology;
     const browsing = ui.mindBrowsing || {};
     search.value = browsing.query || '';
     const attention = snapshot.attention || {};
@@ -218,8 +221,13 @@ export async function renderCognitionGraph(ui) {
         }
         const {record, name} = node;
         const primary = ui.el('div', undefined, 'inspection-primary');
-        primary.append(ui.el('small', name, 'muted'), ui.el('strong', nodeTitle(record)));
+        primary.append(ui.el('small', record.category || name, 'muted'), ui.el('strong', nodeTitle(record)));
         inspector.append(primary);
+        if (record.category) {
+            info(ui, inspector, '状态', record.state);
+            info(ui, inspector, record.detailLabel || '说明', record.detail);
+            if (record.kind === 'capability') inspector.append(ui.el('p', capabilityNote, 'muted'));
+        }
         const state = record.stage || record.status;
         info(ui, inspector, '状态', goals.includes(record) && state === 'active' ? '执行中' : state ? ui.statusName(state) : null);
         info(ui, inspector, '修订号', record.revision);
@@ -230,11 +238,13 @@ export async function renderCognitionGraph(ui) {
         if (record.kind === 'subject_summary') info(ui, inspector, '已确认记录', record.memory_ids.length);
         const neighbors = edges.filter(([a,b]) => a === selected || b === selected);
         if (neighbors.length) {
-            inspector.append(ui.el('h4', '关联节点'));
+            const combination = record.kind === 'capability';
+            inspector.append(ui.el('h4', combination ? '可组合的能力' : '关联节点'));
             for (const [a,b] of neighbors) {
                 const id = a === selected ? b : a;
                 const related = all.get(id).record;
-                inspector.append(action(ui, (a === selected ? '被引用 · ' : '依据 · ') + short(nodeTitle(related), 25),
+                const prefix = combination ? '' : a === selected ? '被引用 · ' : '依据 · ';
+                inspector.append(action(ui, prefix + short(nodeTitle(related), 25),
                     () => locate(id), 'graph-neighbor'));
             }
         }
@@ -298,7 +308,8 @@ export async function renderCognitionGraph(ui) {
                 head.append(ui.el('small', '种子线索 ' + seeds.length + ' 条', 'mind-seed-count'));
             }
             const line = ui.el('div', undefined, 'cognition-nodes');
-            const visible = pieces.slice(-12);
+            const visible = pieces.filter(record => !record.category).slice(-12);
+            visible.push(...pieces.filter(record => record.category).slice(0, 12 - visible.length));
             if (selected && !visible.some(item => item.id === selected)) {
                 const selectedRecord = pieces.find(item => item.id === selected);
                 if (selectedRecord) visible[0] = selectedRecord;
@@ -327,7 +338,8 @@ export async function renderCognitionGraph(ui) {
 
     const candidates = [focus, ...alternatives].filter(Boolean);
     if (!focus) {
-        workbench.append(ui.el('p', '当前没有具备有效依据的待推进事项。', 'workspace-empty'));
+        workbench.append(ui.el('p', awareness.tasks.length ? '暂无待办焦点。近期任务可在「认知与经验」中查看。' :
+            '当前没有具备有效依据的待推进事项。', 'workspace-empty'));
     } else {
         const choices = ui.el('div', undefined, 'mind-focus-choices');
         choices.setAttribute('role', 'group');
@@ -402,9 +414,22 @@ export async function renderCognitionGraph(ui) {
     const layers = ui.el('div', undefined, 'mind-layer-workspace');
     layers.append(...[...ui.view.children].filter(child => child !== atlasPanel));
     ui.view.append(layers);
-    const showMindView = sectionNav(ui, 'mind', [['星图', atlasPanel], ['四层与心流', layers]]);
+    const sections = [['星图', atlasPanel], ['四层与心流', layers]];
+    if (snapshot.awareness) {
+        const panel = renderAwareness(ui, topology, focus, snapshot.last_decision?.focus, id => {
+            showMindView(0);
+            atlas.locate(id);
+            atlasRoot.scrollIntoView({block:'nearest'});
+        });
+        if (snapshot.embodiment) {
+            renderBody(ui, panel, snapshot.embodiment);
+            if (snapshot.embodiment.state === '运行中') renderResources(ui, panel);
+        }
+        sections.push(['认知与经验', panel]);
+    }
+    const showMindView = sectionNav(ui, 'mind', sections);
     const atlas = mountMindAtlas(atlasRoot, snapshot, {
-        state:(browsing.atlas ||= {}), showLayers:false, onLocate:id => { showMindView(1); locate(id); },
+        topology, state:(browsing.atlas ||= {}), showLayers:false, onLocate:id => { showMindView(1); locate(id); },
         readSource:async id => (await ui.api('sources/' + encodeURIComponent(id))).text
     });
     atlasRoot.dataset.atlas = 'true';

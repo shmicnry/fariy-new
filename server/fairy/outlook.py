@@ -76,6 +76,8 @@ def restore(db, s):
         data = _data(row)
         data.pop("pending", None)
         data.pop("brief_turn", None)
+        data.pop("brief_receipt", None)
+        data.pop("brief_city", None)
         data.update(news_enabled=False, revision=data.get("revision", 0) + 1)
         _save(db, s, row, data)
 

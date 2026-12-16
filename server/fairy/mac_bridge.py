@@ -24,6 +24,8 @@ class MacBridge:
 
         if self.service is not None:
             with self.service.db.sessions() as s:
+                if host_guard := getattr(self.service.db, "guard_host", None):
+                    host_guard(s)
                 return require_available(s, expected)
 
     def _config(self):
@@ -109,6 +111,7 @@ class MacBridge:
             # Capabilities of the separate Home command. Live authorization and
             # the foreground target are checked again for every action.
             "home_actions": bool(helper and helper.get("home_actions") is True),
+            "desktop_live": bool(helper and helper.get("desktop_live") is True),
             "desktop_guard": bool(helper and helper.get("desktop_guard") is True),
             "desktop_vision": bool(helper and helper.get("desktop_vision") is True),
             "desktop_prepare": bool(helper and helper.get("desktop_prepare") is True),

@@ -27,6 +27,7 @@ func main() async throws {
             "quicktime_control": true,
             "home_actions": true,
             "desktop_guard": true,
+            "desktop_live": chat,
             "desktop_vision": true,
             "desktop_prepare": true,
             "home_window_ocr": true,
@@ -41,6 +42,17 @@ func main() async throws {
             throw BridgeError(errorDescription: "private_channel_required")
         }
         try await exchangePrivateChat(endpoint: arguments[2], send: command == "wechat-send")
+    case "camera-inventory", "request-camera":
+        guard arguments.count == 2, supportsPrivateChat(),
+            Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") != nil
+        else { throw BridgeError(errorDescription: "camera_unavailable") }
+        if command == "request-camera" { await requestCamera() }
+        try writeJSON(cameraInventory())
+    case "camera-once", "home-live":
+        guard arguments.count == 3, supportsPrivateChat(),
+            command != "camera-once" || Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") != nil
+        else { throw BridgeError(errorDescription: "private_channel_required") }
+        try await exchangeLive(endpoint: arguments[2], command: command)
     case "home-idle":
         try writeJSON(["idle": desktopIdle()])
     case "home":

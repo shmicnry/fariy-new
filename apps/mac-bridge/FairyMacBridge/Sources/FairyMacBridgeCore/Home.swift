@@ -3,7 +3,7 @@ import ApplicationServices
 import Foundation
 
 enum HomeOperation: Equatable {
-    case open, observe, scan, startPlayer
+    case open, observe, scan, point, startPlayer
     case key(CGKeyCode)
     case button(String)
 }
@@ -44,7 +44,7 @@ struct HomeRequest: Decodable {
     }
 
     var calculatorScan: Bool {
-        visualState == true && action == "scan" && activity == "desktop" && bundleID == "com.apple.calculator"
+        (visualState == true && action == "scan" || action == "point") && activity == "desktop" && bundleID == "com.apple.calculator"
     }
 
     var scanProof: String { calculatorScan ? "calculator_controls_observed" : "window_ocr_observed" }
@@ -132,7 +132,7 @@ struct HomeRequest: Decodable {
     }
 
     func operation(isGame: Bool = false) throws -> HomeOperation {
-        guard !bundleID.isEmpty, control == nil || action == "click" else { throw denied }
+        guard !bundleID.isEmpty, control == nil || ["click", "point"].contains(action) else { throw denied }
         if prepareProbe == true {
             guard action == "observe", requireIdle == true, !needsWindowToken,
                 activity == "douyin" || (activity == "desktop" && mayInspectTree(bundleID))
@@ -200,11 +200,15 @@ struct HomeRequest: Decodable {
         case ("read", "previous"): return .key(bundleID == "com.apple.iBooksX" ? 123 : 116)
         case ("douyin", "play_pause"), ("music", "play_pause"), ("video", "play_pause"):
             return .key(49)
-        case ("desktop", "click"):
+        case ("desktop", "click"), ("desktop", "point"):
             guard bundleID == "com.apple.calculator", let control,
                 ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "+", "-", "×", "÷", "=", "AC"].contains(
                     control)
             else { throw denied }
+            if action == "point" {
+                guard requireIdle == true else { throw denied }
+                return .point
+            }
             return .button(control)
         default: throw denied
         }
@@ -377,7 +381,7 @@ private struct WindowContent {
     // the system-wide tree, or any chat content from a general-purpose app.
     mutating func inspect(_ window: AXUIElement, request: HomeRequest) throws {
         guard request.activity != "desktop" || request.bundleID == "com.apple.calculator" else { return }
-        let visual = request.visualState == true
+        let visual = request.visualState == true || request.action == "point"
         let budget = visual ? 512 : 240
         var visited = Set<AXUIElement>()
         var queue = [(window, false)]
@@ -543,7 +547,7 @@ private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> 
         content.postID = try feedID(document: document, webURL: webURL)
     }
     var controls: VisualControls?
-    if request.visualState == true {
+    if request.visualState == true || request.action == "point" {
         guard !content.ambiguousPage else { throw BridgeError(errorDescription: "document_mismatch") }
         guard !content.truncated, !content.sensitive else {
             request.calculatorDiagnostic("incomplete")
@@ -587,7 +591,7 @@ private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> 
         }
     }
     guard CFEqual(window, try focusedElement(root, kAXFocusedWindowAttribute)) else { throw mismatch }
-    if !["open", "observe", "scan"].contains(request.action) {
+    if !["open", "observe", "scan", "point"].contains(request.action) {
         guard CFEqual(focused, try focusedElement(root, kAXFocusedUIElementAttribute)) else { throw mismatch }
     }
     content.target = InputTarget(window: window, element: focused, focus: focus,
@@ -597,13 +601,28 @@ private func inspect(_ request: HomeRequest, pid: pid_t, appURL: URL) throws -> 
     return content
 }
 
+// Account for AX waits and changes to the current foreground during the
+// final round trip. A permit may expire while a focus probe is blocked.
+func withLivePermit<T>(
+    _ phase: String, permit: ((String) throws -> ContinuousClock.Instant)?,
+    now: () -> ContinuousClock.Instant = { .now }, check: () throws -> T
+) throws -> T {
+    guard let permit else { return try check() }
+    let expires = try permit(phase)
+    let stopped = BridgeError(errorDescription: "desktop_interrupted")
+    guard now() < expires else { throw stopped }
+    let value = try check()
+    guard now() < expires else { throw stopped }
+    return value
+}
+
 @MainActor
-private func launch(_ request: HomeRequest, appURL: URL) async throws -> pid_t {
+private func launch(_ request: HomeRequest, appURL: URL, authorize: () throws -> Void) async throws -> pid_t {
     let config = NSWorkspace.OpenConfiguration()
     config.activates = true
     let url = try request.launchURL()
     let launched: NSRunningApplication
-    try request.checkIdle(desktopIdle())
+    try authorize()
     do {
         if let url {
             launched = try await NSWorkspace.shared.open(
@@ -623,9 +642,13 @@ private func launch(_ request: HomeRequest, appURL: URL) async throws -> pid_t {
 }
 
 @MainActor
-public func homeAction(_ input: Data) async throws -> [String: Any] {
+public func homeAction(
+    _ input: Data, permit: ((String) throws -> ContinuousClock.Instant)? = nil
+) async throws -> [String: Any] {
     guard input.count <= 32768, let request = try? JSONDecoder().decode(HomeRequest.self, from: input)
     else { throw denied }
+    guard request.action != "point" || permit != nil else { throw denied }
+    try withLivePermit("read", permit: permit) {}
     let explicit = request.appPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
     guard let url = explicit ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: request.bundleID),
         let bundle = Bundle(url: url), bundle.bundleIdentifier == request.bundleID
@@ -647,7 +670,9 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
     }
     let pid: pid_t
     if operation == .open {
-        pid = try await launch(request, appURL: url)
+        pid = try await launch(request, appURL: url) {
+            try withLivePermit("dispatch", permit: permit) { try request.checkIdle(desktopIdle()) }
+        }
     } else {
         guard let active = NSWorkspace.shared.frontmostApplication else { throw mismatch }
         if request.prepareProbe == true {
@@ -667,7 +692,9 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
         let start = ContinuousClock.now
         while true {
             do {
-                content = try inspect(request, pid: pid, appURL: url)
+                content = try withLivePermit("read", permit: permit) {
+                    try inspect(request, pid: pid, appURL: url)
+                }
                 break
             } catch where request.canWaitForNavigation(
                 error.localizedDescription, elapsed: start.duration(to: .now))
@@ -685,7 +712,10 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
             let fresh = try inspect(request, pid: pid, appURL: url).target
         else { throw mismatch }
         try initial.dispatch(against: fresh, equal: { CFEqual($0, $1) }, check: {
-            try request.checkIdle(desktopIdle())
+            try withLivePermit("dispatch", permit: permit) {
+                try checkActiveApp(request, pid: pid, appURL: url)
+                try request.checkIdle(desktopIdle())
+            }
         }) { perform(fresh) }
     }
     let proof: String
@@ -695,19 +725,33 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
         try pressPlay(pid: pid, path: path) {
             try checkActiveApp(request, pid: pid, appURL: url)
             _ = try request.launchURL()
-            try request.checkIdle(desktopIdle())
+            try withLivePermit("dispatch", permit: permit) {
+                try request.checkIdle(desktopIdle())
+            }
         }
         proof = "button_pressed"
     case .open: proof = "foreground_verified"
     case .observe: proof = "foreground_observed"
     case .scan:
         let scan = try await scanWindow(request, pid: pid) {
-            guard let target = try inspect(request, pid: pid, appURL: url).target else { throw mismatch }
-            return target
+            try withLivePermit("read", permit: permit) {
+                guard let target = try inspect(request, pid: pid, appURL: url).target else { throw mismatch }
+                return target
+            }
         }
         try request.checkIdle(desktopIdle())
         return try request.response(
             request.scanProof, labels: scan.labels, windowToken: scan.token, vision: scan.vision)
+    case .point:
+        guard let initial = content.target else { throw mismatch }
+        try await showMarker(initial) {
+            try withLivePermit("read", permit: permit) {
+                guard let target = try inspect(request, pid: pid, appURL: url).target else { throw mismatch }
+                return target
+            }
+        }
+        try withLivePermit("read", permit: permit) {}
+        return try request.response("button_highlighted", labels: [])
     case .button:
         try dispatch { target in
             guard let button = target.button else { return false }
@@ -733,6 +777,7 @@ public func homeAction(_ input: Data) async throws -> [String: Any] {
             try await Task.sleep(for: .milliseconds(250))
             // A guarded "next" requires the old post before input. The new ID
             // is sampled separately by the caller, never inferred from a key.
+            try withLivePermit("read", permit: permit) {}
             var afterRequest = request
             afterRequest.postID = nil
             afterRequest.control = nil
