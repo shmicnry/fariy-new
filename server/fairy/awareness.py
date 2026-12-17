@@ -315,7 +315,7 @@ _RESEARCH = re.compile(r"(?:帮我|请你|请|你去|你来)?(?:深入|仔细|�
 _EXAMPLE = re.compile(r"翻译|举例|改写|润色|假如|转述|扮演|故事|写一篇|[「“]")
 
 
-def prepare_review(service, turn, words, context, snapshot, capabilities, decision):
+def prepare_review(service, turn, words, context, snapshot, capabilities, decision, *, live=False):
     """Promote complex or disputed work to the configured local reasoning route.
 
     Only a bounded projection of the last related task competes for attention.
@@ -335,7 +335,9 @@ def prepare_review(service, turn, words, context, snapshot, capabilities, decisi
     else:
         return
     info = {"level": mode, "owner": "按原意继续获准步骤，改变目标或需要权限时先问。"}
-    if mode == "recheck":
+    if live and mode not in ("recheck", "verify"):
+        return
+    if mode == "recheck" and not live:
         with service.db.sessions() as s:
             for row, data, route in _events(s, service, turn=turn, limit=5):
                 elapsed = _age(row, datetime.fromisoformat(turn["created_at"]))

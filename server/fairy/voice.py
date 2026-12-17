@@ -88,6 +88,10 @@ class TranscriptionInput(BaseModel):
     language: str = Field(default="zh", pattern=r"^[a-zA-Z-]{2,12}$")
 
 
+class LiveInput(TranscriptionInput):
+    """Server-generated PCM wave; no on-disk recording for live calls."""
+
+
 class VoiceService:
     def __init__(self):
         self._lock = threading.Lock()
@@ -247,6 +251,35 @@ class VoiceService:
                 fail(503, "local_tts_invalid_output")
             return audio
 
+    def _decode_live(self, wav, *, alternate=False, prompt=None):
+        model = os.getenv("FAIRY_WHISPER_MODEL", "")
+        cli = self.whisper_cli()
+        if not cli.is_file() or not Path(model).is_file():
+            fail(503, "local_asr_not_configured")
+        strategy = ["-bs", "1", "-bo", "1", "-nf"] if alternate else []
+        if alternate and prompt:
+            from pypinyin.phrases_dict import phrases_dict
+            if len(prompt) == 2 and prompt in phrases_dict:
+                strategy.extend(["--prompt", prompt])
+        try:
+            process = subprocess.run(
+                # For stdin, whisper.cpp can inherit "-" as its output basename
+                # and suppress the segment callback. Set a distinct basename,
+                # leaving all file writers off so only stdout receives the text.
+                [str(cli), "-m", model, "-l", "zh", "-nt", "-np", "-of", os.devnull, *strategy, "-"],
+                input=wav, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=1.5 if alternate else 30, check=False, env={"PATH": os.defpath},
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            fail(503, "local_asr_failed")
+        if process.returncode:
+            fail(503, "local_asr_failed")
+        return process.stdout.decode("utf-8", "replace").strip()[:2048]
+
+    def alternative(self, wav, *, prompt=None):
+        """One bounded greedy pass; output is never parsed as an instruction."""
+        return self._decode_live(wav, alternate=True, prompt=prompt)
+
     def transcribe(self, body):
         status = self.status()
         if not status["local_asr"]:
@@ -271,6 +304,9 @@ class VoiceService:
             fail(422, "invalid_audio_base64")
         if not audio or len(audio) > 10_000_000:
             fail(413, "audio_too_large")
+        if isinstance(body, LiveInput):
+            text = self._decode_live(audio)
+            return dict(text=text, language="zh", provider="local_whisper", cloud_used=False, audio_persisted=False)
         with tempfile.TemporaryDirectory(prefix="fairy-asr-") as directory:
             source = Path(directory) / ("input" + suffix)
             source.write_bytes(audio)

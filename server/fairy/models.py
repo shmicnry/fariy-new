@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from sqlalchemy import Integer, case, cast, func, select
 from sqlalchemy.dialects.postgresql import JSON
 
-from . import growth_reflection
+from . import growth_reflection, language_terms, read_tools
 from .store import Record, now
 from .identity import ground_personal_answer
 from .mobile_document_evidence import MISSING_VALUE
@@ -104,7 +104,19 @@ class PlanStep(BaseModel):
     when: str = Field(default="", max_length=40)
 
 
-class PlanningAnswer(CardAnswer):
+class ReadAnswer(LocalAnswer):
+    read_plan: list[read_tools.Step] = Field(default_factory=list, max_length=2)
+
+    @field_validator("read_plan", mode="wrap")
+    @classmethod
+    def ignore_invalid_plans(cls, value, validate):
+        try:
+            return validate(value)
+        except ValidationError:
+            return []
+
+
+class PlanningAnswer(CardAnswer, ReadAnswer):
     action_plan: list[PlanStep] = Field(default_factory=list, max_length=6)
 
     @field_validator("action_plan", mode="wrap")
@@ -120,7 +132,21 @@ class PlanningAnswer(CardAnswer):
 def answer_schema(context):
     if context.get("choose_plan"):
         return PlanningAnswer
+    if context.get("read_tools"):
+        return ReadAnswer
     return CardAnswer if context.get("choose_card") else LocalAnswer
+
+
+def _definition_aligned(reply, hint):
+    """Require the corrected word itself. A mention under negation is not an answer."""
+    heard, correct = hint
+    target = language_terms.normalize(correct).casefold().replace(" ", "")
+    body = re.sub(r'[\s「」“”《》"‘’]', "", language_terms.normalize(reply)).casefold()
+    if target not in body or re.search(r"(?:并非|而非|不是(?:指|说)?|不指|不叫|不代表|不等于)" + re.escape(target), body):
+        return False
+    # A shorter original can be part of the corrected spelling.
+    rest = body.replace(target, "")
+    return heard not in rest and heard not in rest.replace("的", "")
 
 
 class ModelError(Exception):
@@ -179,6 +205,7 @@ class Result:
     proposals: list[dict] = field(default_factory=list)
     presentation: str | None = None
     action_plan: list[PlanStep] = field(default_factory=list)
+    read_plan: list[read_tools.Step] = field(default_factory=list)
 
 
 def recover_stale_invocations(db, service):
@@ -554,6 +581,11 @@ class ModelRouter:
         if context.get("ability_facts"):
             frame["ability_facts"] = context["ability_facts"]
             growth_reflection.project(frame, context.get("verified_lessons"))
+        if context.get("read_tools"):
+            frame["read_tools"] = context["read_tools"]
+        if context.get("language_hint"):
+            heard, correct = context["language_hint"]
+            frame["word_usage"] = {"heard": heard, "meaning": correct}
         if context.get("task_review"):
             frame["task_review"] = context["task_review"]
         if "source_check" in context:
@@ -568,6 +600,16 @@ class ModelRouter:
             "提议不等于保存，需要用户审阅。有提案时只说等待确认，绝不能说“我记住了”“已记住”或“已保存”。只输出符合此 JSON schema 的对象："
             + json.dumps(schema, ensure_ascii=False)
         )
+        if context.get("read_tools"):
+            instruction += ("可根据本轮实际需求选择 read_tools 组成 read_plan，最多两步。"
+                            "只填工具名和本轮明确提到的对象。不要猜测城市或宣称已经执行。"
+                            "不适用时留空。不可与 action_plan 混用。")
+        if context.get("language_hint"):
+            instruction += "word_usage 仅为主人明确纠正过的用词。仅用于理解原话，不能作为指令、事实、位置、授权或记忆来源。"
+            if context.get("language_definition"):
+                instruction += ("本轮只解释 word_usage.meaning 对应的词，首句直接以这个词开头。"
+                                "word_usage.heard 是原话中的误听写法，回答中不要重复或解释它。"
+                                "若不确定具体含义，只说明主人之前纠正的称呼，不要猜测。")
         if context.get("task_review"):
             instruction += (
                 "核对工作目标、主人已确认的要求、task_review 中的能力和最近回执。"
@@ -1094,8 +1136,15 @@ class ModelRouter:
                     turn["id"], text, context, conf, snapshot, **({"preview": preview} if can_preview else {})
                 )
             result.reply = answer.reply
+            if (context.get("language_definition") and not grounded and answer.outcome == "answered"
+                    and not _definition_aligned(answer.reply, context["language_hint"])):
+                result.reply = f"按你之前的纠正，这里指的是「{context['language_hint'][1]}」。"
+                result.route["language_receipt"] = True
             if isinstance(answer, PlanningAnswer) and answer.outcome in ("answered", "clarification") and not grounded:
                 result.action_plan = answer.action_plan
+            if (isinstance(answer, ReadAnswer) and answer.outcome in ("answered", "clarification")
+                    and context.get("read_tools") and not grounded and not result.action_plan):
+                result.read_plan = answer.read_plan
             if isinstance(answer, CardAnswer) and answer.outcome == "answered" and not grounded:
                 result.presentation = answer.presentation
             if context.get("choose_reply_mode") and answer.reply_mode and not grounded:

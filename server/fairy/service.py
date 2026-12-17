@@ -48,6 +48,10 @@ def digest(data):
     ).hexdigest()
 
 
+def _uses_language_profile(route):
+    return route.get("provider") == "language" or route.get("language_hint") is True
+
+
 class Service:
     def __init__(self, store):
         self.db = store
@@ -378,6 +382,9 @@ class Service:
                 if d.get("call_only") and not include_calls:
                     continue
                 route = d.get("model_route") or {}
+                if _uses_language_profile(route):
+                    # The owner may already have changed or forgotten this term.
+                    continue
                 if route.get("provider") == "initiative":
                     if turn is recent[0]:
                         latest_contact = True  # A hint only. Revalidate before reading the message.
@@ -528,7 +535,7 @@ class Service:
 
     def start_turn(self, text, key, routing="auto", session_id=None, media_type="text",
                    media_ref=None, asr_text=None, retry_of=None, device_location=None, owner_chat=None,
-                   perception_channel=None, call_only=False, streamed=False):
+                   perception_channel=None, call_only=False, streamed=False, private_language=False):
         with self.db.tx() as s:
             metadata = {"call_only": True} if call_only else {}
             if session_id:
@@ -552,6 +559,10 @@ class Service:
                         fail(403, "master_token_required")
                     self.active_topic(s, cached.get("session_id") or "legacy")
                 return dict(cached, _replayed=True)
+            if private_language:
+                # Keep the original request only in the idempotency digest.
+                text = "管理语言习惯"
+                metadata.pop("asr_text", None)
             if not session_id:
                 session_id = self.default_topic(s)
                 if session_id:
@@ -772,6 +783,10 @@ class Service:
             data.update(reply=text, error=error, finished_at=now())
             if metadata:
                 data["model_route"] = metadata
+                if _uses_language_profile(metadata):
+                    # Prevent idle reflection and proactive contact from
+                    # reintroducing a corrected word as an independent fact.
+                    data["private"] = True
             if not error:
                 if approval_request:
                     if not data.get("owner_chat") or data.get("call_only") or reminder:

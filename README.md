@@ -1,5 +1,7 @@
 # Fairy · fariy-new
 
+[V20 语言与理解](docs/implementation/Fairy-V20-语言与理解.md) 支持按上下文纠正听错的词、跨通话适应说话节奏，并在 iPhone 和 Web 的心智识海中确认、暂停或忘记。
+
 [V19 实时协作与识海](docs/implementation/Fairy-V19-协作与识海.md) 把通话中的观察、确认过的共同经历、待续目标和当前主机连起来。支持按需看、限时陪看、单次查看指定外接镜头、受控桌面协作，以及[视频副本与跨机书目查询](docs/implementation/V19-resources.md)。
 
 [V18 识海觉知](docs/implementation/Fairy-V18-识海觉知.md) 把主人目标、当前能力、环境和任务回执接入心智识海。支持复查定位权限、续办简报，以及在确认城市后组合每日新闻与气温。

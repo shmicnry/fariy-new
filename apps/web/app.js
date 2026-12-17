@@ -166,6 +166,7 @@ async function apiResponse(path, method = 'GET', body, signal) {
     }
     const r = await fetch('/v2/' + path, {
         signal,
+        cache: path === 'cognition/language' ? 'no-store' : 'default',
         method,
         headers,
         body: binary ? body : body ? JSON.stringify(body) : undefined
@@ -1616,7 +1617,7 @@ async function startSession() {
             clearTimeout(eventRefresh);
             eventRefresh = setTimeout(() => {
                 if (location.hash !== '#mind') return;
-                if (document.querySelector('dialog[open]')) showSyncNotice(event, meta);
+                if (document.querySelector('dialog[open], .mind-language:not([hidden])')) showSyncNotice(event, meta);
                 else run(renderPreservingScroll);
             }, 120);
             return;

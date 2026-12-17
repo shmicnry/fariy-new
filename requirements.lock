@@ -5,11 +5,13 @@ certifi==2026.10.23
 click==8.5.1
 et_xmlfile==2.0.0
 fastapi==0.163.1
+geonamescache==3.0.2
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.28.1
 idna==3.20
 iniconfig==2.3.1
+opencc-python-reimplemented==0.1.7
 openpyxl==3.1.5
 opentelemetry-api==1.45.2
 packaging==26.3
@@ -21,6 +23,7 @@ pydantic==2.14.3
 pydantic_core==2.50.4
 Pygments==2.21.0
 pypdf==7.1.0
+pypinyin==0.55.0
 pytest==9.2.0
 SQLAlchemy==2.1.8
 starlette==1.10.0

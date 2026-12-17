@@ -63,7 +63,9 @@ class CityForecasts:
         """Read only a validated public city. Daily extremes cannot answer this question."""
         from .brief_intent import city_name
 
-        city = city_name(city)
+        from .language_terms import public_city
+        # A public municipality can end with a character that also describes an address.
+        city = city_name(city) or (city if isinstance(city, str) and public_city(city) else None)
         if not city:
             return None
         try:

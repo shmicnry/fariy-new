@@ -44,8 +44,11 @@ async function consolePage(cards = []) {
     const window = new EventTarget();
     const location = {hash: '#mac'};
     let deliver;
-    const fetch = async url => Response.json(url === '/auth/session' ? {authenticated: true}
-        : url === '/v2/cards' ? cards : {});
+    const requests = [];
+    const fetch = async (url, options) => {
+        requests.push({url, options});
+        return Response.json(url === '/auth/session' ? {authenticated: true} : url === '/v2/cards' ? cards : {});
+    };
     const context = vm.createContext({
         fetch, AbortController, AbortSignal, Blob, document, window, location, navigator: {},
         setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame() {},
@@ -56,8 +59,15 @@ async function consolePage(cards = []) {
     vm.runInContext(source, context);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(panels.length, 1, element('accessError').textContent);
-    return {element, panels, window, deliver, timers: vm.runInContext('reminderTimers',context)};
+    return {element, panels, window, deliver, requests, timers: vm.runInContext('reminderTimers',context)};
 }
+
+test('private language data bypasses the browser HTTP cache', async () => {
+    const {panels:[ui], requests} = await consolePage();
+    await ui.api('cognition/language');
+    assert.equal(requests.at(-1).url, '/v2/cognition/language');
+    assert.equal(requests.at(-1).options.cache, 'no-store');
+});
 
 test('a due turn, event replay and confirmation yield only one reminder notification', async () => {
     const {element, deliver} = await consolePage();

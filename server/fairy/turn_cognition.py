@@ -66,6 +66,8 @@ def prior_episode(session, service, turn, query, anchors):
                 JOIN records t ON t.id=m.turn_id
                 WHERE m.role='user' AND m.type IN ('text','audio')
                     AND m.session_id<>:topic AND t.scope='owner' AND t.kind='turn' AND t.status='completed'
+                    AND t.payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'language'
+                    AND t.payload::jsonb#>'{model_route,language_hint}' IS DISTINCT FROM 'true'::jsonb
                     AND (t.payload::jsonb->'owner_chat'='true'::jsonb OR (
                         NOT t.payload::jsonb ? 'owner_chat' AND EXISTS (
                             SELECT 1 FROM records c WHERE c.id=t.payload::jsonb->>'history_claim'

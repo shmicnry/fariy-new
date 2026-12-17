@@ -31,13 +31,15 @@ from fastapi import HTTPException, WebSocket
 from pydantic import ValidationError
 
 from . import awareness, chat_capabilities, initiative, live_senses, live_priority
+from . import language_dialogue as language, language_profile, read_tools
+from .understanding import spoken_city as _spoken_city, weather_request as _weather_request
 from .call_intents import call_fact, call_intent, call_phrase
 from .chat_voice import compact_voice
-from .device_location import DeviceLocation, asks_local_weather, location_answer, status_answer, weather_period
+from .device_location import DeviceLocation, asks_local_weather, location_answer, status_answer
 from .service import fail
 from .store import now, view
 from .speech_text import bounded_phrases, split_sentences, spoken_answer
-from .voice import TranscriptionInput
+from .voice import LiveInput
 
 FRAME_BYTES = 640  # 20ms of PCM16LE mono @16kHz
 LOG = logging.getLogger("uvicorn.error")
@@ -45,62 +47,6 @@ CALL_FOLLOWUP_IDLE_SECONDS = 18
 HANGUP_PROBE_INTERVAL = 1.25
 FAREWELL_TIMEOUT = 2.5
 WEATHER_FOLLOWUP_SECONDS = 120
-
-# Confusions observed in Mandarin ASR. Match the entire city slot, never
-# replace a substring in the user's general conversation or a location fix.
-_ORDOS_SPOKEN = re.compile(r"(?:[鄂赫厄俄偶额]尔多斯|二多[斯丝]|二耳朵丝)(?:史|是|时)?")
-_CITY_SCRIPT = str.maketrans("絲額內區", "丝额内区")
-
-
-def _weather_request(phrase):
-    day, count = weather_period(phrase)
-    # A day-specific request keeps the daily range unless it also asks for now.
-    now = re.search("现在|当前|目前|此刻|实时", phrase)
-    temperature = re.search("气温|温度|几度|多少度|摄氏度", phrase)
-    current = (day == "今天" and count == 1 and not re.search("预报|最高|最低|未来|一周", phrase)
-               and bool(now or ("今天" not in phrase and temperature)))
-    return day, count, current
-
-
-def _spoken_city(phrase, pending):
-    """A complete city/weather question or a short answer to this call's clarification."""
-    from .brief_intent import city_name
-    from .chat_search import CITIES, COMMAND
-
-    phrase = phrase.replace(",", "").replace("，", "").translate(_CITY_SCRIPT)
-    question = COMMAND.sub("", phrase, count=1)
-    question = re.sub(r"^(?:请问|告诉我|我想知道)", "", question)
-    when = r"(?:今天|明天|后天|现在|当前|此刻|目前|实时)"
-    city_form = (r"(?:我(?:现在|目前|当前)?(?:在|所在的?城市是|的?位置是|这边是)|是|就在|那就查|城市是)?"
-                 r"(?:内蒙古(?:自治区)?)?([\u4e00-\u9fff]{2,8}?)市?")
-    match = re.fullmatch(
-        rf"(?:{when})?{city_form}的?(?:{when})?的?"
-        rf"(?:天气(?:预报)?|气温|温度|几度|多少度)(?:{when})?"
-        r"(?:怎么样|如何|(?:是|有)?(?:多少(?:摄氏)?度?|几(?:摄氏)?度))?(?:呢|呀|啊|吗)?",
-        question)
-    explicit = bool(match)
-    if match:
-        request = _weather_request(question)
-    elif pending and pending[0] > time.monotonic():
-        match = re.fullmatch(city_form + r"(?:呢|啊|呀)?", phrase)
-        request = pending[1]
-    else:
-        return
-    if match:
-        # Exact ASR variants observed in Mandarin calls. Never fuzzy-match
-        # arbitrary speech, addresses, or a distinct place such as 俄罗斯.
-        name = match[1]
-        if _ORDOS_SPOKEN.fullmatch(name):
-            name = "鄂尔多斯"
-        city = city_name(name)
-        if city in CITIES:
-            return city, request
-        # A plausible but unverified name must not reach a search provider.
-        # Never treat an unrelated reply to a clarification as a new request.
-        if (explicit and city and re.search(r"气温|天气", question)
-                and not re.search(r"不|别|勿|翻译|每天|定时|转发|帮|能否|可以|会查|为什么|怎么", name)):
-            return None, request
-
 
 def _final_asr(result):
     return not (result.get("partial") or result.get("is_partial") or result.get("final", True) is not True
@@ -122,13 +68,15 @@ def valid_camera_jpeg(image):
 
 
 class EnergyVad:
-    """Tiny energy VAD: adaptive noise floor, 40ms onset, 600ms offset."""
+    """Tiny energy VAD: adaptive noise floor, 40ms onset and owner-adjusted offset."""
 
     def __init__(self) -> None:
         self.noise_floor = 120.0
         self.in_speech = False
         self.speech_ms = 0
         self.voiced_ms = 0
+        self.endpoint_ms = 600
+        self.longest_pause_ms = 0
         self.silence_ms = 0
         self._voiced_run = 0
         self._until_quiet = 0
@@ -148,7 +96,7 @@ class EnergyVad:
             threshold = max(250.0, self.noise_floor * 3)
             voiced = rms >= threshold
             if self._until_quiet:
-                self._until_quiet = 600 if voiced else self._until_quiet - 20
+                self._until_quiet = 600 if voiced else max(0, self._until_quiet - 20)
             if not voiced:
                 self.noise_floor = 0.95 * self.noise_floor + 0.05 * rms
             if not self.in_speech:
@@ -156,6 +104,7 @@ class EnergyVad:
                 if self._voiced_run >= 2:
                     self._continued = bool(self._until_quiet)
                     self.in_speech = True
+                    self.longest_pause_ms = 0
                     self.speech_ms = 40
                     self.voiced_ms = 40
                     self.silence_ms = 0
@@ -163,18 +112,22 @@ class EnergyVad:
             else:
                 self.speech_ms += 20
                 if voiced:
+                    self.longest_pause_ms = max(self.longest_pause_ms, self.silence_ms)
                     self.voiced_ms += 20
                     self.silence_ms = 0
                 else:
                     self.silence_ms += 20
-                if self.silence_ms >= 600 or self.speech_ms >= 30000:
+                # Keep a minimum quiet boundary for a short command and preserve
+                # the existing independent truncation rule for long audio.
+                offset = 600 if self.voiced_ms < 500 else self.endpoint_ms
+                if self.silence_ms >= offset or self.speech_ms >= 30000:
                     kind = "speech_end" if self.voiced_ms >= 250 else "speech_discarded"
                     events.append({"event": kind, "duration_ms": self.speech_ms, "voiced_ms": self.voiced_ms})
                     # The ASR budget can split one utterance in two. Neither side
                     # is an independently spoken desktop instruction.
-                    if self.silence_ms < 600:
-                        self._until_quiet = 600 - self.silence_ms
-                    if self._continued or self._until_quiet:
+                    if self.speech_ms >= 30000:
+                        self._until_quiet = max(0, max(600, offset) - self.silence_ms)
+                    if self._continued or self._until_quiet or self.speech_ms >= 30000:
                         events[-1]["truncated"] = True
                     self.in_speech = False
                     self.speech_ms = 0
@@ -230,6 +183,9 @@ class DuplexSession:
         self.location_status = location_status
         self.last_location = None
         self.weather_pending = None
+        self.clarification = None
+        self.rhythm_loaded = False
+        self.previous_phrase = None
         self.location_request = None
         self.call_followup_task: asyncio.Task | None = None
         self.heard_call_followup: str | None = None
@@ -264,6 +220,9 @@ class DuplexSession:
             await self.send({"type": "error", "detail": "audio_chunk_too_large"})
             return
         if self.call_only and pcm:
+            if not self.rhythm_loaded and self.turn_options.get("owner_chat") is True:
+                self.rhythm_loaded = True
+                await self._refresh_rhythm()
             self.last_call_audio = time.monotonic()
         # A single transport packet may contain the end of one request and
         # part of the next. Preserve the same 20 ms boundaries as the VAD.
@@ -274,6 +233,14 @@ class DuplexSession:
             if self.closed or self.ending:
                 return
             await self._handle_frame(pcm[offset:offset + FRAME_BYTES])
+
+    async def _refresh_rhythm(self):
+        try:
+            profile = await asyncio.to_thread(language.read, self.runtime.db)
+            if not self.vad.in_speech:
+                self.vad.endpoint_ms = profile["endpoint_ms"]
+        except Exception:
+            self.vad.endpoint_ms = 600
 
     async def _handle_frame(self, pcm: bytes) -> None:
         events = self.vad.push(pcm)
@@ -335,10 +302,11 @@ class DuplexSession:
             return
         if self.turn_task and not self.turn_task.done():
             self.turn_task.cancel()
-        self.turn_task = asyncio.create_task(self._process(audio, dict(event, generation=self.utterance_generation)))
+        self.turn_task = asyncio.create_task(self._process(audio, dict(event, generation=self.utterance_generation,
+                                                                    pause_ms=self.vad.longest_pause_ms)))
 
     async def _transcribe(self, audio):
-        body = TranscriptionInput(audio_base64=base64.b64encode(wav_wrap(audio)).decode(),
+        body = LiveInput(audio_base64=base64.b64encode(wav_wrap(audio)).decode(),
                                   media_type="audio/wav", language="zh")
         return await asyncio.to_thread(self.runtime.voice.transcribe, body)
 
@@ -384,8 +352,8 @@ class DuplexSession:
                          and not event.get("truncated") and _local_asr(result))
         if self.call_only:
             intent = call_intent(text)
-            if not local_command and (intent or _spoken_city(call_phrase(text), self.weather_pending)):
-                self.weather_pending = None
+            if not local_command and self.turn_options.get("owner_chat"):
+                self.weather_pending = self.clarification = self.previous_phrase = None
                 await self._set_state("idle")
                 return
             if intent == "hang_up":
@@ -394,9 +362,30 @@ class DuplexSession:
         if local_command:
             if await self._desktop_intervention(audio, event, text, started):
                 return
+        if self.call_only and local_command and event.get("voiced_ms") and hasattr(self.runtime.db, "sessions"):
+            syllables = len(re.findall(r"[一-鿿]|[A-Za-z]+|[0-9]", text))
+            try:
+                await asyncio.to_thread(language_profile.observe, self.runtime.db, syllables,
+                                        event["voiced_ms"], event.get("pause_ms") or None)
+                await self._refresh_rhythm()
+            except Exception:
+                LOG.warning("Speech rhythm observation unavailable")
+        if self.closed or self.ending:
+            return
         if not self.call_only:
             await self.send({"type": "transcript", "text": text})
-        self._start_turn(text, channel="audio", generation=event.get("generation"))
+        alternate = None
+        if (self.call_only and local_command and not intent and hasattr(self.runtime.voice, "alternative")
+                and len(audio) <= 12 * 32000
+                and (retry := await asyncio.to_thread(language.listen_again, self.runtime.db, text,
+                                                      self.weather_pending, self.previous_phrase)) is not None):
+            try:
+                async with asyncio.timeout(1.6):
+                    alternate = await asyncio.to_thread(self.runtime.voice.alternative, wav_wrap(audio), **retry)
+            except (HTTPException, TimeoutError, OSError):
+                pass
+        if not self.closed and not self.ending:
+            self._start_turn(text, channel="audio", generation=event.get("generation"), alternate=alternate)
 
     async def _desktop_intervention(self, audio, event, text, started):
         """Only server-side final ASR enters here, before the camera and model gate."""
@@ -431,23 +420,15 @@ class DuplexSession:
         await self._deliver_reply(result, started, 0.0)
         return True
 
-    def _start_turn(self, text: str, channel: str = "text", generation=None) -> None:
+    def _start_turn(self, text: str, channel: str = "text", generation=None, alternate=None) -> None:
         current = asyncio.current_task()
         if self.turn_task and self.turn_task is not current and not self.turn_task.done():
             self.turn_task.cancel()
         generation = self.scene.generation if generation is None else generation
-        self.turn_task = asyncio.create_task(self._turn_body(text, channel, generation))
+        self.turn_task = asyncio.create_task(self._turn_body(text, channel, generation, alternate))
 
-    async def _turn_body(self, text: str, channel: str, generation=None) -> None:
+    async def _turn_body(self, text: str, channel: str, generation=None, alternate=None) -> None:
         intent = call_intent(text) if self.call_only else None
-        city_request = None
-        if self.call_only and self.turn_options.get("owner_chat") and channel == "audio":
-            if not intent:
-                city_request = _spoken_city(call_phrase(text), self.weather_pending)
-                if city_request:
-                    intent = "city_weather"
-            if intent != "location_status":
-                self.weather_pending = None
         if intent == "hang_up":
             await self._hang_up()
             return
@@ -455,6 +436,26 @@ class DuplexSession:
         started = time.monotonic()
         try:
             options = dict(self.turn_options, perception_channel=channel)
+            reading = language.Reading()
+            if self.call_only and self.turn_options.get("owner_chat") and channel == "audio":
+                if not intent:
+                    reading = await asyncio.to_thread(language.interpret, self.runtime.db, text,
+                                                      self.weather_pending, self.clarification, alternate,
+                                                      self.previous_phrase)
+                    if reading.city:
+                        intent = "city_weather"
+                    elif reading.reply:
+                        intent = "language"
+                    elif reading.hint:
+                        options["language_hint"] = reading.hint
+                # The raw preceding phrase stays only in this call, for explicit corrections.
+                self.previous_phrase = ((time.monotonic()+45, call_phrase(text))
+                                        if not intent and len(text) <= 96 else None)
+                if intent != "location_status":
+                    self.weather_pending = None
+                    self.clarification = reading.clarify
+            if self.closed or self.ending:
+                return
             followup_id = self.heard_call_followup
             if followup_id:
                 options["call_followup_id"] = followup_id
@@ -476,8 +477,10 @@ class DuplexSession:
             if intent is None and changed and not inquiry:
                 await self._deliver_reply({"id": "call-"+uuid4().hex, "reply":"镜头状态已改变，请再问一次。"}, started, 0)
                 return
-            voice_only = (self.call_only and self.scene.mode == "natural"
-                          and live_senses.conversational(call_phrase(text)))
+            voice_only = self.call_only and (
+                language.terms.term_question(call_phrase(text))
+                or (self.scene.mode == "natural" and live_senses.conversational(call_phrase(text)))
+            )
             if self.camera_enabled and intent is None and not inquiry and not voice_only:
                 if self.scene.generation:
                     await self.scene.turn(text)
@@ -505,16 +508,15 @@ class DuplexSession:
                         self.frame_request = None
             queue_seconds = 0.0
             if intent:
-                if city_request:
-                    city, (day, count, current) = city_request
+                if reading.reply:
+                    reply = reading.reply
+                elif reading.city:
+                    city, (day, count, current) = reading.city
                     if city is None:
-                        self.weather_pending = (time.monotonic() + WEATHER_FOLLOWUP_SECONDS, city_request[1])
-                        reply = "我能查天气，刚才没听清城市名。请单独说一下城市名。"
-                    elif current:
-                        reply = await self.runtime.forecasts.current_temperature(city) or f"暂时没查到{city}的最新气温。"
+                        self.weather_pending = (time.monotonic() + WEATHER_FOLLOWUP_SECONDS, reading.city[1])
+                        reply = language.clarification_prompt(reading.clarify)
                     else:
-                        answer = await self.runtime.forecasts.reply(city, day, count)
-                        reply = answer.partition("[预报来源")[0].strip() if answer else f"暂时没查到{city}的预报。"
+                        reply = await read_tools.observe(self.runtime.forecasts, city, (day, count, current))
                 elif intent in ("phone_position", "location_status", "local_weather"):
                     reply = await self._phone_position(text)
                 else:
@@ -863,7 +865,7 @@ class DuplexSession:
 
     def close(self) -> None:
         self.closed = True
-        self.weather_pending = None
+        self.weather_pending = self.clarification = self.previous_phrase = None
         self.scene.close()
         live_priority.stop(self)
         if self.hangup_probe and self.hangup_probe is not asyncio.current_task() and not self.hangup_probe.done():

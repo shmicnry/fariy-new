@@ -48,12 +48,13 @@ from .card_intent import personal_todo
 from .card_feedback import feedback
 from .chat_reminders import finish_chat_reminder, reminder_input, unparsed_wake_request
 from . import chat_voice
+from .call_intents import call_phrase
 from .link_fetch import fetch_text, validate_url
 from .mac_bridge import MacBridge
 from .skills import SkillGrantInput, SkillInvokeInput, SkillService
 from .autonomy import AutonomyService
 from .evolution import EvolutionService, ExperimentInput
-from . import action_check, growth, growth_chat, growth_api
+from . import action_check, growth, growth_chat, growth_api, language_dialogue, read_tools
 from .worker import read_status
 from .maintenance import health_status as backup_health_status
 from . import resource_tools, live_senses, embodiment, awareness, capability_center, chat_capabilities, chat_search, initiative, storage_layout, web_search
@@ -72,6 +73,30 @@ from fastapi.responses import JSONResponse, Response
 # Interactive generation uses lexical recall when the optional embedding model is cold.
 CHAT_RECALL_TIMEOUT = 2.0
 EXPLICIT_RECALL_TIMEOUT = 8.0
+
+
+def _language_context(text, hint, entries):
+    """Only an exact, ordinary alias in a standalone definition can name the answer."""
+    from . import language_profile
+
+    terms = language_dialogue.terms
+    heard, correct = hint
+    phrase = terms.normalize(call_phrase(text))
+    # subject() can also extract a quoted title from a longer instruction.
+    if (not phrase.endswith(("是什么意思", "的含义", "是什么")) or not phrase.isalpha()
+            or terms.subject(phrase) != heard):
+        return {"language_hint": hint}
+    # Confirming a private name is not an invitation to volunteer it in a definition.
+    domain = terms.domain_for(phrase)
+    if (language_profile._needs_review(heard, correct, domain) or terms.CONTROL.search(phrase)
+            or terms.CONTROL.search(terms.normalize(correct)) or initiative.SENSITIVE.search(phrase)):
+        return {}
+    confirmed = domain == "general" and any(
+        entry["domain"] == "general" and entry["status"] == "active" and entry["confirmations"] > 0
+        and terms.normalize(entry["heard"]) == heard and entry["correct"] == correct
+        for entry in entries
+    )
+    return {"language_hint": hint, "language_definition": confirmed}
 
 
 class Strict(BaseModel):
@@ -521,19 +546,34 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         ready = worker_summary(app.state.worker_state_dir)["status"] == "running"
         return capability_center.snapshot(db, actions, worker_ready=ready)
 
-    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, perception_channel=None, call_followup_id=None, **metadata):
+    async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, perception_channel=None, call_followup_id=None, language_hint=None, **metadata):
         location_body = device_location.model_dump(mode="json", exclude_none=True) if device_location else None
         if camera_image is not None:
             perception_channel = "camera"
         elif device_location is not None:
             perception_channel = "location"
+        instruction = None
+        if (owner_chat and not metadata.get("call_only") and not device_location and not camera_image
+                and metadata.get("media_type", "text") in ("text", "audio") and not metadata.get("media_ref")):
+            instruction = await asyncio.to_thread(language_dialogue.instruction, text)
         r = service.start_turn(text, key, routing, device_location=location_body, owner_chat=owner_chat,
+                               private_language=instruction is not None,
                                perception_channel=perception_channel, streamed=preview is not None, **metadata)
         if r.pop("_replayed", False) or r["status"] != "pending":
             with db.sessions() as s:
                 return view(service.get(s, r["id"]))
         if r.get("session_id"):
             metadata["session_id"] = r["session_id"]
+        if instruction is not None:
+            def finish_language():
+                try:
+                    reply = language_dialogue.manage(db, instruction)
+                except Exception:
+                    reply = "暂时无法核实这条纠正，请在识海里查看。"
+                return service.finish_turn(r["id"], text=reply, metadata={"provider": "language", "cloud_used": False})
+
+            # A disconnected stream cannot abandon a pending turn after the preference is saved.
+            return await asyncio.shield(asyncio.to_thread(finish_language))
         call_followup = None
         if call_followup_id and owner_chat and metadata.get("call_only"):
             call_followup = initiative.call_followup_context(db, call_followup_id, metadata.get("session_id") or "legacy")
@@ -602,7 +642,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 r, question or text, routing, preview, owner_chat, timezone_name, metadata,
                 live_audio=owner_chat and metadata.get("call_only", False) and perception_channel == "audio",
                 in_duplex=perception_channel is not None,
-                call_followup=call_followup,
+                call_followup=call_followup, language_hint=language_hint,
             )
         route = finished.get("model_route") or {}
         if route.get("provider") in ("home", "cards", "reminders"):
@@ -630,7 +670,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         return updated
 
     async def reply_to_turn(r, text, routing, preview, owner_chat, timezone_name, metadata, *, live_audio=False,
-                            call_followup=None, in_duplex=False):
+                            call_followup=None, in_duplex=False, language_hint=None):
         snapshot = {}
         attachment_route = {}
         tone = None
@@ -796,6 +836,22 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                         focus="核对余额的时效",
                     )
                 if not metadata.get("media_ref") and media_type == "text":
+                    if (owner_chat and not metadata.get("call_only") and read_tools.eligible(text)
+                            and read_tools.offers(text) and not chat_search.PRIVATE.search(text)):
+                        place = await asyncio.to_thread(language_dialogue.typed_place, db, text)
+                        if place:
+                            name, period, learned = place
+                            day, count, current = period
+                            if current or learned or name not in chat_search.CITIES:
+                                if current:
+                                    reply = await read_tools.observe(forecasts, name, period)
+                                    route = {"provider": "open-meteo", "weather_day": day,
+                                             "weather_city": name, "forecast_days": count}
+                                else:
+                                    reply, route = await chat_search.weather_reply(name, day, forecasts, router, count)
+                                if learned:
+                                    route["language_hint"] = True
+                                return service.finish_turn(r["id"], text=reply, metadata=route)
                     found = await chat_search.chat_reply(text, metadata.get("session_id"), r["id"], db, router, forecasts)
                     if found is not None:
                         reply, route = found
@@ -829,7 +885,20 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             capabilities = chat_actions(True) if owner_chat and conversational and attachment is None else {}
             if capabilities:
                 context["ability_facts"] = capability_center.compact(capabilities)
-                if not metadata.get("call_only") and (lessons := growth.verified_lessons(db)):
+                if not metadata.get("call_only") or language_hint:
+                    # A queued call may outlive a pause or a forget request.
+                    profile = await asyncio.to_thread(language_dialogue.read, db)
+                    entries = language_dialogue.active(profile)
+                    current_hint = language_dialogue.terms.hint(text, entries)
+                    language_hint = current_hint if not language_hint or current_hint == language_hint else None
+                if language_hint:
+                    routing = "local_only"
+                    context.update(_language_context(text, language_hint, entries))
+                    language_hint = context.get("language_hint")
+                    if context.get("language_definition"):
+                        # Wait for the consistency check before displaying any part of this answer.
+                        preview = None
+                if lessons := growth.verified_lessons(db):
                     context["verified_lessons"] = lessons
             if attachment is None:
                 actions = dict(capabilities or chat_actions(owner_chat)) if chat_capabilities.describes_tools(text) else {}
@@ -867,17 +936,32 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     context["choose_card"] = True
                     context["choose_plan"] = not verified and not metadata.get("media_ref")
             review = None
-            if capabilities and not requested and not verified and not metadata.get("call_only"):
-                review = awareness.prepare_review(service, r, text, context, snapshot, capabilities, decision)
+            if capabilities and not requested and not verified:
+                review = awareness.prepare_review(service, r, text, context, snapshot, capabilities, decision,
+                                                  live=bool(metadata.get("call_only")))
                 if review:
                     preview = None
                     # Neither a challenge nor research is a new execution instruction.
                     if review in ("recheck", "research"):
                         context["choose_plan"] = False
+            if (capabilities and not language_hint and not requested and not verified
+                    and not review and read_tools.eligible(text)):
+                context["read_tools"] = read_tools.catalog(capabilities)
+                if read_tools.offers(text):
+                    preview = None
+            if language_hint:
+                context["choose_plan"] = context["choose_card"] = False
             # Do not stream a tentative promise before checking a scheduling receipt.
             if owner_chat and conversational and (growth_chat.needs_receipt(text) or action_check.needs_check(text)):
                 preview = None
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
+            if (context.get("read_tools") and result.route.get("provider") == "ollama"
+                    and not result.route.get("cloud_used") and not result.error and getattr(result, "read_plan", None)):
+                verified_reply = await read_tools.execute(text, result.read_plan, capabilities, forecasts)
+                if verified_reply:
+                    return service.finish_turn(r["id"], text=verified_reply, snapshot=snapshot, cognition=decision,
+                                               metadata={"provider":"verified_tools","cloud_used":False,
+                                                         "tools":[step.tool for step in result.read_plan]})
             if review:
                 result.route["review_level"] = review
             if (context.get("choose_plan") and result.route.get("provider") == "ollama"
@@ -898,6 +982,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         except Exception:
             # No provider text or credentials in errors. Dispatch reservations remain durable.
             return service.finish_turn(r["id"], error="model_failed", snapshot=snapshot)
+        if language_hint:
+            result.route["language_hint"] = True
         if tone and result.reply and result.route.get("provider") == "ollama" and not result.route.get("cloud_used"):
             result.route["conversation_tone"] = tone
         if includes_contact:
@@ -909,7 +995,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             snapshot=snapshot,
             metadata={**result.route, **attachment_route},
             capabilities=capabilities,
-            proposals=result.proposals,
+            proposals=[] if language_hint else result.proposals,
             presentation=getattr(result, "presentation", None),
             cognition=decision,
             focus=focus,
@@ -1025,6 +1111,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 embodiment.require_active(s)
 
     api = FastAPI(dependencies=[Depends(auth), Depends(host_check)])
+    from . import language_profile
+    language_profile.register(api, db, file_owner)
     embodiment.register(api, file_owner, service)
     live_senses.register(api, file_owner, db, duplex, auth, web_login.authenticated)
 

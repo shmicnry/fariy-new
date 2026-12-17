@@ -1,6 +1,7 @@
 import {capabilityNote, mountMindAtlas, mindTopology} from './mind-atlas.js';
 import {renderAwareness, renderBody} from './mind-awareness.js';
 import {renderResources} from './mind-resources.js';
+import {languageSection} from './mind-language.js';
 import {sectionNav, linkMindRecord} from './workspace.js';
 
 const short = (value, length = 52) => {
@@ -426,6 +427,8 @@ export async function renderCognitionGraph(ui) {
             if (snapshot.embodiment.state === '运行中') renderResources(ui, panel);
         }
         sections.push(['认知与经验', panel]);
+        const language = languageSection(ui, snapshot);
+        if (language) sections.push(language);
     }
     const showMindView = sectionNav(ui, 'mind', sections);
     const atlas = mountMindAtlas(atlasRoot, snapshot, {
