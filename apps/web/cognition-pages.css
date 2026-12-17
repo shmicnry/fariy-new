@@ -277,6 +277,9 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
 .awareness-focus small { color:var(--accent); font-weight:600; }
 .awareness-focus h3 { margin:2px 0; font-size:clamp(17px,1.6vw,21px); }
 .awareness-focus p + p { margin-top:6px; }
+.mind-judgment { display:grid; gap:7px; margin-block:14px; overflow-wrap:anywhere; }
+.mind-judgment > * { margin:0; justify-self:start; max-width:100%; white-space:normal; text-align:start; }
+.mind-judgment .mind-state { border-radius:8px; padding:5px 9px; }
 .awareness-tasks li { position:relative; padding:10px 0 0 22px; }
 .awareness-tasks li::before {
     content:""; position:absolute; width:8px; height:8px; inset:18px auto auto 3px;
@@ -298,6 +301,8 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
 .awareness-facts .nav-icon { color:var(--accent); }
 .awareness-facts ul { padding-inline-start:25px; }
 .awareness-facts li + li { margin-top:6px; }
+.awareness-facts .mind-body-row { overflow-wrap:anywhere; }
+.awareness-facts .mind-body-row button { margin-inline-start:auto; }
 .awareness-facts ul + h2 { margin-top:20px; padding-top:20px; border-top:1px solid var(--line); }
 .awareness-capabilities { grid-column:1/-1; }
 .awareness-capabilities > p { margin:6px 0 12px; font-size:13px; }
@@ -336,6 +341,18 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
 .mind-resources :is(.resource-install,.awareness-heading) { border-block-start:1px solid var(--line); padding-block-start:12px; }
 .mind-resources :is(h3,.button-row,.field) { margin:0; }
 .mind-resources h3 { font-size:16px; }
+.mind-resources select { width:auto; max-width:100%; }
+.mind-resources .file-entry { border-top:1px solid var(--line); padding-block:5px; }
+.mind-resources .file-entry summary {
+    display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 12px; min-height:44px; font-size:15px;
+}
+.mind-resources .file-entry summary::after {
+    content:""; grid-column:2; grid-row:1/3; width:7px; height:7px; margin-right:3px;
+    border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(-45deg);
+}
+.mind-resources .file-entry[open] summary::after { transform:rotate(45deg); }
+.mind-resources .file-entry small { display:block; margin-block:3px; color:var(--ink-secondary); font-size:13px; font-weight:400; }
+.mind-resources .file-entry p { margin-block:5px; }
 .mind-resources code { display:block; overflow-wrap:anywhere; padding:6px 9px; background:var(--surface-muted); font-size:13px; white-space:pre-wrap; }
 .mind-resources :is(small,li) { color:var(--muted); }
 .mind-resources li + li { margin-top:6px; }

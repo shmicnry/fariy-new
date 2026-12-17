@@ -29,21 +29,20 @@ from fairy.mac_file_shares import walk
 from fairy.maintenance import backup_database, file_sha256, native_url
 from fairy.store import Record, Store, now, view
 from psycopg import sql
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from scripts import fairy_local as local
 
 MANIFEST = "校验清单.json"
 DUMP = "数据库.dump"
-ASSETS = ("identity", "files", "transfers", "skills", "models")
-SHELVES = (*MEDIA, *CATEGORIES)
+ASSETS = ("identity", "files", "transfers", "skills", "models", "workspace")
+SHELVES = (*MEDIA, *CATEGORIES, "evolution")
 LEGACY_ROOTS = frozenset((*ASSETS, *SHELVES))
 V12_ROOTS = frozenset({
     "storage", "identity", "transfers", "models", "workspace", "memory", "resources",
     *layout.VIEWS.values(),
 })
 LEGACY_ONLY = (LEGACY_ROOTS - V12_ROOTS) | {"fairy", "fairy-data-v1"}
-WORKSPACE_SECRETS = {"credentials", "web-password.json", "api-token"}
 VIEW_FOLDERS = (*layout.VIEWS.values(), "memory", *(f"knowledge/{s}" for s in layout.SPACES))
 MAX_MANIFEST = 32 * 1024 * 1024
 WITHDRAWALS = {
@@ -53,6 +52,7 @@ WITHDRAWALS = {
     "tasks": ("home_task", "cancelled"),
     "study": ("home_study", "revoked"),
     "life_goals": ("home_life_goal", "cancelled"),
+    "cancelled_cards": ("card", "cancelled"),
 }
 
 
@@ -77,7 +77,7 @@ def _private(parent, name):
     return (
         name.startswith(".")
         or (parent == Path("models") and name.casefold() == "mlx-env")
-        or (parent.parts[0] == "workspace" and name.casefold() in WORKSPACE_SECRETS)
+        or (parent.parts[0] in ("workspace", "evolution") and name.casefold() in layout.WORKSPACE_SECRETS)
     )
 
 
@@ -96,7 +96,7 @@ def _validate_entry(relative, mode, version):
             raise ValueError("invalid_resource_folder")
 
 
-def _transfer(source, target=None, *, version, exporting=False):
+def _transfer(source, target=None, *, version, exporting=False, stamps=None):
     """Only use names listed by the filesystem, never paths supplied by a manifest."""
     files = {}
     roots = V12_ROOTS if version == 2 else LEGACY_ROOTS
@@ -111,7 +111,7 @@ def _transfer(source, target=None, *, version, exporting=False):
         if stat.S_ISLNK(item.st_mode):
             raise ValueError("unsafe_package_link")
         _validate_entry(relative, item.st_mode, version)
-        if version == 2:
+        if version == 2 or relative.parts[0] in ("workspace", "evolution"):
             key = unicodedata.normalize("NFD", relative.as_posix()).casefold()
             if canonical.setdefault(key, str(relative)) != str(relative):
                 raise ValueError("portable_path_collision")
@@ -133,6 +133,10 @@ def _transfer(source, target=None, *, version, exporting=False):
                         raise ValueError("private_package_entry")
                     visit(child, entry, relative / entry)
             return
+        if stamps is not None:
+            stamps[str(relative)] = (item.st_dev, item.st_ino, item.st_ctime_ns, item.st_mtime_ns, item.st_size)
+            if target is None:
+                return  # Recheck the live inventory without rereading large media and models.
         with _file(directory, name) as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
             if target:
@@ -200,8 +204,12 @@ def export_home(root, url, package):
     with tempfile.TemporaryDirectory(prefix=".fairy-export-", dir=package.parent) as temporary:
         stage = Path(temporary) / "fairy"
         stage.mkdir(mode=0o700)
-        files = _transfer(root, stage, version=version, exporting=True)
+        before, after = {}, {}
+        files = _transfer(root, stage, version=version, exporting=True, stamps=before)
         counts, files[DUMP] = _backup(url, stage / DUMP)
+        _transfer(root, version=version, exporting=True, stamps=after)
+        if before != after:
+            raise ValueError("source_changed_during_export")
         manifest = json.dumps(
             {"format": version, "counts": counts, "files": files},
             ensure_ascii=False,
@@ -254,7 +262,7 @@ def export_revocations(url, path):
                 (kind, status),
             )
             groups[field] = [str(UUID(rid)) for (rid,) in rows]
-    data = json.dumps({"format": "fairy-revocations-v3", **groups}).encode()
+    data = json.dumps({"format": "fairy-revocations-v4", **groups}).encode()
     if len(data) > MAX_MANIFEST:
         raise ValueError("manifest_too_large")
     with tempfile.TemporaryDirectory(prefix=".fairy-revocations-", dir=path.parent) as tmp:
@@ -283,6 +291,8 @@ def _revocations(path, expected):
     elif version == "fairy-revocations-v2":
         fields = {"ids", "grants", "recipes", "tasks"}
     elif version == "fairy-revocations-v3":
+        fields = set(WITHDRAWALS) - {"cancelled_cards"}
+    elif version == "fairy-revocations-v4":
         fields = set(WITHDRAWALS)
     else:
         raise ValueError("invalid_revocations")
@@ -300,12 +310,10 @@ def _revocations(path, expected):
     return record
 
 
-def _fence_tasks(db, session):
-    from fairy.growth import fence_restore
-    from fairy.home_consent import fence
+def _fence_tasks(db, session, groups=None):
+    from fairy.handover import reset_permissions
+    from fairy.home_study import stop_direction
 
-    fence_restore(db, session)
-    fence(db, session)
     # Existing stop logic consults saved receipts. An in-flight desktop command
     # without a confirmed outcome must stay unknown, never become retryable.
     running = select(Record).where(
@@ -315,11 +323,7 @@ def _fence_tasks(db, session):
         # stop_tasks advances the revision for every running task, including
         # those recovered as unknown or already completed.
         row.payload = json.dumps({**json.loads(row.payload), "approved": False})
-    home_tasks.stop_tasks(db, session)
-    # Never carry a collection reservation or a live goal into another installation.
-    # The restored copy contains no activity after the last exported snapshot.
-    from fairy.home_study import stop_direction
-
+    # Close time windows and collection reservations before resetting the machine.
     active = select(Record).where(
         Record.scope == "owner", Record.status == "active",
         Record.kind.in_(("home_study", "home_life_goal")),
@@ -333,6 +337,27 @@ def _fence_tasks(db, session):
             if windows and windows[-1][1] is None:
                 windows[-1][1] = closed_at
             _change(row, "paused", windows=windows)
+
+    reset_permissions(db, session)
+    # Portable snapshots do not carry a trusted current ledger for these records.
+    # Isolate the restored copy only. Leave the original archive intact for review.
+    from fairy.initiative import DATA
+
+    paused = {"memory", "memory_proposal", "world_claim", "approval", "continuity_goal"}
+    if not groups or "grants" not in groups:
+        paused.add("home_grant")
+    session.execute(update(Record).where(
+        Record.scope == "owner", Record.status.in_(("active", "queued", "pending")),
+        Record.kind.in_(paused | {"initiative_delivery"}) |
+        ((Record.kind == "card") & DATA["remind_at"].astext.is_not(None)),
+    ).values(status="paused", revision=Record.revision + 1).execution_options(synchronize_session="fetch"))
+    session.execute(update(Record).where(
+        Record.scope.in_(("language_private", "method_private")),
+    ).values(scope="restore_quarantine", status="paused", revision=Record.revision + 1))
+    # An absent profile defaults to learning. Do not silently enroll a restored owner.
+    db.add(session, "language_private", "profile", dict(enabled=False, revision=1, corrections=[]))
+    # Push registrations use deterministic device IDs. Never reuse an old token on a new host.
+    session.execute(Record.__table__.delete().where(Record.scope == "push_private", Record.kind == "installation"))
 
 
 def _apply_withdrawals(db, session, groups):
@@ -350,6 +375,8 @@ def _apply_withdrawals(db, session, groups):
                 if kind == "home_task":
                     if row.status not in home_tasks.TERMINAL:
                         home_tasks._transition(db, session, row, "cancel", status, approved=False)
+                elif kind == "card" and row.status in ("active", "paused"):
+                    _change(row, status)
                 elif kind == "home_study" and row.status == "active":
                     from fairy.home_study import stop_direction
 
@@ -378,7 +405,7 @@ def _replay(stage, pg, socket, groups):
             with db.tx() as session:
                 from fairy.handover import isolate
                 isolate(db, session)
-                _fence_tasks(db, session)
+                _fence_tasks(db, session, groups)
                 _apply_withdrawals(db, session, groups)
             FairyHome().sync(db)
         finally:
@@ -424,7 +451,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     rev = commands.add_parser(
-        "export-revocations", help="导出已撤回的资料、共享、技能、研读方向以及已取消的任务和生活目标编号"
+        "export-revocations", help="导出已撤回的资料、共享、技能、研读方向以及已取消的任务、卡片和生活目标编号"
     )
     rev.add_argument("file", type=Path, help="新的 JSON 文件，存放在备份目录之外")
     for action in ("export", "verify", "restore"):
@@ -460,7 +487,7 @@ def main():
             revocations=args.revocations,
             revocations_sha256=args.revocations_sha256,
         )
-        print(f"已恢复到 {target}，未切换本机服务。未完成任务不会自动续办，桌面和网页任务需重新批准。")
+        print(f"已恢复到 {target}，未切换本机服务。已暂停自动提醒、记忆和未完成任务。设备与工具需重新授权。")
     elif args.command == "export-revocations":
         url = os.getenv("FAIRY_DATABASE_URL")
         if not url:

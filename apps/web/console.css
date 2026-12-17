@@ -355,7 +355,6 @@ main > header .header-actions { flex: 0 0 auto; }
 .cognition-layer { min-height: calc(116px * var(--graph-zoom, 1)); }
 .world-graph { display: grid; grid-template-columns: minmax(94px,.42fr) minmax(0,1fr); align-items: center; }
 .world-anchor {
-    position: relative;
     display: grid;
     justify-items: center;
     gap: 4px;
@@ -367,10 +366,10 @@ main > header .header-actions { flex: 0 0 auto; }
     color: var(--accent);
     text-align: center;
 }
-.world-anchor::after { position: absolute; top: 50%; right: -14px; width: 13px; border-top: 1px solid var(--line-strong); content: ''; }
+.world-branches::before { position: absolute; top: 50%; left: -14px; width: 13px; border-top: 1px solid var(--line-strong); content: ''; }
 .world-anchor > span { font-size: 12px; }
 .world-anchor > strong { font-size: 18px; overflow-wrap: anywhere; }
-.world-branches { min-width: 0; border-left: 1px solid var(--line-strong); }
+.world-branches { position: relative; min-width: 0; border-left: 1px solid var(--line-strong); }
 .world-branches .world-relation { position: relative; padding-left: 13px; border-top: 0; }
 .world-branches .world-relation::before { position: absolute; top: 50%; left: 0; width: 13px; border-top: 1px solid var(--line-strong); content: ''; }
 @media (max-width: 490px) {
@@ -380,7 +379,6 @@ main > header .header-actions { flex: 0 0 auto; }
     .world-anchor > strong { font-size: 15px; }
 }
 
-.composer-routing > summary { min-height: 32px; }
 .speech-status { margin: 4px 0 7px; color: var(--ink-secondary); font-size: 13px; }
 .speech-status[hidden] { display: none; }
 .activity-filters { margin-bottom: 8px; }
@@ -703,7 +701,7 @@ main > .workspace-header {
 .workspace-header .page-symbol { display: grid; width: 36px; height: 36px; flex: none; border-radius: 11px; }
 .workspace-header .page-symbol .nav-icon { width: 21px; height: 21px; }
 .workspace-header .page-heading h1 { flex: 1; }
-.workspace-header .page-heading :is(#status,.demo-status) { flex: none; margin: 0; }
+.workspace-header .page-heading #status { flex: none; margin: 0; }
 .workspace-header .page-heading #status {
     padding: 4px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 2em;
 }
@@ -730,7 +728,7 @@ body.connected:not(.offline) .workspace-header #status { color: var(--accent); }
     .workspace-header #finderShortcut { display: none; }
     .workspace-header .page-heading { padding-top: 12px; gap: 8px; }
     .workspace-header .page-heading h1 { font-size: 21px; }
-    .workspace-header .page-heading :is(#status,.demo-status) { font-size: 12px; }
+    .workspace-header .page-heading #status { font-size: 12px; }
     .workspace-path { font-size: 12px; gap: 4px; }
     .finder-group .finder-result { min-height: 44px; }
 }

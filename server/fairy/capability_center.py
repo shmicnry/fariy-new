@@ -38,6 +38,7 @@ class Snapshot(dict):
     def __init__(self, actions, status: dict[str, Status]):
         super().__init__(actions)
         self.status = status
+        self.local = {}
 
 
 def news_block(s, data, *, contact_enabled=None):
@@ -143,6 +144,8 @@ def snapshot(db, actions, *, worker_ready: bool) -> Snapshot:
 def answer(snapshot: Snapshot, feature: str) -> str:
     # Growth and voice services rely on key presence to mean "configured".
     # Keep missing keys absent while explaining the reason in direct replies.
+    if feature in getattr(snapshot, "local", {}):
+        return snapshot.get(feature, snapshot.local[feature][1])
     return snapshot.get(feature) or _UNAVAILABLE.get(feature, "我还没法确认这项能力的当前状态。")
 
 
@@ -190,4 +193,7 @@ def directory(snapshot):
             state = "可用"
         rows.append(dict(key=key, label=label, state=state, detail=status.detail if status else answer(snapshot, key),
                          related=[_LABELS[dep] for dep in _RELATED.get(key, ())]))
+    for key, (label, detail) in getattr(snapshot, "local", {}).items():
+        rows.append(dict(key=key, label=label, state="可用" if key in snapshot else "暂不可用",
+                         detail=detail, related=[]))
     return rows

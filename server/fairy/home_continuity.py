@@ -188,7 +188,7 @@ def _actions(task, expired):
     return ["cancel"]
 
 
-def _item(task, now, sources, tools):
+def _item(task, now, sources, tools, session=None):
     # Deliberately omit URLs, target applications, dispatch keys, raw errors and source text.
     item = {
         key: task[key]
@@ -216,6 +216,9 @@ def _item(task, now, sources, tools):
         step = "执行期限已过。等后台核对上次回执，不要重复提交。"
     elif status == "unknown":
         step = "上次操作可能已执行。仅核对原回执，不会重发。"
+        if session and (observed := home_tasks.goal_observed_at(session, task, now)):
+            item["goal_observed_at"] = observed
+            step = "刚核对到目标窗口在前台。原操作结果仍未知，不会重发。"
     elif status == "cancelled":
         step = "已取消，不会继续执行。"
     elif status == "completed":
@@ -304,7 +307,7 @@ def _board(s, space, now, offset):
         "backlog": backlog,
         "history": history,
         "selection": "none" if not count else "single" if count == 1 else "choose",
-        "tasks": [_item(task, now, sources, tools) for task in tasks],
+        "tasks": [_item(task, now, sources, tools, s) for task in tasks],
         "recent": [_item(task, now, sources, tools) for task in recent],
         "next_offset": offset + _PAGE if offset + _PAGE < count else None,
     }

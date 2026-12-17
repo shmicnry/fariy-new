@@ -69,11 +69,11 @@ def prepare(db, target, epoch):
     return dict(status(db), ticket=ticket)
 
 
-def _reset_permissions(db, s):
+def reset_permissions(db, s):
     home_consent.fence(db, s)
     home_tasks.stop_tasks(db, s)
     growth.fence_restore(db, s)
-    desktop_control.change(db, s, True, desktop_control.state(s)[1])
+    desktop_control.set_paused(db, s, True, desktop_control.state(s)[1])
     kinds = ("resource_peer","resource_lookup","resource_copy","resource_install","resource_skill",
              "home_preferences","device","skill_grant","skill_package","initiative_preferences","config",
              "vision_observation","duplex_work","home_study","home_life_goal","model_config")
@@ -107,6 +107,8 @@ def _reset_permissions(db, s):
         elif row.kind == "duplex_work" and data.get("state") not in ("FAILED","CANCELLED","DELIVERED"):
             data.update(state="FAILED",error="host_changed")
         elif row.kind in ("home_study","home_life_goal") and row.status=="active":
+            if row.kind == "home_study" and not data.get("enabled"):
+                continue  # Disabled schedules still accept later withdrawal by ID.
             row.status = "paused"
         else:
             continue
@@ -134,7 +136,7 @@ def _complete(db, ticket, rollback):
                 or (not rollback and datetime.fromisoformat(data["expires"]) <= datetime.now(UTC))):
             fail(409, "invalid_handoff")
         if not rollback:
-            _reset_permissions(db,s)
+            reset_permissions(db,s)
         row.status = "active"
         row.payload = json.dumps(dict(identity=data["identity"], database=data["database"], host=target,
                                       epoch=data["epoch"]+1, changed_at=now(), previous_host=data["host"]))

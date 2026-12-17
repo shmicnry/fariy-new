@@ -2,21 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-class Element {
-    children = [];
-    isConnected = true;
-    value = '';
-    constructor(tag, text, doc) {
-        Object.assign(this, {tag, textContent:text || '', ownerDocument:doc});
-    }
-    append(...nodes) { this.children.push(...nodes); }
-    replaceChildren(...nodes) { this.children = nodes; }
-    setAttribute(name, value) { this[name] = value; }
-    focus() {}
-    get all() { return [this, ...this.children.flatMap(n => n.all)]; }
-    get text() { return this.all.map(n => n.textContent).join(' '); }
-    button(label) { return this.all.find(n => n.tag === 'button' && n.textContent === label); }
-}
+const Element = require('./support/web-element.cjs');
 
 const owner = {awareness:{}, embodiment:{state:'运行中'}};
 const item = {id:'a1', heard:'沙海', correct:'山海', domain:'book', status:'active',
@@ -176,6 +162,7 @@ test('desk changes, tab switches and logout discard private controls and late re
 test('permission errors, legacy servers and malformed replies leave no data or write controls', async t => {
     for (const [value, hint] of [
         [Error('403 private_word'), /主人/], [Error('404 private_word'), /版本/],
+        [{...profile, corrections:[{...item, usage:'unknown'}]}, /版本/],
         [{...profile, revision:null}, /版本/], [{...profile, corrections:[{...item, status:'unknown'}]}, /版本/]
     ]) {
         const {panel} = await page(t, () => { if (value instanceof Error) throw value; return value; });
@@ -196,4 +183,22 @@ test('revoked owner rights invalidate old actions and never echo rejected words'
     assert.doesNotMatch(panel.text, /山海|private_word/);
     await previous.click();
     assert.equal(calls.length, 2);
+});
+
+test('speech corrections are not aliases until the owner explicitly promotes a word', async t => {
+    const old = {...item, usage:'speech'};
+    const {panel, calls} = await page(t, body => ({...profile, continuations:3, corrections:[
+        {...old, usage:body ? 'alias' : 'speech'}, {...sensitive, usage:'alias'}]}));
+    assert.match(panel.text, /仅语音/);
+    assert.match(panel.text, /语音和文字/);
+    assert.match(panel.text, /提前断句.*3 次/);
+    await panel.button('用于文字').click();
+    assert.deepEqual(calls.at(-1).body, {action:'teach', revision:4, heard:item.heard, correct:item.correct, domain:item.domain});
+    assert.ok(!panel.button('用于文字'));
+});
+
+test('older profiles cannot broaden the use of an unlabeled correction', async t => {
+    const {panel} = await page(t, () => profile);
+    assert.ok(!panel.button('用于文字'));
+    assert.doesNotMatch(panel.text, /提前断句/);
 });

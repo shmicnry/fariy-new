@@ -11,6 +11,16 @@ from .store import Record, Request, view, now
 from .identity import infer_subject, normalized_fact, personal_question
 
 
+def _personal_source(source, quote):
+    origin = source.get("source_type")
+    if origin == "owner_correction":
+        return True
+    text = source.get("text", "").strip()
+    if origin == "user_upload":
+        return text == quote.strip()
+    return origin == "user_statement" and infer_subject(quote, text) == "owner"
+
+
 class MemoryService(Service):
     def turn_receipt(self, turn_id):
         """Project the turn's own recorded proposals; never re-emit private text."""
@@ -87,9 +97,8 @@ class MemoryService(Service):
             )
             and not re.search(r"[？?]", user_text)
         ):
-            return (
-                f"已生成 {len(proposal_ids)} 条关于你的待审阅记忆提案，确认后才会保存。"
-            )
+            subject = "关于你的" if infer_subject(user_text) == "owner" else ""
+            return f"已生成 {len(proposal_ids)} 条{subject}待审阅记忆提案，确认后才会保存。"
         # Known write assertions are replaced with the actual domain receipt. This is
         # bounded wording validation, not a claim to detect every semantic hallucination.
         claim = re.compile(
@@ -213,9 +222,14 @@ class MemoryService(Service):
                 data = json.loads(record.payload)
                 quote = entry.pop("text")
                 subject = data.get("subject", infer_subject(quote))
+                speaker = "owner"
+                if subject == "owner" and not data.get("origin_proposal_id"):
+                    # Saving a quotation confirms the excerpt. It may still be someone else's voice.
+                    if not all(_personal_source(view(self.get(s, ref)), quote) for ref in data["source_ids"]):
+                        subject, speaker = "unspecified", "source"
                 entry.update(
                     subject=subject,
-                    speaker="owner",
+                    speaker=speaker,
                     quote=quote,
                     statement=normalized_fact(quote, subject),
                     review_status="confirmed",
@@ -228,39 +242,11 @@ class MemoryService(Service):
                 for e in context["entries"]
                 if e["kind"] == "quoted_memory" and e.get("subject") == target
             ]
-        if not target:
-            from .knowledge import KnowledgeService
-            from .cognition import relevance
+        else:
+            from . import world
 
             with self.db.sessions() as s:
-                for claim in KnowledgeService(self.db).world():
-                    if (
-                        not claim["source_eligible"]
-                        or relevance(
-                            query,
-                            claim["subject"] + claim["predicate"] + claim["value"],
-                        )
-                        < 0.25
-                    ):
-                        continue
-                    if len(context["entries"]) >= 20:
-                        break
-                    source = self.get(s, claim["source_ids"][0])
-                    context["entries"].append(
-                        {
-                            "kind": "world_claim",
-                            "subject": claim["subject"],
-                            "predicate": claim["predicate"],
-                            "value": claim["value"],
-                            "quote": claim["quote"],
-                            "verification": claim["verification"],
-                            "source_quality": claim["source_quality"],
-                            "conflicts_with": claim["conflicts_with"],
-                            "source_ids": claim["source_ids"],
-                        }
-                    )
-                    snapshot[claim["id"]] = claim["revision"]
-                    snapshot[source.id] = source.revision
+                world.recall(s, self, query, context, snapshot)
         snapshot[policy_id] = policy_revision
         return context, snapshot
 
@@ -313,6 +299,7 @@ class MemoryService(Service):
         ]
         if existing:
             return existing[0]
+        subject = infer_subject(text, json.loads(source.payload)["text"])
         r = self.db.add(
             s,
             "owner",
@@ -320,8 +307,8 @@ class MemoryService(Service):
             {
                 "text": text,
                 "category": category,
-                "subject": infer_subject(text),
-                "statement": normalized_fact(text, infer_subject(text)),
+                "subject": subject,
+                "statement": normalized_fact(text, subject),
                 "source_ids": [source_id],
             },
             "pending",
@@ -459,6 +446,7 @@ class MemoryService(Service):
                     fail(422, "exact_source_quote_required")
                 if id in json.loads(self.policy(s).payload)["suppressed_source_ids"]:
                     fail(409, "source_suppressed")
+            subject = infer_subject(text)
             r = self.db.add(
                 s,
                 "owner",
@@ -466,8 +454,8 @@ class MemoryService(Service):
                 dict(
                     body,
                     reviewed=True,
-                    subject=infer_subject(text),
-                    statement=normalized_fact(text, infer_subject(text)),
+                    subject=subject,
+                    statement=normalized_fact(text, subject),
                     valid_from=now(),
                 ),
             )
@@ -565,10 +553,11 @@ class MemoryService(Service):
                     "memory_id": id,
                 },
             )
+            subject = subject or infer_subject(text)
             d.update(
                 text=text,
-                subject=subject or infer_subject(text),
-                statement=normalized_fact(text, subject or infer_subject(text)),
+                subject=subject,
+                statement=normalized_fact(text, subject),
                 source_ids=[source.id],
                 reviewed=True,
                 valid_from=now(),

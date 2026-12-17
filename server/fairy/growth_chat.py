@@ -5,6 +5,7 @@ import re
 
 from sqlalchemy import select
 
+from . import expression as feedback_text
 from . import action_check, chat_schedule, growth, growth_lab
 from .store import Record
 
@@ -40,7 +41,7 @@ def guard(words, reply, *, metadata=None, capabilities=None):
     corrected = action_check.correction(feature, capabilities or {})
     if metadata is None:
         return corrected, "missing_receipt"
-    metadata["action_check"] = kind
+    metadata.update(action_check=kind, action_feature=feature)
     issue = {"denial": "false_denial", "unsupported_claim": "unverified_action",
              "misunderstood": "plan_mismatch", "unhandled": "missed_action"}[kind]
     return corrected, issue
@@ -71,7 +72,7 @@ def try_rule(service, turn, words, timezone_name):
     reminder = (proposal or {}).get("reminder", {})
     if reminder.get("state") != "created" or reminder.get("subtype") != "reminder":
         return service.finish_turn(turn["id"], text=(proposal or {}).get("text") or
-                                   "这次还没建卡，请再发一次日期、时间和提醒内容。",
+                                   feedback_text.SCHEDULE,
                                    reminder=reminder or {"state": "needs_clarification"},
                                    metadata={"provider": "reminders", "cloud_used": False})
     return service.finish_turn(turn["id"], **proposal, growth_alias=alias,

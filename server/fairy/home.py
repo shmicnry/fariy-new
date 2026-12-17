@@ -614,7 +614,9 @@ class HomeService(Service):
                     return None
             prefs = check_enabled(s)
             if guard is not None:
-                guard(s)
+                task = guard(s)
+                if request.action == "observe" and isinstance(task, Record) and task.kind == "home_task":
+                    decision["desktop_topic"] = view(task).get("desktop_topic")
             if key:
                 # Preserve replay keys issued by V6 for unchanged action bodies.
                 payload = request.model_dump(exclude={"post_id", "count"})

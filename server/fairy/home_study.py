@@ -69,7 +69,7 @@ def _guard(s, space, collect=False):
         require_tool(s, space, "import")
 
 
-def _cards(s, space):
+def _cards(space):
     # Only references live here. A withdrawal or replacement also invalidates old
     # records from a backup even if it predates cascading recall revocation.
     return records("home_recall", space).where(
@@ -403,7 +403,7 @@ def study_routes(home, owner):
 
     def card(s, space, body):
         _guard(s, space)
-        row = s.scalar(_cards(s, space).where(Record.id == str(body.id)))
+        row = s.scalar(_cards(space).where(Record.id == str(body.id)))
         if not row:
             fail(404, "knowledge_not_found")
         return row
@@ -463,7 +463,7 @@ def _question_key(topic, quote):
 
 def _deck(s, info):
     """Skip unusable legacy cards without hiding the next question or using a slot."""
-    cards = [view(row) for row in s.scalars(_cards(s, info["space"]))]
+    cards = [view(row) for row in s.scalars(_cards(info["space"]))]
     if not cards:
         return [], {None}
     passages = {

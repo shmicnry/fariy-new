@@ -15,6 +15,7 @@ class Correction:
     heard: str
     correct: str
     domain: str
+    usage: str = "speech"
 
 
 @dataclass(frozen=True)
@@ -32,8 +33,11 @@ class Reading:
     clarify: Clarification | None = None
 
 
-def active(profile):
-    return profile["corrections"] if profile["enabled"] else ()
+def active(profile, *, spoken=True):
+    if not profile["enabled"]:
+        return ()
+    return [r for r in profile["corrections"]
+            if r.get("usage") == "alias" or spoken and (r["status"] == "pending" or terms.weight(r) > 0)]
 
 
 def read(db):
@@ -60,7 +64,7 @@ def instruction(text):
     domain = terms.domain_for(heard + correct)
     if domain == "general" and terms.public_city(correct.removesuffix("市")):
         domain = "place"
-    return Correction(heard, correct, domain)
+    return Correction(heard, correct, domain, "alias" if body.startswith(("以后", "今后")) else "speech")
 
 
 def manage(db, instruction, profile=None):
@@ -76,12 +80,12 @@ def manage(db, instruction, profile=None):
         return "记录已改变，请在识海里重新核对。"
     if profile and not profile["enabled"]:
         return "语言学习已暂停，这次没有保存。"
-    result = profiles.teach(db, instruction.heard, instruction.correct, instruction.domain)
+    result = profiles.teach(db, instruction.heard, instruction.correct, instruction.domain, usage=instruction.usage)
     if not result:
         return "这次没有保存，请检查学习开关，或在识海中只填两个词。"
     if result["status"] == "pending":
         return "这条纠正需要你在识海的「语言与理解」里单独确认，暂时不会使用。"
-    return "记住了，以后在相同语境里我会参考这条纠正。"
+    return "记住了，通话时我会参考这次纠正。" if result["usage"] == "speech" else "记住了，聊天和通话时都会参考。"
 
 
 _REPAIR = re.compile(r"(?:刚才)?你听错了[,，]?(?:我说的是|我刚才说的是)([^,，]{1,24})")
@@ -92,8 +96,11 @@ def _confirmed(phrase, clarify):
         return
     if len(clarify.candidates) == 1 and phrase in ("对", "没错", "是的", "对的"):
         return clarify.candidates[0]
-    if len(clarify.candidates) >= 2 and phrase in ("第一个", "第二个"):
-        return clarify.candidates[int(phrase == "第二个")]
+    if choice := re.fullmatch(r"(?:选)?第?([1-9一二三四五六七八九])个?", phrase):
+        digit = choice[1]
+        position = int(digit) if digit.isdecimal() else "零一二三四五六七八九".index(digit)
+        if position <= len(clarify.candidates):
+            return clarify.candidates[position - 1]
     phrase = re.sub(r"^(?:刚才)?你听错了[,，]?", "", phrase)
     words = re.fullmatch(r"(?:不是([^,，]{1,24}?)[,，]?)?(?:我说的是|我刚才说的是|应该是|正确的是|是)([一-鿿]{2,9})", phrase)
     if words and (not words[1] or words[1] == clarify.heard):
@@ -119,7 +126,7 @@ def typed_place(db, text):
     name, period, _ = slot
     if terms.public_city(name):
         return name, period, False
-    entries = active(read(db))
+    entries = active(read(db), spoken=False)
     target = terms.resolve(name, "place", entries).value
     if (target and any(r["domain"] == "place" and r["status"] == "active" and terms.normalize(r["heard"]) == name
                        for r in entries) and terms.public_city(target.removesuffix("市"))):
@@ -170,9 +177,10 @@ def interpret(db, text, pending=None, clarify=None, alternate=None, previous=Non
     entries = active(profile)
     phrase = terms.normalize(call_phrase(text))
     if pending and pending[0] > time.monotonic() and (confirmed := _confirmed(phrase, clarify)):
-        if (profile["enabled"] and confirmed != clarify.heard and not terms.public_city(clarify.heard)
+        # Selecting an option settles this request. Only a spoken correction teaches a word.
+        if (profile["enabled"] and confirmed in phrase and confirmed != clarify.heard and not terms.public_city(clarify.heard)
                 and not terms.CONTROL.search(clarify.heard)):
-            profiles.teach(db, clarify.heard, confirmed, "place")
+            profiles.teach(db, clarify.heard, confirmed, "place", usage="speech")
         return Reading(city=(confirmed, pending[1]))
     if short := short_correction(text, previous):
         if profile["enabled"] and (evidence := repair_evidence(short)):

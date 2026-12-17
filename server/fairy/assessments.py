@@ -9,6 +9,15 @@ from .store import view
 from .models import ModelError
 
 
+def _settle_error(router, invocation, error, fallback):
+    code = error.code if isinstance(error, ModelError) else fallback
+    code = {"timeout": "local_timeout", "unavailable": "local_unavailable",
+            "provider_http_error": "local_unavailable", "invalid_response": "local_invalid_response"}.get(code, code)
+    if invocation:
+        router.settle(invocation, "unknown" if code == "local_timeout" else "failed", error=code)
+    return code
+
+
 class Question(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=1000)
@@ -77,17 +86,21 @@ class TestAnswers(BaseModel):
 
 
 class AssessmentService(Service):
+    def _quiz_source(self, s, body):
+        source = self.get(s, body.source_id, "material")
+        if not self.source_eligible(source):
+            fail(409, "source_not_eligible")
+        if body.evidence not in json.loads(source.payload)["text"]:
+            fail(422, "exact_source_quote_required")
+        return source
+
     async def draft_quiz(self, body, key, router):
         request = {"op": "quiz.draft", **body.model_dump()}
         with self.db.tx() as s:
             cached = self.replay(s, key, request)
             if cached is not None:
                 return cached
-            source = self.get(s, body.source_id, "material")
-            if not self.source_eligible(source):
-                fail(409, "source_not_eligible")
-            if body.evidence not in json.loads(source.payload)["text"]:
-                fail(422, "exact_source_quote_required")
+            source = self._quiz_source(s, body)
             conf = router.settings.runtime()
             draft = self.db.add(
                 s,
@@ -185,21 +198,7 @@ class AssessmentService(Service):
             self.finish_draft(draft.id, snapshot, error="request_cancelled")
             raise
         except Exception as error:
-            code = (
-                error.code if isinstance(error, ModelError) else "invalid_quiz_draft"
-            )
-            code = {
-                "timeout": "local_timeout",
-                "unavailable": "local_unavailable",
-                "provider_http_error": "local_unavailable",
-                "invalid_response": "local_invalid_response",
-            }.get(code, code)
-            if invocation:
-                router.settle(
-                    invocation,
-                    "unknown" if code == "local_timeout" else "failed",
-                    error=code,
-                )
+            code = _settle_error(router, invocation, error, "invalid_quiz_draft")
             return self.finish_draft(draft.id, snapshot, error=code)
 
     def finish_draft(self, id, snapshot, questions=None, error=None):
@@ -308,11 +307,7 @@ class AssessmentService(Service):
             cached = self.replay(s, key, payload)
             if cached is not None:
                 return cached
-            source = self.get(s, body.source_id, "material")
-            if not self.source_eligible(source):
-                fail(409, "source_not_eligible")
-            if body.evidence not in json.loads(source.payload)["text"]:
-                fail(422, "exact_source_quote_required")
+            source = self._quiz_source(s, body)
             questions = [
                 dict(q.model_dump(), question_id="q" + str(i + 1))
                 for i, q in enumerate(body.questions)
@@ -453,21 +448,7 @@ class AssessmentService(Service):
             self.finish(row.id, snapshot, error="request_cancelled")
             raise
         except Exception as e:
-            code = (
-                e.code if isinstance(e, ModelError) else "invalid_assessment_response"
-            )
-            code = {
-                "timeout": "local_timeout",
-                "unavailable": "local_unavailable",
-                "provider_http_error": "local_unavailable",
-                "invalid_response": "local_invalid_response",
-            }.get(code, code)
-            if invocation:
-                router.settle(
-                    invocation,
-                    "unknown" if code == "local_timeout" else "failed",
-                    error=code,
-                )
+            code = _settle_error(router, invocation, e, "invalid_assessment_response")
             return self.finish(row.id, snapshot, error=code)
 
     def finish(self, id, snapshot, score=None, error=None):

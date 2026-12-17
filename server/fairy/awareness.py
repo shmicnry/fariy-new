@@ -9,6 +9,7 @@ import re
 
 from sqlalchemy import select, text, tuple_
 
+from . import expression as feedback_text
 from . import action_check, capability_center, chat_capabilities, growth, initiative
 from .device_location import STATUS, asks_city_only, asks_local_weather, asks_location_status, status_answer
 from .store import Record
@@ -27,9 +28,22 @@ _HISTORY = re.compile(r"(?:你|我|帮我|请|查看|看看|检查|核对|一下
 _CAPABILITY = re.compile(r"(?:你|请问你)(?:现在|目前|到底)?(?:能不能|不能|能否|能|可以|会不会|会|有没有|支持|是不是|可不可以|有).{0,18}(?:天气|气温|天气预报|温度)(?:功能|的能力|吗|呢|么)*")
 
 
-def _events(s, service, *, turn=None, limit=40):
+def _approval_open(s, reminder):
+    key = reminder.get("approval_id")
+    row = s.get(Record, key) if key else None
+    if not row or row.kind != "approval" or row.scope != "owner" or row.status != "active":
+        return False
+    data = json.loads(row.payload)
+    expires = initiative._instant(data.get("expires_at"))
+    return data.get("decision") is None and expires is not None and expires > datetime.now(timezone.utc)
+
+
+def _events(s, service, *, turn=None, limit=40, work_only=False):
     stmt = select(Record).where(Record.scope == "owner", Record.kind == "turn", Record.status == "completed",
                                 initiative.DATA["owner_chat"].as_boolean().is_(True))
+    if work_only:
+        stmt = stmt.where(text("(payload::jsonb->'reminder' IS NOT NULL OR "
+                               "payload::jsonb#>>'{model_route,desktop_task}' IS NOT NULL)"))
     if turn:
         stmt = stmt.where(tuple_(Record.created_at, Record.id) < (turn["created_at"], turn["id"]),
                           text("coalesce(payload::jsonb->>'session_id','legacy') = :topic")
@@ -45,6 +59,9 @@ def _events(s, service, *, turn=None, limit=40):
         if any(not src or not service.source_eligible(src) or not service.turn_source_visible(s, src)
                for src in sources):
             continue
+        reminder = data.get("reminder") or {}
+        if reminder.get("state") == "proposed" and not _approval_open(s, reminder):
+            data["reminder"] = {"state": "resolved"}
         yield row, data, data.get("model_route") or {}
 
 
@@ -54,6 +71,11 @@ def _age(row, at):
 
 def _task(route, reminder):
     """Return only closed vocabulary summaries. Never copy a reminder body, card or location."""
+    if reminder and reminder.get("state") == "resolved":
+        return
+    if gap := route.get("gap"):
+        fact = feedback_text.Gap(**gap)
+        return dict(goal=fact.subject, state="waiting_input", next_step=fact.step())
     if task := route.get("v18_task"):
         return task
     if route.get("daily_brief"):
@@ -62,8 +84,6 @@ def _task(route, reminder):
         return dict(goal="每日新闻简报", state="waiting_confirmation", next_step="回到原话题核对主题和时间")
     if reminder:
         state = reminder.get("state")
-        if state == "resolved":
-            return
         outcome = {"created": "completed", "pending": "waiting_confirmation", "proposed": "waiting_confirmation",
                    "cancelled": "cancelled"}.get(state, "review")
         goal = {"note": "保存便笺", "todo": "安排待办", "approval": "事项确认"}.get(reminder.get("subtype"), "设置提醒")
@@ -126,12 +146,16 @@ def _checked_list(actions, features):
     return "\n".join(rows)
 
 
+def is_challenge(words):
+    return len(words) <= 45 and _REVIEW.fullmatch(re.sub(r"\s+", "", words).strip("。！？?!，,."))
+
+
 def followup(service, turn, words, location, actions):
     """Answer a challenge without replaying any writes or requesting another fix."""
     phrase = re.sub(r"\s+", "", words).strip("。！？?!，,.")
     status = location.status if location and location.status in STATUS else None
     inquiry = asks_location_status(phrase) or status in ("authorized", "undetermined")
-    challenge = len(phrase) <= 45 and _REVIEW.fullmatch(phrase)
+    challenge = is_challenge(phrase)
     pending = 5 <= len(phrase) <= 45 and _HISTORY.fullmatch(phrase)
     weather = (_CAPABILITY.fullmatch(phrase) and not re.search("每天|简报|给我|帮我|提醒|别人|如果|假设|翻译", phrase))
     # Generic weather questions can use the normal chat/search route, including
@@ -141,10 +165,10 @@ def followup(service, turn, words, location, actions):
     if not location and (city_only or local and asks_local_weather(phrase)):
         route = {"provider": "iphone_location", "cloud_used": False}
         if city_only:
-            reply = "这次未收到手机所在城市。可以在 iPhone 前台获取当前城市。"
+            reply = feedback_text.Gap("missing", "手机所在城市", via="iPhone 的位置分享")
         else:
             route.update(weather_day=next((d for d in ("明天", "后天") if d in words), "今天"), forecast_days=1)
-            reply = "这次没有收到所在城市。可以直接告诉我城市名，或在 iPhone 中发起当地天气查询。"
+            reply = feedback_text.CITY
         return service.finish_turn(turn["id"], text=reply, metadata=route)
     if (re.fullmatch(r"(?:请问)?你(?:能否|能不能|可以|支持|会|能|可不可以).{0,55}(?:吗|呢|么)", phrase)
             and re.search("简报|早报|新闻", phrase) and re.search("定位|气温|天气|温度", phrase)
@@ -252,9 +276,60 @@ def followup(service, turn, words, location, actions):
     return service.finish_turn(turn["id"], text=reply, metadata=meta, snapshot=refs)
 
 
+TENTATIVE = "涉及预测或推测的部分，以实证为准"
+
+
+def _judgment(snapshot, learn):
+    """Summarise public decision facts only. No prompt, transcript or inferred rationale."""
+    last = snapshot.get("last_decision") or {}
+    decision = last.get("cognition")
+    if not isinstance(decision, dict):
+        return
+    work, actor, memory = (decision.get(k) for k in ("workspace", "self", "consolidated"))
+    if not all(isinstance(v, dict) for v in (work, actor, memory)):
+        return
+    allowed = {item["id"] for item in snapshot["seeds"]} if learn else set()
+    seeds = [sid for sid in memory.get("seed_ids", []) if sid in allowed]
+    basis = ["已核对本机读数" if actor.get("read_attempts") else memory.get("mode", "本轮输入")]
+    if seeds:
+        basis.append("参考了不同来源分别确认的经历")
+    if work.get("checkpoint"):
+        basis.append("已核对上一项任务回执")
+    if actor.get("comparison") == "matched":
+        basis.append("两种方法的本次读数一致")
+    elif actor.get("read_attempts", 0) > 1:
+        basis.append("已切换同类方法复查")
+    if work.get("threshold", .55) > .55:
+        basis.append("资源紧张，提高了背景材料的筛选门槛")
+    task = work.get("task", {})
+    approach = {"recheck": "重新核对", "plan": "分步处理", "research": "调研",
+                "verify": "核对能力"}.get(actor.get("review"), actor.get("stance", "直接回应"))
+    uncertainty = ""
+    next_step = task.get("next_step", "")
+    world = set(work.get("world", []))
+    if world:
+        basis.append("查阅了相关世界知识")
+    if actor.get("comparison") == "disputed":
+        uncertainty = "读数不一致"
+        next_step = "核对采样时间和测量对象"
+    elif "ambiguous" in world:
+        uncertainty, next_step = "同名对象尚未区分", "确认具体对象"
+    elif actor.get("world_review") or "disputed" in world:
+        uncertainty = "依据有变化或存在分歧，结论待复核"
+        next_step = "重新核对当前对象、时间和来源"
+    elif world.intersection(("prediction", "hypothesis")):
+        uncertainty = TENTATIVE
+    elif task.get("state") in ("受阻", "待复核", "待授权", "待确认", "待补充"):
+        uncertainty = task["state"]
+    return dict(focus=last["focus"], approach=approach, basis=basis, uncertainty=uncertainty,
+                next_step=next_step, seed_ids=seeds)
+
+
 def project(service, snapshot, capabilities):
     """Owner-only. Derive a display from current settings and visible validated sources."""
+    from . import continuity, method_memory
     tasks, environment, seen = [], [], set()
+    review = None
     current = datetime.now(timezone.utc)
     evidence = {}
     with service.db.sessions() as s:
@@ -262,11 +337,18 @@ def project(service, snapshot, capabilities):
         prefs = initiative._prefs(s)
         owner = ["按原意继续已授权的步骤，缺少权限或改变目标时先询问。",
                  "主动联系已开启。" if prefs["enabled"] else "主动联系已关闭。"]
+        directory = capability_center.directory(capabilities)
+        checks = {item["key"]: item for item in directory}
         for row, data, route in _events(s, service):
             sid = data.get("session_id") or "legacy"
             age = _age(row, current)
             if not 0 <= age <= 86400:
                 continue
+            if route.get("action_check") and not review and not initiative._private(data):
+                feature = checks.get(route.get("action_feature"))
+                review = dict(kind="review", title=feature["label"] if feature else "答复核对",
+                              state="已拦截", detail="最近一次答复缺少依据，已纠正。",
+                              next_step=("当前状态 · " + feature["state"]) if feature else "以实际回执为准")
             result = route.get("location_result")
             if result in _OBSERVATIONS and not environment and age < 180:
                 environment.append("最近一次手机回执 · " + _OBSERVATIONS[result] + "，仅代表当时状态。")
@@ -282,13 +364,15 @@ def project(service, snapshot, capabilities):
                 continue
             if len(tasks) < 8:
                 tasks.append(dict(task, updated_at=row.created_at))
+        overview = continuity.overview(s, service, review)
+        methods = [] if service.db.standby else method_memory.project(s, service.read_tools)
     active = sum(g["status"] == "active" for g in snapshot["goals"])
     reviewed = sum(m.get("subject") == "owner" for m in snapshot["memories"])
     owner.append(f"识海中有 {active} 项进行中的目标和 {reviewed} 条已确认的主人记忆。")
     environment.extend(capabilities.status[key].detail for key in ("reminders", "initiative", "desktop"))
     verified = growth.verified_lessons(service.db)
     observed = [f"近一天可核对 {len(ids)} 次 · {method}" for method, ids in evidence.items() if len(ids) >= 2]
-    return dict(owner=owner, capabilities=capability_center.directory(capabilities), environment=environment,
+    return dict(judgment=_judgment(snapshot, learn), methods=methods, overview=overview, owner=owner, capabilities=directory, environment=environment,
                 tasks=tasks, experiences=[*verified, *observed])
 
 

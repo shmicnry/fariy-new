@@ -385,6 +385,13 @@ class _Forecasts:
         return request, future.result()
 
 
+class _WaitForCapacity:
+    # Passing None would bypass the adaptive contact decision and publish immediately.
+    @staticmethod
+    def consider(*args):
+        return False
+
+
 def run_cycle(
     db, autonomy, state_dir, started_at, cycle, *, check_initiative=True, heartbeat=None,
     contact_voice=None, forecasts=None
@@ -404,14 +411,15 @@ def run_cycle(
     except Exception as exc:
         error = summary["reminder_error"] = type(exc).__name__
     try:
-        summary["model_invocations_recovered"] = len(recover_stale_invocations(db, Service(db)))
-        if not live_priority.busy(db):
+        summary["model_invocations_recovered"] = len(recover_stale_invocations(db))
+        summary["autonomy_goals_stopped"] = len(autonomy.enforce_budget())
+        if not live_priority.busy(db, include_load=True):
             summary["tick_processed"] = tick(db)
+        if not live_priority.busy(db, include_load=True):
             source_result = refresh_due_source(db, autonomy)
             if source_result is not None:
                 summary["source_refresh_status"] = source_result["status"]
-        summary["autonomy_goals_stopped"] = len(autonomy.enforce_budget())
-        if not live_priority.busy(db):
+        if not live_priority.busy(db, include_load=True):
             summary["autonomy_candidates_created"] = len(autonomy.refresh())
     except Exception as exc:
         summary["background_error"] = type(exc).__name__
@@ -428,8 +436,10 @@ def run_cycle(
     if check_initiative or (forecasts and forecasts.ready):
         from .initiative import publish_due, reflect_idle
         try:
-            if check_initiative and not live_priority.busy(db):
+            if check_initiative and not live_priority.busy(db, include_load=True):
                 summary["idle_reflections_created"] = reflect_idle(db)
+            if contact_voice and live_priority.busy(db, include_load=True):
+                contact_voice = _WaitForCapacity
             summary["initiative_created"] = bool(publish_due(db, None, contact_voice, forecasts))
             if check_initiative:
                 from .embodiment import expire_drafts
@@ -530,20 +540,29 @@ def _save_home_marker(state_dir, marker):
 def background_cycle(db, state_dir, *, once=False, marker=None):
     # This runs in the existing single background thread, after home duties.
     # Reminder dispatch and the worker heartbeat never wait for an experiment.
-    if live_priority.busy(db):
+    if live_priority.busy(db, include_load=True):
         return True
     result = home_cycle(db, state_dir, once=once, marker=marker)
-    if live_priority.busy(db):
+    if live_priority.busy(db, include_load=True):
         return result
     try:
         from . import growth, growth_storage, outlook
 
         growth.cycle(db)
-        if result:
+        if result and not live_priority.busy(db, include_load=True):
             outlook.reflect(db)
-        growth_storage.sync(db, state_dir)
+        if not live_priority.busy(db, include_load=True):
+            growth_storage.sync(db, state_dir)
     except Exception as exc:
         logging.getLogger(__name__).warning("Growth cycle incomplete: %s", type(exc).__name__)
+    if not getattr(db, "standby", False) and not live_priority.busy(db, include_load=True):
+        try:
+            from . import file_plan, file_scratch
+
+            file_plan.organize(db, state_dir)
+            file_scratch.reap()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("File organization incomplete: %s", type(exc).__name__)
     return result
 
 

@@ -16,7 +16,7 @@ import time
 
 import psutil
 
-from . import mobile_files
+from . import file_scratch, mobile_files
 from .service import fail
 from .store import uid
 
@@ -206,8 +206,7 @@ def convert(tool, source, target, limit, busy, guard, preferred=""):
 
 def trial(tool, busy, guard):
     """Independent generated audio/video samples. Never probe with personal files."""
-    with tempfile.TemporaryDirectory(prefix="fairy-trial-") as workspace:
-        path = Path(workspace)
+    with file_scratch.workspace("trial") as path:
         results = []
         for index, size in enumerate(("320x180", "180x320")):
             source = path / f"in{index}.mp4"

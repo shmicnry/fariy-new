@@ -5,6 +5,63 @@
     "version": "0.3.0"
   },
   "paths": {
+    "/cognition/methods/{id}": {
+      "post": {
+        "summary": "Forget",
+        "operationId": "forget_cognition_methods__id__post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Forget"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/cognition/language": {
       "get": {
         "summary": "Read",
@@ -11623,6 +11680,83 @@
         }
       }
     },
+    "/files/organization": {
+      "get": {
+        "summary": "Organization",
+        "operationId": "organization_files_organization_get",
+        "parameters": [
+          {
+            "name": "zone",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Zone"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/upload": {
       "post": {
         "summary": "Upload",
@@ -13552,6 +13686,30 @@
       },
       "Awareness": {
         "properties": {
+          "judgment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Judgment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "methods": {
+            "items": {
+              "$ref": "#/components/schemas/MethodInfo"
+            },
+            "type": "array",
+            "title": "Methods"
+          },
+          "overview": {
+            "items": {
+              "$ref": "#/components/schemas/OverviewItem"
+            },
+            "type": "array",
+            "title": "Overview"
+          },
           "owner": {
             "items": {
               "type": "string"
@@ -13590,6 +13748,8 @@
         },
         "type": "object",
         "required": [
+          "methods",
+          "overview",
           "owner",
           "capabilities",
           "environment",
@@ -14271,6 +14431,20 @@
       },
       "CognitionSnapshot": {
         "properties": {
+          "file_overview": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Overview"
+          },
           "awareness": {
             "anyOf": [
               {
@@ -15416,6 +15590,27 @@
         ],
         "title": "Follow"
       },
+      "Forget": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "const": "forget",
+            "title": "Action"
+          },
+          "revision": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "action",
+          "revision"
+        ],
+        "title": "Forget"
+      },
       "Goal": {
         "properties": {
           "space": {
@@ -15878,6 +16073,50 @@
         ],
         "title": "Item"
       },
+      "Judgment": {
+        "properties": {
+          "focus": {
+            "type": "string",
+            "title": "Focus"
+          },
+          "approach": {
+            "type": "string",
+            "title": "Approach"
+          },
+          "basis": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Basis"
+          },
+          "uncertainty": {
+            "type": "string",
+            "title": "Uncertainty"
+          },
+          "next_step": {
+            "type": "string",
+            "title": "Next Step"
+          },
+          "seed_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Seed Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "focus",
+          "approach",
+          "basis",
+          "uncertainty",
+          "next_step",
+          "seed_ids"
+        ],
+        "title": "Judgment"
+      },
       "LinkInput": {
         "properties": {
           "url": {
@@ -16110,6 +16349,64 @@
         ],
         "title": "MemoryReview"
       },
+      "MethodInfo": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "goal": {
+            "type": "string",
+            "title": "Goal"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "successes": {
+            "type": "integer",
+            "title": "Successes"
+          },
+          "failures": {
+            "type": "integer",
+            "title": "Failures"
+          },
+          "trials": {
+            "type": "integer",
+            "title": "Trials"
+          },
+          "matches": {
+            "type": "integer",
+            "title": "Matches"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "revision",
+          "goal",
+          "method",
+          "successes",
+          "failures",
+          "trials",
+          "matches",
+          "state",
+          "detail"
+        ],
+        "title": "MethodInfo"
+      },
       "MindFlow": {
         "properties": {
           "source_ids": {
@@ -16331,6 +16628,45 @@
               }
             ],
             "title": "Volume Labels"
+          },
+          "label_regions": {
+            "anyOf": [
+              {
+                "items": {
+                  "prefixItems": [
+                    {
+                      "type": "number",
+                      "maximum": 1.0,
+                      "minimum": 0.0
+                    },
+                    {
+                      "type": "number",
+                      "maximum": 1.0,
+                      "minimum": 0.0
+                    },
+                    {
+                      "type": "number",
+                      "maximum": 1.0,
+                      "minimum": 0.0
+                    },
+                    {
+                      "type": "number",
+                      "maximum": 1.0,
+                      "minimum": 0.0
+                    }
+                  ],
+                  "type": "array",
+                  "maxItems": 4,
+                  "minItems": 4
+                },
+                "type": "array",
+                "maxItems": 4
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label Regions"
           },
           "point_x": {
             "anyOf": [
@@ -16808,6 +17144,44 @@
           "unread"
         ],
         "title": "NoticeChange"
+      },
+      "OverviewItem": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "goal",
+              "delivery",
+              "review"
+            ],
+            "title": "Kind"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "next_step": {
+            "type": "string",
+            "title": "Next Step"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "title",
+          "state",
+          "detail",
+          "next_step"
+        ],
+        "title": "OverviewItem"
       },
       "PairBooks": {
         "properties": {
@@ -18558,6 +18932,54 @@
             "maxLength": 4000,
             "minLength": 1,
             "title": "Quote"
+          },
+          "instance": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instance"
+          },
+          "valid_from": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 48
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid From"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 48
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          },
+          "basis": {
+            "type": "string",
+            "enum": [
+              "statement",
+              "observation",
+              "inference",
+              "prediction"
+            ],
+            "title": "Basis",
+            "default": "statement"
           }
         },
         "additionalProperties": false,

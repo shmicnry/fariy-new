@@ -28,7 +28,7 @@ test('only public shell requests enter the offline handler', () => {
         return claimed;
     };
     for (const path of ['/api/v1/health', '/auth/session', '/v2/cards', '/v2/cognition/snapshot',
-        '/v2/cognition/language', '/custom-page', '/?preview=1']) {
+        '/v2/cognition/language', '/v2/files/organization?offset=0&limit=20', '/custom-page', '/?preview=1']) {
         assert.equal(handled(path), false, path);
     }
     for (const path of ['/', '/assets/app.js', '/assets/todo-group.js', '/assets/todo-sky.js',

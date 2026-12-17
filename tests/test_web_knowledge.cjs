@@ -18,7 +18,7 @@ class Element extends EventTarget {
     querySelector() { return this.children[0]; }
 }
 
-async function sourcePanel(t, source, proposal) {
+async function sourcePanel(t, source, proposal, capabilities = {}) {
     const {renderKnowledge} = await import('../apps/web/knowledge.js');
     for (const [key, value] of [['Option', Element], ['history', {state: null}]]) {
         const original = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -32,7 +32,7 @@ async function sourcePanel(t, source, proposal) {
     const view = new AbortController();
     await renderKnowledge({
         view: new Element('div'),
-        viewSignal: view.signal,
+        viewSignal: view.signal, capabilities,
         el(tag, text) {
             const node = new Element(tag, text);
             elements.push(node);
@@ -154,4 +154,33 @@ test('an updated web source can be inspected as literal text before it is eligib
     assert.ok(preview.children.some(e => e.textContent === text));
     assert.equal(fields['复核理由'].value, '', 'system notes are not a human review');
     assert.deepEqual(writes, []);
+});
+
+test('world assertions distinguish objects and dated predictions, legacy payload stays minimal', async t => {
+    const {fields, buttons, writes} = await sourcePanel(t, source, null, {world_context:true});
+    for (const [label,v] of Object.entries({'实体':'瓶','关系':'容量','主张值':'2L','引用材料':'s1','原文依据':'2L'}))
+        fields[label].value = v;
+    const save = buttons['登记知识主张'];
+    await save();
+    const common = {subject:'瓶',predicate:'容量',value:'2L',source_id:'s1',quote:'2L'};
+    assert.deepEqual(writes[0].data,common);
+    fields['对象标记'].value = '甲';
+    fields['依据类型'].value = 'prediction';
+    fields['生效时间'].value = '2028-01-02T10:00';
+    fields['截止时间'].value = '2028-01-01T10:00';
+    await assert.rejects(save(), /截止/);
+    assert.equal(writes.length, 1);
+    fields['截止时间'].value = '2028-01-03T10:00';
+    await save();
+    assert.deepEqual(writes[1].data, {...common,instance:'甲', basis:'prediction',
+        valid_from:new Date(2028,0,2,10).toISOString(), valid_to:new Date(2028,0,3,10).toISOString()});
+});
+
+test('reported hypotheses and later observations remain separate from tool availability', async () => {
+    const {claimContext} = await import('../apps/web/explorers.js');
+    assert.equal(claimContext({}),'');
+    const prediction = {basis:'prediction',assessment:'prediction',prediction_result:'supported'};
+    assert.equal(claimContext(prediction),'预测 · 后续观察支持');
+    assert.equal(claimContext({...prediction,assessment:'past',prediction_result:'refuted'}),'预测 · 已过期 · 后续观察不支持');
+    assert.equal(claimContext({basis:'inference',assessment:'hypothesis'}),'推测 · 待实证');
 });

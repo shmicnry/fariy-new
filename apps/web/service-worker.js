@@ -1,4 +1,4 @@
-const CACHE = 'fairy-shell-v85';
+const CACHE = 'fairy-shell-v90';
 const SHELL = [
   '/',
   '/assets/style.css',

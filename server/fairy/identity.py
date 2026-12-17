@@ -3,17 +3,23 @@
 import re
 
 
-def infer_subject(quote):
-    text = re.sub(
-        r"^(?:请(?:帮我)?记住|帮我记住|记住|请记下|记下)[：:,，\s]*", "", quote.strip()
-    )
-    return "owner" if re.match(r"^(?:我|本人|用户)", text) else "unspecified"
+_REQUEST = re.compile(r"^(?:请(?:帮我)?记住|帮我记住|记住|请记下|记下)[：:,，\s]*")
+# A possessive, reported speech or plural subject cannot establish a personal fact.
+_DIRECT = re.compile(
+    r"^(?:我|本人|用户)(?:现在|平时|经常|最近|一般|通常|一直|比较|特别|最|很|更|不|也|只|想|爱|会)*"
+    r"(?:喜欢|偏好|偏爱|不爱|爱好是|习惯|需要|讨厌|希望|擅长|住在|叫|是|在|正在|选择|想要|喝|吃|用|看|听|学习)"
+)
+
+
+def infer_subject(quote, source=None):
+    text = _REQUEST.sub("", quote.strip())
+    if source is not None and not _REQUEST.sub("", source.strip()).startswith(text):
+        return "unspecified"
+    return "owner" if _DIRECT.match(text) else "unspecified"
 
 
 def normalized_fact(quote, subject):
-    text = re.sub(
-        r"^(?:请(?:帮我)?记住|帮我记住|记住|请记下|记下)[：:,，\s]*", "", quote.strip()
-    )
+    text = _REQUEST.sub("", quote.strip())
     labels = {
         "owner": "用户",
         "assistant": "助手",

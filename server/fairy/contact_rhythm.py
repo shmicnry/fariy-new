@@ -9,6 +9,9 @@ from .contact_availability import busy_until
 from .store import Record
 
 
+DEFAULT_DELAY = 180
+
+
 def pause(s, current):
     if busy_until(s, current):
         return "busy"
@@ -64,7 +67,7 @@ def pause(s, current):
         return "unanswered"
     # A same-topic return is weaker evidence than replying to the actual
     # invitation. Responses on different days matter more than a single burst.
-    delay = 180
+    delay = DEFAULT_DELAY
     if latest and latest.id in answered:
         delay = max(45, 105 - 15 * len(active_days))
     feedback = contact._records(

@@ -84,7 +84,7 @@ def source_withdrawn(s, space):
         return
     info = view(plan)
     if (info.get("gap_id") and info["enabled"] and info["last_result"] == "studied"
-            and not s.scalar(home_study._cards(s, space).limit(1))):
+            and not s.scalar(home_study._cards(space).limit(1))):
         home_study._checkpoint(plan, gap_id=None)
         home_study.stop_direction(None, s, plan, remove=True)
         s.info["sync_home_views"] = True

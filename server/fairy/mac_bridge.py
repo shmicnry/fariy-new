@@ -6,13 +6,17 @@ import hashlib
 import json
 import os
 import platform
+import secrets
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .bridge_process import WECHAT_PROTOCOL, run_bridge
 from .document_extract import mac_bridge_helper
+from .mac_file_shares import walk
 from .service import fail
+
+PLANNED_EXTENSIONS = (".txt", ".md", ".csv", ".json")
 
 
 class MacBridge:
@@ -255,21 +259,17 @@ class MacBridge:
             "read_only": True,
         }
 
-    def create_file(self, requested, content):
+    def create_file(self, requested, content, *, filename=""):
         config = self._config()
         if not config.get("mac_file_write"):
             fail(409, "mac_file_write_not_enabled")
-        if not requested:
+        if not requested and Path(filename).suffix.lower() not in PLANNED_EXTENSIONS:
             fail(422, "path_required")
         if not isinstance(content, str) or not content:
             fail(422, "file_content_required")
         payload = content.encode("utf-8")
         if len(payload) > 256 * 1024:
             fail(413, "file_content_too_large")
-        target = Path(requested)
-        if not target.is_absolute() or target.name in ("", ".", ".."):
-            fail(422, "file_path_must_be_absolute")
-
         roots = []
         for raw in config.get("mac_allowed_paths", []):
             try:
@@ -278,6 +278,19 @@ class MacBridge:
                 continue
         if not roots:
             fail(409, "no_allowlisted_paths")
+        if requested:
+            target = Path(requested)
+            if not target.is_absolute() or target.name in ("", ".", ".."):
+                fail(422, "file_path_must_be_absolute")
+        else:
+            from .file_plan import destination
+
+            try:
+                target = destination(filename, allowed_roots=roots)
+            except PermissionError:
+                fail(403, "path_outside_allowlist")
+            except (ValueError, OSError, RuntimeError):
+                fail(422, "invalid_file_destination")
         try:
             parent = target.parent.resolve(strict=True)
         except (OSError, RuntimeError):
@@ -292,63 +305,48 @@ class MacBridge:
             fail(409, "file_already_exists")
 
         try:
-            directory_fd = os.open(
-                parent,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-            )
+            with walk(parent.anchor, parent.parts[1:]) as directory:
+                directory_fd = os.dup(directory)
         except OSError:
             fail(403, "parent_directory_not_writable")
 
-        def remove_created():
-            # Unlink relative to the pinned directory fd so a swapped parent
-            # cannot redirect cleanup at another file.
-            try:
-                os.unlink(target.name, dir_fd=directory_fd)
-            except OSError:
-                pass
+        from .mobile_files import _same_file, publish_upload
 
+        # Verify a private sibling first. A failed write never owns the requested name.
+        staged = ".fairy-" + secrets.token_hex(16)
         try:
-            flags = (
-                os.O_WRONLY
-                | os.O_CREAT
-                | os.O_EXCL
-                | getattr(os, "O_NOFOLLOW", 0)
-            )
             try:
-                file_fd = os.open(
-                    target.name,
-                    flags,
-                    0o600,
-                    dir_fd=directory_fd,
-                )
-            except FileExistsError:
-                fail(409, "file_already_exists")
+                fd = os.open(staged, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                             dir_fd=directory_fd)
             except OSError:
                 fail(403, "file_not_writable")
             try:
-                with os.fdopen(file_fd, "wb") as handle:
+                with os.fdopen(fd, "w+b", closefd=False) as handle:
                     handle.write(payload)
                     handle.flush()
-                    os.fsync(handle.fileno())
-            except OSError:
-                remove_created()
-                fail(503, "file_write_failed")
-            try:
-                read_fd = os.open(
-                    target.name,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-                    dir_fd=directory_fd,
-                )
-                with os.fdopen(read_fd, "rb") as handle:
+                    os.fsync(fd)
+                    original = os.fstat(fd)
+                    handle.seek(0)
                     written = handle.read(len(payload) + 1)
+                digest = hashlib.sha256(written).hexdigest()
+                if written != payload or digest != hashlib.sha256(payload).hexdigest():
+                    fail(503, "file_verification_failed")
+                _same_file(directory_fd, staged, original)
+                publish_upload(directory_fd, staged, target.name)
+                _same_file(directory_fd, target.name, original)
+            except FileExistsError:
+                fail(409, "file_already_exists")
             except OSError:
-                remove_created()
-                fail(503, "file_verification_failed")
-            digest = hashlib.sha256(written).hexdigest()
-            expected = hashlib.sha256(payload).hexdigest()
-            if written != payload or digest != expected:
-                remove_created()
-                fail(503, "file_verification_failed")
+                fail(503, "file_write_failed")
+            finally:
+                try:
+                    current = os.stat(staged, dir_fd=directory_fd, follow_symlinks=False)
+                    if os.path.samestat(current, os.fstat(fd)):
+                        os.unlink(staged, dir_fd=directory_fd)
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
         finally:
             os.close(directory_fd)
         return {

@@ -5,11 +5,11 @@ import re
 
 from sqlalchemy import select
 
-from . import briefings, capability_center, initiative, outlook, v18_brief
+from . import briefings, capability_center, initiative, v18_brief
 from .service import fail
 from .store import Record, view
 
-_RESUME = re.compile(r"(?:请|帮我)?(?:接着|继续)(?:处理|办理|办|完成|设置)?(?:昨天|上次|之前|刚才)?(?:的)?(?:事情|事|任务|简报|新闻简报|气温简报|第[一二三四五12345]项)(?:吧|做)?")
+_RESUME = re.compile(r"(?:请|帮我)?(?:接着|继续)(?:处理|办理|办|完成|设置)?(?:昨天|上次|之前|刚才)?(?:的)?(?:事情|事|任务|(?i:mac)任务|桌面任务|提醒|简报|新闻简报|气温简报|第[一二三四五12345]项)(?:吧|做)?")
 _TITLE = "每日新闻与气温简报"
 
 
@@ -20,11 +20,12 @@ def track(db, s, row, data):
     draft = route.get("weather_draft")
     if not route.get("brief_request"):
         return
-    finished = route.get("daily_brief") or (route.get("v18_task") or {}).get("state") == "cancelled"
+    subscription_changed = route.get("daily_brief") or route.get("brief_cancelled")
+    cancelled = (route.get("v18_task") or {}).get("state") == "cancelled"
     sid = data.get("session_id") or "legacy"
-    if draft or finished or data.get("reply") == "已取消每日简报。":
+    if draft or cancelled or subscription_changed:
         for old in s.scalars(_rows(sid)):
-            if (not draft or view(old)["turn_id"] in data["source_ids"]):
+            if subscription_changed or view(old)["turn_id"] in data["source_ids"]:
                 old.status = "superseded"
                 old.revision += 1
     if draft:
@@ -110,28 +111,150 @@ def handle(service, turn, text):
     words = re.sub(r"[\s。！？?!，,]", "", text)
     if words == "继续设置简报" or not _RESUME.fullmatch(words):
         return
-    return service.finish_turn(turn["id"], briefing=True,
-                               metadata=dict(briefings._ROUTE, resume_checkpoint=True))
+    return service.finish_turn(turn["id"], check_goals=True)
 
 
-def resume(s, turn, source, words, route, refs, data):
+def resume(s, turn, source, route, refs, data):
     sid = source.get("session_id") or "legacy"
-    choices = list(pending(s, sid))
-    if not choices or initiative._private(source):
+    choice = next((checked for _, checked in pending(s, sid)
+                   if checked[0].id == route["resume_checkpoint"]), None)
+    if not choice or initiative._private(source):
         return "这个话题没有可安全续办的简报草稿。可以先查看每日简报或重新提出安排。"
-    which = re.search(r"第([一二三四五12345])项", words)
-    if len(choices) > 1 and not which:
-        labels = [f"第{i}项 · {_clock(item[1][2])} 的新闻与气温简报" for i, item in enumerate(choices[:5],1)]
-        return "有多项未确认的安排，请说「继续第几项」。\n" + "\n".join(labels)
-    i = ("一二三四五12345".index(which[1]) % 5) if which else 0
-    if i >= len(choices):
-        return "没有这项待办。请重新核对编号。"
-    _, (old, prior, draft) = choices[i]
+    old, prior, draft = choice
     if draft["replacing"] != data.get("brief_turn"):
         return "原订阅已经变化，不能直接沿用草稿。请先查看每日简报。"
     refs.extend([old.id, *prior["source_ids"]])
     route["review_level"] = "plan"
     route["resumed_from"] = old.id
     block = capability_center.news_block(s, data)
-    return v18_brief._draft(turn, source, refs, route, data, draft["minute"], draft["period"], None, None,
+    return v18_brief._draft(turn, source, refs, route, data, draft["minute"], draft["period"], draft["start"], None,
                             "我已重新核对订阅和权限。没有沿用上次的定位或保存许可。", block)
+
+
+_DESKTOP = {"queued": "排队中", "awaiting_approval": "待确认", "running": "进行中",
+            "paused": "已暂停", "failed": "失败", "unknown": "待核实", "blocked": "受阻"}
+_DELIVERY = {"scheduled": "已安排", "pending": "待发送", "blocked": "受阻",
+             "missed": "已错过", "posted": "已发到聊天"}
+
+
+def current(s, service, turn=None):
+    """Read original receipts, not an independently writable task list."""
+    from . import awareness, home_continuity
+
+    sid = (turn.get("session_id") or "legacy") if turn else None
+    now = datetime.now(UTC)
+    for _, (origin, data, draft) in pending(s, sid):
+        yield "brief", origin, dict(kind="goal", title=_TITLE, state="待确认", detail=_clock(draft),
+                                    next_step=data["model_route"]["v18_task"]["next_step"])
+    seen = set()
+    for origin, data, route in awareness._events(s, service, turn=turn, work_only=True):
+        if initiative._private(data):
+            continue
+        topic = data.get("session_id") or "legacy"
+        reminder = data.get("reminder")
+        if reminder and topic not in seen:
+            seen.add(topic)
+            if (reminder["state"] in ("pending", "proposed") and 0 <= awareness._age(origin, now) <= 900
+                    and not route.get("brief_request")):
+                task = awareness.task_summary(route, reminder)
+                yield reminder.get("subtype", "reminder"), origin, dict(kind="goal", title=task["goal"], state="待确认",
+                    detail="尚未确认，未执行新操作", next_step=task["next_step"])
+        if route.get("provider") != "home" or not route.get("desktop_task"):
+            continue
+        row = s.get(Record, route["desktop_task"])
+        if not row or row.kind != "home_task" or row.scope != "owner" or row.status not in _DESKTOP:
+            continue
+        task = view(row)
+        if not task.get("desktop") or task.get("desktop_topic") != topic:
+            continue
+        item = home_continuity._item(task, now, (), (), s)
+        state = "待核实" if item["expired"] else _DESKTOP[row.status]
+        yield "mac", origin, dict(kind="goal", title="Mac 桌面任务", state=state,
+                                  detail=f"北京时间 {datetime.fromisoformat(origin.created_at).astimezone(initiative.ZONE):%m月%d日 %H:%M} 提交",
+                                  next_step=item["next_step"])
+
+
+def overview(s, service, review):
+    items = []
+    if review:
+        items.append(review)
+    if delivery := briefings.fulfillment(s):
+        items.append(dict(delivery, kind="delivery", state=_DELIVERY[delivery["state"]]))
+    for _, _, item in current(s, service):
+        items.append(item)
+        if len(items) >= 8:
+            break
+    return items
+
+
+def _typed(data):
+    return data.get("media_type", "text") == "text" and not data.get("call_only")
+
+
+def _simple_draft(origin):
+    data = view(origin)
+    draft = data.get("reminder") or {}
+    return (_typed(data) and draft.get("state") == "pending" and draft.get("subtype") == "reminder"
+            and draft.get("title") and not any(draft.get(k) for k in
+                ("awaiting_title", "edit", "edit_target", "suggested_source", "fixed_time")))
+
+
+def reminder_source(s, service, turn, previous):
+    """Follow a checked reference only while it is still the current draft in this topic."""
+    route = previous.get("model_route") or {}
+    key = route.get("resume_reminder")
+    if (not key or key not in previous.get("source_ids", ()) or route.get("provider") != "home"
+            or not _typed(turn) or not _typed(previous) or initiative._private(previous)):
+        return
+    for kind, origin, _ in current(s, service, turn):
+        if (kind == "reminder" and origin.id == key and origin.revision == route.get("resume_revision")
+                and _simple_draft(origin)):
+            return view(origin)
+
+
+def check(service, s, row, source):
+    """A generic 'continue' is never an approval. Only text can reopen a draft."""
+    words = source["text"]
+    route = dict(provider="home", cloud_used=False, review_level="recheck")
+    target = ("brief" if "简报" in words else "mac" if re.search("mac|桌面", words, re.I)
+              else "reminder" if "提醒" in words else None)
+    turn = view(row)
+    items = [] if initiative._private(source) else [
+        obj for obj in current(s, service, turn) if not target or obj[0] == target]
+    if not items:
+        return "这个话题里没有可核实的待续任务。你想继续哪件事？", route
+    if which := re.search(r"第([一二三四五12345])项", re.sub(r"[\s。！？?!，,]", "", words)):
+        from .awareness import _events
+
+        previous = next(_events(s, service, turn=turn, limit=1), None)
+        choices = previous[2].get("goal_choices", []) if previous else []
+        index = "一二三四五12345".index(which[1]) % 5
+        items = [(kind, origin, item) for kind, origin, item in items
+                 if index < len(choices) and [origin.id, origin.revision] == choices[index]]
+        if not items:
+            return "编号已失效，请重新查看待续任务。", route
+    if len(items) > 1:
+        lines = ["有多项任务，请说「继续第几项」。"]
+        route["goal_choices"] = []
+        for i, (_, origin, item) in enumerate(items[:5], 1):
+            route["goal_choices"].append([origin.id, origin.revision])
+            source["source_ids"].append(origin.id)
+            lines.append(f"第{i}项 · {item['title']}（{item['state']}）{item['detail']}")
+        return "\n".join(lines), route
+    kind, origin, item = items[0]
+    if kind == "brief" and _typed(source):
+        route.update(briefings._ROUTE, resume_checkpoint=origin.id)
+        return briefings.handle(service.db, s, row, words, route, references=source["source_ids"]), route
+    source["source_ids"].append(origin.id)
+    if kind == "reminder" and _typed(source) and _simple_draft(origin):
+        from .chat_reminders import time_gap
+
+        route.update(resume_reminder=origin.id, resume_revision=origin.revision)
+        from .expression import Gap
+
+        prior = view(origin)
+        saved = (prior.get("model_route") or {}).get("gap")
+        gap = Gap(**saved) if saved else time_gap(prior["reminder"]["expression"])
+        route["gap"] = gap.record()
+        return gap.say(), route
+    return f"{item['title']}（{item['state']}）{item['next_step'].rstrip('。')}。", route

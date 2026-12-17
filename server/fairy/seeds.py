@@ -33,25 +33,9 @@ def _root(aliases, key):
     return key
 
 
-def project_seeds(session, service, memories, suppressed_source_ids, *, visible_source_ids=None):
-    """Return at most eight leads. IDs reference only current snapshot memories/sources."""
-    suppressed = set(suppressed_source_ids)
-    visible = None if visible_source_ids is None else set(visible_source_ids)
-    groups = defaultdict(list)
-    for item in memories:
-        subject = item.get("subject")
-        quote = item.get("text")
-        refs = set(item.get("source_ids") or ())
-        if (item.get("kind") != "memory" or item.get("scope") != "owner"
-                or item.get("status") != "active" or item.get("reviewed") is not True
-                or subject not in ("owner", "assistant") or not quote or not refs
-                or item["id"] in suppressed or refs & suppressed
-                or (visible is not None and not refs <= visible)):
-            continue
-        groups[(subject, normalized_fact(quote, subject))].append((item, refs))
-
-    repeated = {key: rows for key, rows in groups.items() if len(rows) >= 2}
-    source_ids = sorted({ref for rows in repeated.values() for _, refs in rows for ref in refs})
+def source_clusters(session, service, source_ids):
+    """Batch current evidence, joining copied text and revisions of the same URL."""
+    source_ids = sorted(source_ids)
     sources = {}
     aliases = {}
     for start in range(0, len(source_ids), 500):
@@ -72,16 +56,45 @@ def project_seeds(session, service, memories, suppressed_source_ids, *, visible_
                         content_root = _root(aliases, origin)
                         if url_root != content_root:
                             aliases[url_root] = content_root
-                sources[record.id] = (content, origin)
+                sources[record.id] = (payload, origin, record.revision)
 
+    return {key: (data, _root(aliases, origin), rev) for key, (data, origin, rev) in sources.items()}
+
+
+def project_seeds(session, service, memories, suppressed_source_ids, *, visible_source_ids=None, personal=False):
+    """Return at most eight leads. IDs reference only current snapshot memories/sources."""
+    suppressed = set(suppressed_source_ids)
+    visible = None if visible_source_ids is None else set(visible_source_ids)
+    groups = defaultdict(list)
+    for item in memories:
+        subject = item.get("subject")
+        quote = item.get("text")
+        refs = set(item.get("source_ids") or ())
+        if (item.get("kind") != "memory" or item.get("scope") != "owner"
+                or item.get("status") != "active" or item.get("reviewed") is not True
+                or item.get("category") == "practice_feedback"
+                or subject not in ("owner", "assistant") or not quote or not refs
+                or item["id"] in suppressed or refs & suppressed
+                or (visible is not None and not refs <= visible)):
+            continue
+        groups[(subject, normalized_fact(quote, subject))].append((item, refs))
+
+    repeated = {key: rows for key, rows in groups.items() if len(rows) >= 2}
+    source_ids = {ref for rows in repeated.values() for _, refs in rows for ref in refs}
+    sources = source_clusters(session, service, source_ids)
+    # Practice feedback and reading material may document an exercise, never a personal habit.
+    if personal:
+        sources = {key: row for key, row in sources.items() if row[1][0] == "evidence"
+                   and row[0].get("speaker") == "owner"
+                   and row[0].get("source_type") in {"user_statement", "owner_correction"}}
     seeds = []
     for (subject, statement), rows in repeated.items():
         origins, memory_ids, representative_refs, remaining_refs = set(), [], [], []
         # Prefer narrow evidence bundles. A second review of the same source adds no support.
         for item, refs in sorted(rows, key=lambda pair: (len(pair[1]), pair[0]["id"])):
-            if any(ref not in sources or item["text"] not in sources[ref][0] for ref in refs):
+            if any(ref not in sources or item["text"] not in sources[ref][0].get("text", "") for ref in refs):
                 continue
-            support = {_root(aliases, sources[ref][1]) for ref in refs}
+            support = {sources[ref][1] for ref in refs}
             if origins & support:
                 continue
             origins.update(support)

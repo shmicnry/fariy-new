@@ -1,7 +1,15 @@
-import {distribution, facts, sectionNav, panelPair} from './workspace.js';
+import {saveConfig, distribution, facts, sectionNav, panelPair} from './workspace.js';
 
 import {homePanel} from './home.js';
 import {requestPanel} from './home_requests.js';
+
+export function fileTarget(input, extensions = []) {
+    const name = input.trim();
+    if (name.startsWith('/')) return {query:'', path:name};
+    if (/^[^.\\/][^\\/]*$/u.test(name) && extensions.some(ext => name.toLowerCase().endsWith(ext))) {
+        return {query:name, path:null};
+    }
+}
 
 export async function renderSkills(ui) {
     const {el, api, panel, button, controlLabel, validateFields, confirmButton} = ui;
@@ -121,18 +129,27 @@ export async function renderSkills(ui) {
             if (skill.implementation === 'mac_create_file') {
                 const path = el('input');
                 const content = el('textarea');
-                controlLabel('新文件路径', path, row, {maxChars: 2000, help: '填写允许目录内的绝对路径。'});
+                const formats = Array.isArray(skill.planned_extensions)
+                    ? skill.planned_extensions.filter(ext => typeof ext === 'string' && /^\.[a-z0-9]+$/.test(ext)) : [];
+                controlLabel(formats.length ? '文件名或绝对路径' : '新文件路径', path, row, {maxChars: 2000, required:true,
+                    help: formats.length ? '仅填文件名时保存到已授权的 workspace/results，支持 ' + formats.join('、')
+                        + '。也可填写允许目录内的绝对路径。' : '填写允许目录内的绝对路径。'});
                 controlLabel('文件正文', content, row, {rows: 4, maxChars: 65536});
                 invokeControl = confirmButton(
                     '创建受控文件',
                     '创建允许文件',
                     'Fairy 将在允许目录内创建一个新文件。不会覆盖已有文件，并以回读哈希作为完成证据。',
                     async () => {
-                        const result = await api('skills/registry/' + skill.id + '/invoke', 'POST', {
-                            query: '',
-                            path: path.value.trim(),
-                            content: content.value,
-                        });
+                        const target = fileTarget(path.value, formats);
+                        if (!target || !validateFields(path, content)) {
+                            ui.closeDialog();
+                            if (!target) {
+                                path.focus();
+                                output.textContent = formats.length ? '请填写受支持的文件名或允许目录内的绝对路径。' : '请填写允许目录内的绝对路径。';
+                            }
+                            return false;
+                        }
+                        const result = await api('skills/registry/' + skill.id + '/invoke', 'POST', {...target, content: content.value});
                         output.textContent = JSON.stringify(result.result, null, 2);
                     }
                 );
@@ -340,28 +357,13 @@ export async function renderMac(ui) {
     scope.append(
         el('p', '文件操作只能创建新文件，不覆盖已有文件；写入后回读字节与 SHA-256。居家活动只可操作下方允许的应用，窗口识别与按键另需系统许可。', 'muted'),
         button('保存设备范围', async () => {
-        await api('config', 'PUT', {
-            revision: config.revision,
-            daily_minutes: config.daily_minutes,
-            pet_enabled: config.pet_enabled,
-            pet_skin: config.pet_skin ?? 'builtin',
-            pet_model_url: config.pet_model_url ?? '',
-            mac_allowed_apps: lines(appInput),
-            mac_allowed_paths: lines(pathConfig),
-            mac_execute: execute.checked,
-            mac_file_write: fileWrite.checked,
-            autonomous_paid: false,
-            autonomy_enabled: Boolean(config.autonomy_enabled),
-            autonomy_daily_minutes: config.autonomy_daily_minutes ?? 30,
-            autonomy_daily_items: config.autonomy_daily_items ?? 10,
-            autonomy_topic_enabled: Boolean(config.autonomy_topic_enabled),
-            autonomy_topics: config.autonomy_topics || [],
-            source_refresh_enabled: Boolean(config.source_refresh_enabled),
-            source_refresh_interval_hours: config.source_refresh_interval_hours ?? 24,
-            source_refresh_daily_limit: config.source_refresh_daily_limit ?? 5,
-            source_allowed_hosts: config.source_allowed_hosts || [],
-        });
-        await ui.refresh();
+            await saveConfig(api, config, {
+                mac_allowed_apps: lines(appInput),
+                mac_allowed_paths: lines(pathConfig),
+                mac_execute: execute.checked,
+                mac_file_write: fileWrite.checked,
+            });
+            await ui.refresh();
         })
     );
     const requests = await requestPanel(ui);

@@ -1,4 +1,4 @@
-import {character, takeMindDestination, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
+import {saveConfig, character, takeMindDestination, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
 import {renderCognitionGraph} from './explorers.js';
 import {approvalCard, approvalState, cardSchedule, cardSummary, cardTypes, createCard, renderCardPreview,
     renderTaskCard, renderCardTemplates, scheduledAt, scheduleApprovalExpiry} from './cards.js';
@@ -166,7 +166,7 @@ async function apiResponse(path, method = 'GET', body, signal) {
     }
     const r = await fetch('/v2/' + path, {
         signal,
-        cache: path === 'cognition/language' ? 'no-store' : 'default',
+        cache: path.startsWith('cognition/') || path.startsWith('files/organization?') ? 'no-store' : 'default',
         method,
         headers,
         body: binary ? body : body ? JSON.stringify(body) : undefined
@@ -1305,26 +1305,11 @@ async function renderRoute(route, ui) {
         p.append(button('保存显示设置', async () => {
             if (!mins.validity.valid) scheduling.open = true;
             if (!validateFields(modelUrl, mins)) return false;
-            await api('config', 'PUT', {
-                revision: conf.revision,
+            await saveConfig(api, conf, {
                 daily_minutes: Number(mins.value),
                 pet_enabled: check.checked,
                 pet_skin: skin.value,
                 pet_model_url: modelUrl.value.trim(),
-                mac_execute: Boolean(conf.mac_execute),
-                mac_file_write: Boolean(conf.mac_file_write),
-                autonomous_paid: false,
-                mac_allowed_apps: conf.mac_allowed_apps || [],
-                mac_allowed_paths: conf.mac_allowed_paths || [],
-                autonomy_enabled: Boolean(conf.autonomy_enabled),
-                autonomy_daily_minutes: conf.autonomy_daily_minutes ?? 30,
-                autonomy_daily_items: conf.autonomy_daily_items ?? 10,
-                autonomy_topic_enabled: Boolean(conf.autonomy_topic_enabled),
-                autonomy_topics: conf.autonomy_topics || [],
-                source_refresh_enabled: Boolean(conf.source_refresh_enabled),
-                source_refresh_interval_hours: conf.source_refresh_interval_hours ?? 24,
-                source_refresh_daily_limit: conf.source_refresh_daily_limit ?? 5,
-                source_allowed_hosts: conf.source_allowed_hosts || []
             });
             await render()
         }));
@@ -1617,7 +1602,7 @@ async function startSession() {
             clearTimeout(eventRefresh);
             eventRefresh = setTimeout(() => {
                 if (location.hash !== '#mind') return;
-                if (document.querySelector('dialog[open], .mind-language:not([hidden])')) showSyncNotice(event, meta);
+                if (document.querySelector('dialog[open], .mind-language:not([hidden]), .mind-resources[open]')) showSyncNotice(event, meta);
                 else run(renderPreservingScroll);
             }, 120);
             return;

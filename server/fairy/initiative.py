@@ -223,6 +223,10 @@ def eligible_owner_statement(s, turn, suppressed, *, allow_audio=False, limit=20
             or (not todo and (receipt or provider in ("cards", "reminders", "card_layout", "card_style")))
             or not safe_topic_query(words, limit)):
         return None
+    return _visible_statement(s, data, suppressed)
+
+
+def _visible_statement(s, data, suppressed):
     sid = data.get("session_id") or "legacy"
     topic = s.get(Record, sid)
     if topic and (topic.scope != "owner" or topic.kind != "chat_session" or topic.status != "active"
@@ -513,7 +517,7 @@ def revoke_derived(db, s, ids):
             affected.add(row.id)
 
 
-def _limit_reason(s, prefs, current):
+def _limit_reason(s, prefs, current, *, reserve=0):
     if not prefs["daily_limit"]:
         return "daily"
     if not prefs["weekly_limit"]:
@@ -525,10 +529,10 @@ def _limit_reason(s, prefs, current):
     monday = today - timedelta(days=today.weekday())
     start = datetime.combine(monday, time.min, ZONE).astimezone(timezone.utc)
     rows = s.scalars(_latest(_records("initiative_attempt", Record.created_at >= start.isoformat()))).all()
-    if len(rows) >= prefs["weekly_limit"]:
+    if len(rows) + reserve >= prefs["weekly_limit"]:
         return "weekly"
     today_count = sum(_instant(row.created_at).astimezone(ZONE).date() == today for row in rows)
-    if today_count >= prefs["daily_limit"]:
+    if today_count + reserve >= prefs["daily_limit"]:
         return "daily"
     return None
 
@@ -541,11 +545,7 @@ def contact_status(db):
         return prefs, _pause_reason(prefs, current, s) or _limit_reason(s, prefs, current)
 
 
-def _budget(s, prefs, current, last_owner):
-    if _limit_reason(s, prefs, current):
-        return False
-    if prefs["contact_mode"] == "adaptive":
-        return True
+def _can_follow_up(s, current, last_owner):
     last_reply = _instant(last_owner.created_at)
     unanswered = s.scalars(_latest(_records("initiative_attempt", Record.created_at > last_reply.isoformat())).limit(12)).all()
     if unanswered:
@@ -860,30 +860,31 @@ def publish_due(db, now=None, voice=None, background=None):
 
 
 def _publish_due(db, current, voice, *, weather=None):
+    from . import briefings
+
     with db.tx() as s:
         prefs = _prefs(s)
-        if not _locale_allowed(prefs, current, s) or _occupied(s, current):
-            return None
-        owner = s.scalar(_chat_turns().limit(1))
-        suppressed = _suppressed(s)
-        from . import briefings
-
+        pause = (_pause_reason(prefs, current, s) or ("busy" if _occupied(s, current) else None)
+                 or _limit_reason(s, prefs, current))
         adaptive = prefs["contact_mode"] == "adaptive"
-        ordinary = eligible_owner_statement(s, owner, suppressed, allow_todo=adaptive)
-        if not ordinary and not eligible_owner_statement(s, owner, suppressed, allow_brief=True):
-            return None
-        if not _budget(s, prefs, current, owner):
-            return None
-        proposal = briefings.due(s, current, weather=weather) if not _quiet_window(prefs, current) else None
+        proposal = briefings.due(s, current, weather=weather, db=db, pause=pause, prefs=prefs)
         if isinstance(proposal, briefings.ForecastRequest):
             return proposal
-        if not proposal and ordinary and weather is None:
-            proposal = _suggestion(s, current, owner, suppressed, prefs)
+        if proposal is briefings.BLOCKED:
+            return None
         if not proposal:
-            return None
+            if pause or weather is not None:
+                return None
+            owner = s.scalar(_chat_turns().limit(1))
+            suppressed = _suppressed(s)
+            if not eligible_owner_statement(s, owner, suppressed, allow_todo=adaptive):
+                return None
+            if not adaptive and not _can_follow_up(s, current, owner):
+                return None
+            proposal = _suggestion(s, current, owner, suppressed, prefs)
+            if not proposal or adaptive and voice and not voice.consider(s, current, owner, proposal[1]):
+                return None
         origin, item = proposal
-        if prefs["contact_mode"] == "adaptive" and voice and not voice.consider(s, current, owner, item):
-            return None
         data = json.loads(origin.payload)
         sid = data.get("session_id") or "legacy"
         source_ids = list(dict.fromkeys([origin.id, data["evidence_id"], *item["refs"]]))

@@ -1,6 +1,7 @@
 """Read-only attention projection over the owner's current evidence and work."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 import json
 from typing import Any, Literal
 
@@ -92,7 +93,40 @@ class TaskInfo(BaseModel):
     updated_at: str
 
 
+class OverviewItem(BaseModel):
+    kind: Literal["goal", "delivery", "review"]
+    title: str
+    state: str
+    detail: str
+    next_step: str
+
+
+class MethodInfo(BaseModel):
+    id: str
+    revision: int
+    goal: str
+    method: str
+    successes: int
+    failures: int
+    trials: int
+    matches: int
+    state: str
+    detail: str
+
+
+class Judgment(BaseModel):
+    focus: str
+    approach: str
+    basis: list[str]
+    uncertainty: str
+    next_step: str
+    seed_ids: list[str]
+
+
 class Awareness(BaseModel):
+    judgment: Judgment | None = None
+    methods: list[MethodInfo]
+    overview: list[OverviewItem]
     owner: list[str]
     capabilities: list[CapabilityInfo]
     environment: list[str]
@@ -101,6 +135,7 @@ class Awareness(BaseModel):
 
 
 class CognitionSnapshot(BaseModel):
+    file_overview: dict[str, int] | None = None
     awareness: Awareness | None = None
     embodiment: Body | None = None
     memories: list[dict[str, Any]]
@@ -144,9 +179,10 @@ def _dependencies(session, records):
     return found
 
 
-def cognition_snapshot(service):
-    with service.db.sessions() as session:
-        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+def cognition_snapshot(service, *, file_session=None):
+    with (service.db.sessions() if file_session is None else nullcontext(file_session)) as session:
+        if file_session is None:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         records = session.scalars(select(Record).where(
             Record.scope == "owner",
             Record.status.not_in(("deleted", "invalidated")),
@@ -219,6 +255,9 @@ def cognition_snapshot(service):
             data["evidence_ids"] = list(evidence)
             source_ids.update(dict.fromkeys(evidence))
             groups[row.kind].append(data)
+
+        if file_session is not None:
+            return groups, suppressed
 
         sources = []
         for ref in source_ids:

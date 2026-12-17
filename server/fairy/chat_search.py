@@ -1,4 +1,5 @@
 """Route explicit public lookups without passing conversation context to search."""
+import asyncio
 import json
 import re
 import unicodedata
@@ -65,6 +66,28 @@ def previous_weather_request(db, session_id, turn_id):
             if route.get("weather_day"):
                 return route
     return None
+
+
+async def lookup(text, session_id, turn_id, db, router, forecasts, *, owner_text):
+    from . import language_dialogue, read_tools
+
+    if (owner_text and read_tools.eligible(text)
+            and read_tools.offers(text) and not PRIVATE.search(text)):
+        place = await asyncio.to_thread(language_dialogue.typed_place, db, text)
+        if place:
+            name, period, learned = place
+            day, count, current = period
+            if current or learned or name not in CITIES:
+                if current:
+                    reply = await read_tools.observe(forecasts, name, period)
+                    route = {"provider": "open-meteo", "weather_day": day,
+                             "weather_city": name, "forecast_days": count}
+                else:
+                    reply, route = await weather_reply(name, day, forecasts, router, count)
+                if learned:
+                    route["language_hint"] = True
+                return reply, route
+    return await chat_reply(text, session_id, turn_id, db, router, forecasts)
 
 
 async def chat_reply(message, session_id, turn_id, db, router, forecasts):

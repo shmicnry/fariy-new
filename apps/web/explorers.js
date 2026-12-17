@@ -1,6 +1,6 @@
 import {capabilityNote, mountMindAtlas, mindTopology} from './mind-atlas.js';
 import {renderAwareness, renderBody} from './mind-awareness.js';
-import {renderResources} from './mind-resources.js';
+import {renderFileOrganization, renderResources} from './mind-resources.js';
 import {languageSection} from './mind-language.js';
 import {sectionNav, linkMindRecord} from './workspace.js';
 
@@ -426,6 +426,7 @@ export async function renderCognitionGraph(ui) {
             renderBody(ui, panel, snapshot.embodiment);
             if (snapshot.embodiment.state === '运行中') renderResources(ui, panel);
         }
+        renderFileOrganization(ui, panel);
         sections.push(['认知与经验', panel]);
         const language = languageSection(ui, snapshot);
         if (language) sections.push(language);
@@ -438,6 +439,20 @@ export async function renderCognitionGraph(ui) {
     atlasRoot.dataset.atlas = 'true';
     atlasRoot.dispose = atlas.dispose;
 
+}
+
+export const worldBasis = {statement:'原文陈述', observation:'直接观察', inference:'推测', prediction:'预测'};
+const assessments = {unavailable:'来源不可用', past:'已过期', future:'未生效', disputed:'有分歧',
+    reported:'单一来源', corroborated:'多方一致', hypothesis:'待实证', prediction:'待验证'};
+const outcomes = {pending:'等待独立观察', supported:'后续观察支持', refuted:'后续观察不支持', contested:'后续观察有分歧'};
+
+export function claimContext(c) {
+    const stamp = date => new Date(date).toLocaleString('zh-CN', {dateStyle:'medium', timeStyle:'short'});
+    const result = outcomes[c.prediction_result];
+    return [worldBasis[c.basis], c.assessment === 'prediction' && result ? '' : assessments[c.assessment],
+        c.independent_sources > 1 && c.independent_sources + ' 组同值来源', result,
+        c.valid_from && '自 ' + stamp(c.valid_from), c.valid_to && '至 ' + stamp(c.valid_to)]
+        .filter(Boolean).join(' · ');
 }
 
 export function renderWorldExplorer(ui, p, claims) {
@@ -458,6 +473,8 @@ export function renderWorldExplorer(ui, p, claims) {
         const statement = ui.el('div', undefined, 'claim-statement');
         statement.append(ui.el('strong', record.subject), ui.el('span', record.predicate), ui.el('strong', record.value));
         inspector.append(statement);
+        info(ui, inspector, '对象标记', record.instance);
+        info(ui, inspector, '判断依据', claimContext(record));
         if (record.quote) inspector.append(ui.el('blockquote', record.quote, 'source-excerpt'));
         info(ui, inspector, '来源状态', record.source_eligible ? '有效' : '不可用于检索');
         info(ui, inspector, '修订号', record.revision);
@@ -482,9 +499,11 @@ export function renderWorldExplorer(ui, p, claims) {
         for (const record of around) {
             const row = ui.el('div', undefined, 'world-relation');
             const other = record.subject === name ? record.value : record.subject;
-            const view = action(ui, (record.subject === name ? '→ ' : '← ') + record.predicate, () => openRecord(record), 'world-predicate');
+            const status = record.prediction_result ? '预测' : assessments[record.assessment];
+            const title = [record.instance, record.predicate, status].filter(Boolean).join(' · ');
+            const view = action(ui, (record.subject === name ? '→ ' : '← ') + title, () => openRecord(record), 'world-predicate');
             view.dataset.claimId = record.id;
-            view.setAttribute('aria-label', record.subject + ' · ' + record.predicate + ' · ' + record.value);
+            view.setAttribute('aria-label', record.subject + ' · ' + title + ' · ' + record.value);
             row.append(view);
             if (entities.includes(other) && other !== name) {
                 const neighbor = action(ui, other, () => {
@@ -503,7 +522,7 @@ export function renderWorldExplorer(ui, p, claims) {
     const build = () => {
         const term = search.value.trim().toLocaleLowerCase();
         const candidates = entities.filter(entity => entity.toLocaleLowerCase().includes(term)
-            || claims.some(record => record.subject === entity && (record.predicate + ' ' + record.value).toLocaleLowerCase().includes(term)));
+            || claims.some(record => record.subject === entity && [record.instance, record.predicate, record.value].join(' ').toLocaleLowerCase().includes(term)));
         candidates.sort((a,b) => Number(b.toLocaleLowerCase() === term) - Number(a.toLocaleLowerCase() === term));
         current = candidates.includes(current) && (!term || current.toLocaleLowerCase() === term) ? current : candidates[0];
         choices.replaceChildren();

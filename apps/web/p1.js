@@ -32,6 +32,7 @@ const errors = {
     file_content_required: '请填写新文件内容。',
     file_content_too_large: '文件内容超过 256 KiB 上限。',
     file_path_must_be_absolute: '新文件路径必须是绝对路径。',
+    invalid_file_destination: '无法确认文件名或成果目录，请核对名称，或填写已授权的绝对路径。',
     no_allowlisted_paths: '尚未配置可访问的允许目录。',
     parent_directory_not_found: '目标目录不存在。',
     path_outside_allowlist: '目标路径不在允许目录内。',

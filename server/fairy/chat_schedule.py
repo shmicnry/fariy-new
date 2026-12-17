@@ -3,13 +3,16 @@ import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
+from . import expression as feedback_text
 from .card_intent import DEPARTURES, personal_plan
 from .chat_reminders import (
-    CANCEL, DAY, MOVE, NUM, PERIOD, POLITE, REFERENCE, RELATIVE, WHEN,
-    clarification_options, edit_expression, expand_day, finish_chat_reminder, local_zone, number, previous_turn, resolve_time,
+    DAY, MOVE, NUM, PERIOD, POLITE, REFERENCE, RELATIVE, WHEN, check_time, clarification_options,
+    clarify_time, declines_draft, edit_expression, expand_day, finish_chat_reminder, local_zone, number, previous_turn, reminder_gap,
 )
 
 _ROUTE = {"provider": "reminders", "cloud_used": False}
+_DECLINED = "好，这次不设置提醒。"
+_SAVED = ("created", "rescheduled", "linked")
 _ACTION = r"(?:请|麻烦你?|记得|到时候|到时|别忘了)?(?:都|分别)?提醒我(?:一下)?"
 _END = re.compile(r"(?<=[,、;。!\s])" + _ACTION + r"(?:哦|呀|吧|啊)?$")
 _START = re.compile("^" + _ACTION + r"[,、\s]*")
@@ -20,7 +23,6 @@ _UNSAFE = re.compile(
     r"翻译|这句话|举例|他说|她说|转述|怎么|如何|每天|每周|每月|每年|闹钟|叫醒|起床|提前|[吗么呢]$"
 )
 _APPROVE = {"确认", "好", "好的", "可以", "就按这个时间", "按这个时间", "确认设置"}
-_DECLINE = CANCEL | {"不", "不用", "不要", "先不设", "不确认", "先不用了", "不需要了", "别设了", "先不提醒"}
 _SEPARATORS = " ,、;。!\n"
 _FOLLOWUP = re.compile(
     r"(?:你(?:不应该|不该|是不是应该|(?:咋|怎么|为什么|为啥)(?:还)?没(?:有)?|不是应该)|(?:请|麻烦你?)?)"
@@ -75,15 +77,16 @@ def _offer(service, turn, plan, timezone_name, lead=None):
     title, clock = plan
     zone = local_zone(timezone_name)
     if not zone:
-        return _ask(service, turn, "请检查设备时区。")
+        return _ask(service, turn, feedback_text.ZONE)
     now = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
-    due, error = resolve_time(clock[0], now)
+    due, error = check_time(clock[0], now)
     if due:
         reply, draft = _advance(title, due, now, lead) if lead else _proposal(title, due, due, zone)
     else:
         options = clarification_options(clock[0], now)
         if not options:
-            return _ask(service, turn, error)
+            return service.finish_turn(turn["id"], text=error, metadata=_ROUTE,
+                                       reminder={"state": "needs_clarification"})
         draft = dict(state="pending", subtype="reminder", timezone=zone.key, title=title, options=options,
                      expression=_anchored(clock, options))
         reply = _choices(title, options)
@@ -95,7 +98,7 @@ def _offer(service, turn, plan, timezone_name, lead=None):
             elif early > now and len(title) <= 154:
                 reply, draft = _proposal(title, event, early, zone, lead=30, choices=draft)
         elif lead:
-            return _ask(service, turn, "要提前提醒，请先用 24 小时制说明安排。")
+            return _ask(service, turn, "原定时间（24 小时制）")
     return service.finish_turn(turn["id"], text=reply, reminder=draft, metadata=_ROUTE)
 
 
@@ -115,18 +118,28 @@ def _choices(title, options):
     return f"「{title}」想让我在 {day} 的 {first} 还是 {second} 提醒你？还没设置，选好时间就能创建。"
 
 
+def _receipt(draft, *, previous=False):
+    when = datetime.fromisoformat(draft["remind_at"])
+    title = draft["title"]
+    if draft.get("event_at") and draft.get("event_title"):
+        event = datetime.fromisoformat(draft["event_at"])
+        if event.date() != when.date():
+            title = f"{event:%m月%d日 %H:%M} {draft['event_title']}"
+    notice = f"{when:%m月%d日 %H:%M} 提醒你「{title}」。"
+    if previous:
+        return "上一条回执是 " + notice + "这次没有重复创建。"
+    return ("已改为 " if draft["state"] == "rescheduled" else "已设置，") + notice
+
+
 def _without_proposal(service, turn, draft):
-    if (draft.get("state") in ("created", "rescheduled") and draft.get("card_id")
-            and draft.get("remind_at") and draft.get("title")):
-        when = datetime.fromisoformat(draft["remind_at"])
-        return service.finish_turn(turn["id"], metadata=_ROUTE,
-                                   text=f"上一条回执是 {when:%m月%d日 %H:%M} 提醒你「{draft['title']}」。这次没有重复创建。")
-    return service.finish_turn(turn["id"], metadata=_ROUTE,
-                               text="我能设置提醒。请告诉我具体时间和事项，比如「明早八点半提醒我出发」。")
+    saved = (draft.get("state") in _SAVED and draft.get("card_id")
+             and draft.get("remind_at") and draft.get("title"))
+    text = _receipt(draft, previous=True) if saved else feedback_text.SCHEDULE
+    return service.finish_turn(turn["id"], text=text, metadata=_ROUTE)
 
 
-def _ask(service, turn, reason):
-    return service.finish_turn(turn["id"], text=f"{reason} 还没设置提醒，请把每件事和对应的提醒时间一起发给我。",
+def _ask(service, turn, need, item=None):
+    return service.finish_turn(turn["id"], text=feedback_text.batch_gap("这组提醒", need, item),
                                reminder={"state": "needs_clarification"}, metadata=_ROUTE)
 
 
@@ -156,9 +169,9 @@ def _revise_group(draft, now, item, move):
             move = MOVE.fullmatch(item[2])
         title, stamp = tasks[index]
         expression = edit_expression(expand_day(move[1]), datetime.fromisoformat(stamp))
-        due, error = resolve_time(expression or "", now.astimezone(local_zone(draft["timezone"])))
+        due, error = check_time(expression or "", now.astimezone(local_zone(draft["timezone"])))
         if error:
-            message = f"第 {index+1} 项还没调整。{error}"
+            message = f"第 {index+1} 项还没调整。请{error.step()}。"
         elif any(i != index and t == title and datetime.fromisoformat(s) == due for i, (t, s) in enumerate(tasks)):
             message = "这会造成重复，先保留原计划。"
         else:
@@ -179,23 +192,68 @@ def _revise(draft, now, move, lead):
     if lead:
         return _advance(title, event, now, lead, draft if draft.get("options") else None)
     expression = edit_expression(expand_day(move[1]), event)
-    due, reason = resolve_time(expression or "", now.astimezone(zone))
+    due, reason = check_time(expression or "", now.astimezone(zone))
     if due:
         return _proposal(title, due, due, zone)
     options = clarification_options(expression or "", now.astimezone(zone))
     if options:
         return _choices(title, options), dict(state="pending", subtype="reminder", timezone=zone.key, title=title,
                                               options=options, expression=_anchored(WHEN.fullmatch(expression), options))
-    return f"{reason} 还没设置提醒。", {"state": "needs_clarification"}
+    return reason, {"state": "needs_clarification"}
 
 
-def _continue(service, turn, phrase, *, move=None, lead=None, item=None):
+def _link(service, turn, prior, text, **route):
+    receipt = prior["reminder"]
+    fields = ("card_id", "card_revision", "title", "subtype", "timezone", "remind_at",
+              "event_at", "event_title", "wake_up")
+    linked = {key: receipt[key] for key in fields if key in receipt}
+    return service.finish_turn(turn["id"], text=text, reminder={**linked, "state": "linked"},
+        metadata={**_ROUTE, **route},
+        snapshot={prior["id"]: prior["revision"], receipt["card_id"]: receipt["card_revision"]})
+
+
+def _event_move(service, turn, prior, draft, move):
+    # Only an explicitly linked event may carry the offset forward. A bare time
+    # after “改到” edits the alarm itself, breaking this linkage.
+    event_word = next((word for word in DEPARTURES if move[1].endswith(word)), None)
+    if not event_word or not (clock := WHEN.fullmatch(expand_day(move[1].removesuffix(event_word)))):
+        return
+    alarm = datetime.fromisoformat(draft["remind_at"])
+    if not draft.get("event_at"):
+        if draft["title"].startswith(DEPARTURES):
+            return _link(service, turn, prior, f"原提醒固定在 {alarm:%H:%M}，未改动。")
+        return
+    zone = local_zone(draft["timezone"])
+    event = datetime.fromisoformat(draft["event_at"])
+    now = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
+    expression = edit_expression(clock[0], event)
+    if not clock["period"] and not clock["digital"] and 1 <= number(clock["h"]) < 12:
+        part = "上午" if event.hour < 12 else "下午"
+        expression = (clock["day"] or event.date().isoformat()) + part + clock[0][clock.start("h"):]
+    revised, gap = check_time(expression, now)
+    if revised:
+        lead = int((event - alarm).total_seconds() / 60)
+        due = _earlier(revised, lead, zone)
+        if due > now:
+            title = f"{revised:%H:%M} {draft['event_title']}"
+            update = dict(state="rescheduled", subtype="reminder", edit=prior["id"], title=title,
+                          event_title=draft["event_title"], event_at=revised.isoformat(),
+                          remind_at=due.isoformat(), timezone=zone.key)
+            return service.finish_turn(turn["id"], reminder=update, metadata=_ROUTE, text=_receipt(update))
+    return service.finish_turn(turn["id"], metadata=_ROUTE, text=feedback_text.Gap(
+        "unchanged", "提醒", gap.fields if gap else ("未来的提醒时间",)))
+
+
+def _continue(service, turn, phrase, *, move=None, lead=None, item=None, period=None):
     # A reply to a just-delivered card must not confirm an older proposal.
     prior = previous_turn(service, turn, skip_deliveries=False)
     draft = (prior or {}).get("reminder") or {}
     followup = bool(_FOLLOWUP.fullmatch(phrase))
     schedule = draft.get("subtype") == "schedule"
     choices = draft.get("subtype") == "reminder" and draft.get("options")
+    if (move and draft.get("state") in _SAVED
+            and draft.get("subtype") == "reminder" and draft.get("card_id") and draft.get("remind_at")):
+        return _event_move(service, turn, prior, draft, move)
     if draft.get("state") != "pending" or not (schedule or choices):
         return _without_proposal(service, turn, draft) if followup else None
 
@@ -205,9 +263,22 @@ def _continue(service, turn, phrase, *, move=None, lead=None, item=None):
         return service.finish_turn(turn["id"], text=text, reminder=reminder,
                                    reminder_draft_id=prior["id"], metadata=_ROUTE)
 
-    if phrase in _DECLINE:
-        return finish("好，这次不设置提醒。", {"state": "cancelled"})
+    if declines_draft(phrase):
+        return finish(_DECLINED, {"state": "cancelled"})
     now = datetime.fromisoformat(turn["created_at"])
+    if period:
+        if not (choices and draft.get("inferred") and draft.get("target") == "reminder"):
+            return
+        zone = local_zone(draft["timezone"])
+        event, error = check_time(clarify_time(draft["expression"], period), now.astimezone(zone))
+        if error:
+            return finish(error, draft)
+        if event.strftime("%Y-%m-%d %H:%M") not in choices:
+            return finish(_choices(draft["title"], choices), draft)
+        text, revised = _advance(draft["title"], event, now, lead)
+        if not revised.get("schedule") or "提醒我" not in phrase:
+            return finish(text, revised)
+        return _confirm_one(service, turn, prior, revised)
     if move or lead or item:
         if schedule and draft.get("target") != "reminder" and not lead:
             return finish(*_revise_group(draft, now, item, move))
@@ -247,11 +318,12 @@ def _continue(service, turn, phrase, *, move=None, lead=None, item=None):
 
 def _confirm_one(service, turn, prior, draft):
     title, stamp = draft["schedule"][0]
-    return service.finish_turn(
-        turn["id"], text=f"已设置，{datetime.fromisoformat(stamp):%m月%d日 %H:%M} 提醒你「{title}」。",
-        reminder=dict(state="created", subtype="reminder", title=title, remind_at=stamp, timezone=draft["timezone"]),
-        reminder_draft_id=prior["id"], metadata=_ROUTE,
-    )
+    linked = {}
+    if draft.get("event_at") and draft["event_at"] != stamp and draft["title"].startswith(DEPARTURES):
+        linked = dict(event_at=draft["event_at"], event_title=draft["title"])
+    saved = dict(state="created", subtype="reminder", title=title, remind_at=stamp, timezone=draft["timezone"], **linked)
+    return service.finish_turn(turn["id"], text=_receipt(saved), reminder=saved,
+                               reminder_draft_id=prior["id"], metadata=_ROUTE)
 
 
 def _clause(chunk):
@@ -264,28 +336,54 @@ def _clause(chunk):
     return title, bool(deadline), bool(marked)
 
 
-def answer_if_requested(service, turn, text, timezone_name):
-    """Only a direct request can turn a narrative into a schedule."""
-    words = unicodedata.normalize("NFKC", text).strip().rstrip("。!").strip()
-    if words in _APPROVE | _DECLINE or _FOLLOWUP.fullmatch(words):
+def _words(text):
+    return unicodedata.normalize("NFKC", text).strip().rstrip("。!").strip()
+
+
+def call_plan(service, turn, text, timezone_name):
+    """Allow a single owner call to continue an event, never a batch or a chat draft."""
+    words = _words(text)
+    if words in ("转到聊天继续", "回到聊天继续"):
+        prior = previous_turn(service, turn) or {}
+        receipt = prior.get("reminder") or {}
+        if (receipt.get("state") in _SAVED and receipt.get("subtype") == "reminder"
+                and receipt.get("card_id") and receipt.get("card_revision")):
+            return _link(service, turn, prior, "可以在原话题继续修改这条提醒。", handoff_card=True)
+        return service.finish_turn(turn["id"], text=feedback_text.Gap("unverified", "可交接的提醒回执"), metadata=_ROUTE)
+    return _single(service, turn, words, timezone_name)
+
+
+def _single(service, turn, words, timezone_name):
+    if words in _APPROVE or declines_draft(words) or _FOLLOWUP.fullmatch(words):
         return _continue(service, turn, words)
-    # End the request before a trailing retraction can become part of the
-    # card title. Negative task content like 提醒我别忘了带伞 is still valid.
-    withdrawal = _WITHDRAW.search(words)
-    if withdrawal and "提醒我" in words[:withdrawal.start()] and not re.search(
-            r"翻译|举例|他说|她说|转述|假设|如果|[「“]", words):
-        return service.finish_turn(turn["id"], text="好的，这次不设置提醒。",
-                                   reminder={"state": "cancelled"}, metadata=_ROUTE)
-    lead, item = _LEAD.fullmatch(words), _ITEM.fullmatch(words)
+    lead = _LEAD.fullmatch(words)
+    item = None if turn.get("call_only") else _ITEM.fullmatch(words)
     move = MOVE.fullmatch(words) if not lead else None
     if lead or move or item:
         return _continue(service, turn, words, lead=lead, move=move, item=item)
     if "提前" in words:
+        if period := re.fullmatch(rf"是?({PERIOD})[, ]*(提前.+)", words):
+            if lead := _LEAD.fullmatch(period[2]):
+                return _continue(service, turn, words, lead=lead, period=period[1])
         prefix, _, suffix = words.rpartition(",")
         if (lead := _LEAD.fullmatch(suffix.strip())) and (plan := personal_plan(prefix.strip())):
             return _offer(service, turn, plan, timezone_name, lead)
     if plan := personal_plan(words):
         return _offer(service, turn, plan, timezone_name)
+
+
+def answer_if_requested(service, turn, text, timezone_name):
+    """Only a direct request can turn a narrative into a schedule."""
+    words = _words(text)
+    if result := _single(service, turn, words, timezone_name):
+        return result
+    # End the request before a trailing retraction can become part of the
+    # card title. Negative task content like 提醒我别忘了带伞 is still valid.
+    withdrawal = _WITHDRAW.search(words)
+    if withdrawal and "提醒我" in words[:withdrawal.start()] and not re.search(
+            r"翻译|举例|他说|她说|转述|假设|如果|[「“]", words):
+        return service.finish_turn(turn["id"], text=_DECLINED,
+                                   reminder={"state": "cancelled"}, metadata=_ROUTE)
     if "提醒我" not in words or "待办" in words:
         return None
     end = _END.search(words)
@@ -294,13 +392,14 @@ def answer_if_requested(service, turn, text, timezone_name):
     clocks = list(WHEN.finditer(body))
     if not clocks:
         if end and body and re.match(rf"^我?(?:{DAY}|{PERIOD})", body) and not _UNSAFE.search(words) and not RELATIVE.search(body):
-            return _ask(service, turn, "要我几点提醒你？")
+            return service.finish_turn(turn["id"], text=reminder_gap(words), metadata=_ROUTE,
+                                       reminder={"state": "needs_clarification"})
         return None
     head = POLITE.sub("", body[:clocks[0].start()].strip())
     leading = bool(_START.match(head))
     if _START.sub("", head).strip() not in ("", "我", "在"):
         if end and re.match(rf"^我?(?:{DAY}|{PERIOD})", head) and not _UNSAFE.search(head):
-            return _ask(service, turn, "请先说每件事的时间，再说内容。")
+            return _ask(service, turn, "各事项对应的时间")
         return None
     # Keep the existing parser for “明早九点提醒我”, edits, alarms and simple commands.
     tail = body[clocks[0].end():].strip(_SEPARATORS)
@@ -313,10 +412,10 @@ def answer_if_requested(service, turn, text, timezone_name):
     if not end and not leading and not first_marked:
         return None
     if _UNSAFE.search(words) or len(clocks) > 10 or RELATIVE.search(body):
-        return _ask(service, turn, "我不确定哪些时间需要提醒。")
+        return _ask(service, turn, "需要提醒的事项和对应时间")
     zone = local_zone(timezone_name)
     if zone is None:
-        return _ask(service, turn, "请检查设备时区。")
+        return _ask(service, turn, feedback_text.ZONE)
     now = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
     day = None
     proposal = False
@@ -329,14 +428,14 @@ def answer_if_requested(service, turn, text, timezone_name):
                 # "九点提醒我买下午三点的车票" has one action and a time in its object.
                 if not end and not first_deadline and words.count("提醒我") == 1 and len(clocks) == 2:
                     return None
-                return _ask(service, turn, "请把不同时间的安排分开说。")
+                return _ask(service, turn, "每个时间对应的事项")
             chunk = chunk[:boundary.start()]
         title, deadline, marked = _clause(chunk)
         if not end and not leading and not marked:
-            return _ask(service, turn, "是每件事都要提醒吗？")
+            return _ask(service, turn, "是否需要提醒", i + 1)
         if (title in REFERENCE or len(title) > 160 or re.search(r"提醒我|然后|[,、;。!\n]|还有|另外", title)
                 or title.startswith(("不", "别", "还是", "或"))):
-            return _ask(service, turn, f"第 {i+1} 项要提醒你做什么？")
+            return _ask(service, turn, "提醒内容", i + 1)
         if len(clocks) == 1 and not deadline:
             return finish_chat_reminder(service, {**turn, "text": clock[0] + "提醒我" + title}, timezone_name)
         # Share the calendar day, never the period of day, with the next clause.
@@ -344,9 +443,9 @@ def answer_if_requested(service, turn, text, timezone_name):
         period = clock["period"] or ""
         if deadline and not period and not clock["digital"] and 1 <= number(clock["h"]) <= 12:
             period = "上午" if number(clock["h"]) < 12 else "中午"
-        moment, error = resolve_time(date + period + body[clock.start("h"):clock.end()], now)
+        moment, error = check_time(date + period + body[clock.start("h"):clock.end()], now)
         if error:
-            return _ask(service, turn, f"第 {i+1} 项，{error}")
+            return _ask(service, turn, error, i + 1)
         day = moment.date().isoformat()
         if deadline:
             # A deadline isn't an alarm time. Offer a lead, never silently install it.
@@ -354,10 +453,10 @@ def answer_if_requested(service, turn, text, timezone_name):
             title = f"{moment:%H:%M} 前{title}"
             moment = _earlier(moment, 30, zone)
             if moment <= now or moment.date().isoformat() != day or len(title) > 160:
-                return _ask(service, turn, f"第 {i+1} 项想提前到几点提醒？")
+                return _ask(service, turn, "提前提醒的时间", i + 1)
         entry = (title, moment.isoformat())
         if entry in tasks:
-            return _ask(service, turn, f"「{title}」出现了两次。")
+            return _ask(service, turn, "去重后的安排", i + 1)
         tasks.append(entry)
     tasks.sort(key=lambda pair: datetime.fromisoformat(pair[1]))
     if not proposal:

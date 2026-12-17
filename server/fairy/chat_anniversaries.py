@@ -1,9 +1,11 @@
 """Resolve an explicitly requested birthday or anniversary against the owner's calendar."""
 import re
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 
+from . import expression as feedback_text
 from .chat_reminders import (
-    CANCEL, CLOCK, CONFIRM, NUM, PERIOD, REFERENCE, clarify_time, clarification_options, local_zone, number, resolve_time,
+    CANCEL, CLOCK, CONFIRM, NUM, PERIOD, REFERENCE, check_time, clarify_time, clarification_options, local_zone, number,
 )
 
 
@@ -113,7 +115,7 @@ def continue_draft(service, turn, phrase, previous, draft_id):
 def _finish(service, turn, timezone_name, title, day, clock, yearly, draft_id=None):
     zone = local_zone(timezone_name)
     if not zone:
-        return service.finish_turn(turn["id"], text="没有识别到时区，检查后再告诉我一次吧。")
+        return service.finish_turn(turn["id"], text=feedback_text.ZONE)
     now = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
     try:
         calendar_day = _next_day(day, now.date(), yearly) if day else None
@@ -121,21 +123,21 @@ def _finish(service, turn, timezone_name, title, day, clock, yearly, draft_id=No
         calendar_day = None
     reminder = {"subtype": "anniversary", "title": title, "timezone": zone.key, "repeat_yearly": yearly}
     options = []
-    if not calendar_day:
-        reply = "想在公历哪一天提醒你？比如「5月20日」。"
-    elif not title:
-        reply = "这天想纪念什么？"
-    elif len(title) > 160:
-        return service.finish_turn(turn["id"], text="请用 160 字以内的名字再告诉我一次纪念日和日期。")
-    else:
+    reply = feedback_text.Gap.from_checks("uncreated", "纪念日", {
+        "公历日期": bool(calendar_day), "纪念日名称": bool(title), "160 字以内的名称": len(title) <= 160,
+    })
+    if len(title) > 160:
+        return service.finish_turn(turn["id"], text=replace(reply, resend="纪念日安排"))
+    if not reply:
         expression = f"{calendar_day}{clock or '09:00'}"
-        due, reply = resolve_time(expression, now)
+        due, reply = check_time(expression, now)
         if due:
             reminder.update(state="created", remind_at=due.isoformat())
             repeat = "每年提醒你" if yearly else "提醒你一次"
             label = "北京时间" if zone.key == "Asia/Shanghai" else zone.key
             reply = f"记下了「{title}」，{repeat}。下次是 {due:%Y年%m月%d日 %H:%M}（{label}）。"
             return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id)
+        reply = replace(reply, subject="纪念日")
         options = clarification_options(expression, now)
     reminder.update(state="pending", day=day, clock=clock, options=options)
     return service.finish_turn(turn["id"], text=reply, reminder=reminder, reminder_draft_id=draft_id)

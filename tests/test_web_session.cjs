@@ -62,11 +62,13 @@ async function consolePage(cards = []) {
     return {element, panels, window, deliver, requests, timers: vm.runInContext('reminderTimers',context)};
 }
 
-test('private language data bypasses the browser HTTP cache', async () => {
+test('private language and file data bypass the browser HTTP cache', async () => {
     const {panels:[ui], requests} = await consolePage();
-    await ui.api('cognition/language');
-    assert.equal(requests.at(-1).url, '/v2/cognition/language');
-    assert.equal(requests.at(-1).options.cache, 'no-store');
+    for (const route of ['cognition/language', 'files/organization?offset=0&limit=20']) {
+        await ui.api(route);
+        assert.equal(requests.at(-1).url, '/v2/' + route);
+        assert.equal(requests.at(-1).options.cache, 'no-store');
+    }
 });
 
 test('a due turn, event replay and confirmation yield only one reminder notification', async () => {

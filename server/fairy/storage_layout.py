@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 
 SPACES = ("life", "work", "research")
+WORKSPACE_SECRETS = frozenset({"credentials", "credentials.json", "api-token", "web-password.json"})
 MEDIA = {"书房": "library", "文档": "documents", "音乐": "music", "视频": "videos"}
 VIEWS = {
     "设置": "settings",

@@ -20,6 +20,9 @@ def cleanup_postgres_schemas():
 
 @pytest.fixture(autouse=True)
 def isolated_runtime(tmp_path, monkeypatch):
+    from fairy import live_priority
+
+    monkeypatch.setattr(live_priority, "host_pressure", lambda: False)
     # Unit tests must never call the operator's real local/cloud model or credential store.
     monkeypatch.setenv("FAIRY_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("FAIRY_OLLAMA_MODEL", "")

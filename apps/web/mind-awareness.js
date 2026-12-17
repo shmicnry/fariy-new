@@ -1,15 +1,15 @@
 import {capabilityNote} from './mind-atlas.js';
 
-const ongoing = new Set(['待授权', '待补充', '待确认', '受阻', '待复核']);
+const ongoing = new Set(['待授权', '待补充', '待确认', '受阻', '待复核', '待核实', '已错过']);
 
 function badge(el, state) {
     const tag = el('span', state, 'mind-state');
-    if (ongoing.has(state) || ['需授权','需核实','有条件'].includes(state)) tag.classList.add('attention');
-    if (['受阻','暂不可用'].includes(state)) tag.classList.add('blocked');
+    if (ongoing.has(state) || ['需授权','需核实','有条件','已暂停','降低优先级'].includes(state)) tag.classList.add('attention');
+    if (['受阻','暂不可用','已错过'].includes(state)) tag.classList.add('blocked');
     return tag;
 }
 
-function renderTasks(ui, root, tasks, focus, previous) {
+function renderTasks(ui, root, {awareness:{tasks, overview, judgment}, seeds}, focus, previous, locate) {
     const {el, mindBrowsing:state} = ui;
     const panel = ui.panel('心光与心流', root);
     const lead = el('div', undefined, 'awareness-focus');
@@ -18,6 +18,31 @@ function renderTasks(ui, root, tasks, focus, previous) {
     if (focus?.reason) lead.append(el('p', focus.reason));
     if (focus && previous) lead.append(el('p', '上一轮心光 · ' + previous));
     panel.append(lead);
+    if (judgment) {
+        const {focus, approach, basis, uncertainty, next_step, seed_ids} = judgment;
+        const review = el('section', undefined, 'mind-judgment');
+        review.append(el('h3', '最近一次判断'), el('strong', focus), el('p', [approach, ...basis].filter(Boolean).join(' · ')));
+        if (uncertainty) review.append(el('p', uncertainty, 'mind-state attention'));
+        if (next_step) review.append(el('p', '下一步 · ' + next_step));
+        for (const seed of seeds.filter(s => seed_ids.includes(s.id) && s.kind === 'tendency_seed')) {
+            const link = el('button', '查看依据 · ' + seed.statement, 'flow-choice');
+            link.type = 'button';
+            link.onclick = () => locate(seed.id);
+            review.append(link);
+        }
+        panel.append(review);
+    }
+    if (overview.length) {
+        const list = el('ul', undefined, 'awareness-tasks');
+        for (const {state,title,detail,next_step} of overview) {
+            const row = el('li');
+            const head = el('div', undefined, 'awareness-heading');
+            head.append(el('strong', title), badge(el, state));
+            row.append(head, el('p', detail), el('p', next_step, 'muted'));
+            list.append(row);
+        }
+        panel.append(el('h3', '当前进展'), list);
+    }
     const header = el('div', undefined, 'awareness-heading');
     header.append(el('h3', '近期任务'));
     const toggle = el('button', '只看待续', 'flow-choice');
@@ -94,12 +119,38 @@ function renderCapabilities(ui, root, capabilities, locate) {
     render();
 }
 
+function methodRow(ui, {id, revision, goal, method, successes, failures, state, detail, trials, matches}) {
+    const {el, viewSignal} = ui;
+    const row = el('li', undefined, 'mind-body-row');
+    const title = goal + ' · ' + method;
+    row.append(el('strong', title), badge(el, state));
+    if (detail) row.append(el('p', detail));
+    if (trials) row.append(el('p', '工具可用性预判符合 ' + matches + ' / ' + trials + ' 次'));
+    const forget = ui.confirmButton('忘记', '忘记这条方法经验？', title, async () => {
+        if (forget.disabled || viewSignal.aborted) return false;
+        forget.disabled = true;
+        let ok = false;
+        try {
+            const receipt = await ui.api('cognition/methods/' + id, 'POST', {action:'forget', revision}, viewSignal);
+            ok = receipt?.ok === true;
+        } catch { /* A failed response can still follow a committed write. */ }
+        if (viewSignal.aborted) return false;
+        ui.closeDialog();
+        if (!ok) ui.showToast('操作结果尚未确认，请核对最新记录。', 'error');
+        await ui.refresh();
+        return ok;
+    });
+    forget.setAttribute('aria-label', '忘记' + title + '的经验');
+    row.append(el('small', '成功 ' + successes + ' 次 · 失败 ' + failures + ' 次'), forget);
+    return row;
+}
+
 export function renderAwareness(ui, topology, focus, previous, locate) {
     const {el} = ui;
     const {all, awareness, goals, nodeTitle} = topology;
     const current = focus && {title:nodeTitle(all.get(focus.node_id).record), reason:focus.reason};
     const root = el('div', undefined, 'mind-awareness');
-    renderTasks(ui, root, awareness.tasks, current, previous);
+    renderTasks(ui, root, topology, current, previous, locate);
     const facts = el('section', undefined, 'panel awareness-facts');
     const active = goals.filter(g => g.status === 'active' && g.id !== focus?.node_id)
         .map(goal => ({title:'进行中 · ' + nodeTitle(goal)}));
@@ -117,7 +168,10 @@ export function renderAwareness(ui, topology, focus, previous, locate) {
         }
         const list = el('ul');
         for (const record of records) list.append(el('li', record.title));
-        if (!records.length) list.append(el('li', '暂无记录', 'muted'));
+        if (icon === 'evolution') {
+            for (const method of awareness.methods) list.append(methodRow(ui, method));
+        }
+        if (!list.children.length) list.append(el('li', '暂无记录', 'muted'));
         facts.append(heading, list);
     }
     root.append(facts);

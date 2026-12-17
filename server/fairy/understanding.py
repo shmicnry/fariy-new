@@ -49,8 +49,13 @@ def city_slot(phrase, pending):
         return match[1], request, explicit and bool(ask_place)
 
 
+def offline(phrase):
+    return re.search(r"(?:不(?:允许|能|得|准|可|要|用|许)?|禁止|勿|别).{0,4}(?:联网|上网|外传|访问网络)"
+                     r"|(?:只|仅)(?:允许)?(?:用|使用|在|限于?)(?:本机|本地)|离线(?:查询|查|模式|使用|回答)", phrase)
+
+
 def blocked(phrase):
-    return re.search(r"别|勿|不要|不用|不许|拒绝|翻译|每天|定时|转发|转述|告诉他|问她|问他|如果|假如|引用|"
+    return offline(phrase) or re.search(r"别|勿|不要|不用|不许|拒绝|翻译|每天|定时|转发|转述|告诉他|问她|问他|如果|假如|引用|"
                      r"禁止|不要|发送|发给|订阅|提醒|打开|关闭|为什么|你会|你能查|假设|能否|可以|会查|怎么查|"
                      r"街道|地址|口令|密码|验证码|手机温度|体温|水温|[「」“”《》]", phrase)
 

@@ -3,9 +3,10 @@ import re
 import unicodedata
 from datetime import datetime
 
+from . import expression as feedback_text
 from .chat_reminders import (
-    NO_TODO_ALERT, NUM, PART, RELATIVE, TODO_PREFIX, TODO_SUFFIX, WHEN,
-    expand_day, local_zone, number, resolve_time, todo_parts,
+    NO_TODO_ALERT, NUM, RELATIVE, TODO_PREFIX, TODO_SUFFIX, WHEN,
+    check_time, expand_day, local_zone, number, timing_only, todo_parts,
 )
 
 _COUNTED = re.compile(
@@ -35,7 +36,7 @@ def _split(body, counted):
     common = None
     if len(parts) >= 2:
         tail = expand_day(parts[-1].removesuffix("提醒我").strip())
-        if tail and (WHEN.fullmatch(tail) or RELATIVE.fullmatch(tail) or PART.fullmatch(tail)):
+        if tail and timing_only(tail):
             common = tail
             parts.pop()
         first = expand_day(parts[0].removesuffix("提醒我").strip())
@@ -62,17 +63,19 @@ def answer_if_requested(service, turn, text, timezone_name):
     if not counted and len(parts) < 2:
         return None
 
-    def ask(reason):
-        return service.finish_turn(turn["id"], text=f"{reason} 这批待办还没保存，请把清单一起再发一次。",
+    def ask(need, item=None):
+        gap = feedback_text.batch_gap("这批待办", need, item, state="unsaved")
+        return service.finish_turn(turn["id"], text=gap,
                                    metadata={"provider": "cards", "cloud_used": False})
 
     if not 2 <= len(parts) <= _LIMIT or (count is not None and count != len(parts)):
-        return ask("请用顿号分开每一项，数量要和清单一致，一次可以记 2 到 10 项。")
+        return ask("用顿号分开的 2 到 10 项待办" if count is None or not 2 <= count <= _LIMIT
+                   else f"约定的 {count} 项待办（用顿号分开）")
     if _UNSAFE.search(body) or NO_TODO_ALERT.search(body):
-        return ask("我不确定哪些事需要记下，哪些需要提醒。")
+        return ask("哪些事项需要记录、哪些需要提醒")
     zone = local_zone(timezone_name)
     if zone is None:
-        return ask("请检查设备时区。")
+        return ask(feedback_text.ZONE)
     now = datetime.fromisoformat(turn["created_at"]).astimezone(zone)
     tasks = []
     lines = []
@@ -80,25 +83,25 @@ def answer_if_requested(service, turn, text, timezone_name):
     for index, part in enumerate(parts, 1):
         parsed = todo_parts("待办:" + part)
         if not parsed:
-            return ask(f"第 {index} 项要做什么？")
+            return ask("待办内容", index)
         title, when = parsed
         title = title.strip()
         if (not 1 <= len(title) <= 160 or title.startswith(("别", "不", "还是", "或", "再说"))
                 or re.search(r"提醒我|待办|叫我起床|[。!]", title) or WHEN.search(title) or RELATIVE.search(title)):
-            return ask(f"请把第 {index} 项的内容和时间说清楚。")
+            return ask("明确的待办内容（最多 160 字）", index)
         if common and when:
-            return ask("清单里有多处时间，请把时间放在对应事项前面。")
+            return ask("每项对应的提醒时间")
         expression = when or common
         if expression:
             clock = WHEN.fullmatch(expression)
             if due and clock and not clock["day"]:
                 expression = due.date().isoformat() + " " + expression
-            due, error = resolve_time(expression, now)
+            due, error = check_time(expression, now)
             if error:
-                return ask(f"第 {index} 项，{error}")
+                return ask(error, index)
         entry = (title, due.isoformat() if due else None)
         if entry in tasks:
-            return ask(f"「{title}」出现了两次，请确认是否重复。")
+            return ask("去重后的事项", index)
         tasks.append(entry)
         lines.append(f"{index}. " + (due.strftime("%m月%d日 %H:%M") if due else "未定时间") + "　" + title)
     reply = f"记好了 {len(tasks)} 件待办。" + ("同一时间的事我会合在一起提醒你。" if due else "还没定提醒时间。")

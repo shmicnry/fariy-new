@@ -24,6 +24,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .mac_file_shares import MacFileShares
+from . import file_plan
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -33,17 +34,30 @@ CHUNK = 256 * 1024
 MAX_UPLOAD = 512 * 1024 * 1024
 
 
-def publish_upload(fd, staged, name):
-    if sys.platform == "darwin":
-        # RENAME_EXCL works on Mac volumes that do not implement hard links.
-        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+def _rename_exclusive(fd, staged, name):
+    # Folder locks do not serialize Finder or other applications.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" or hasattr(libc, "renameat2"):
+        rename, flag = (libc.renameatx_np, 4) if sys.platform == "darwin" else (libc.renameat2, 1)
         rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        if rename(fd, os.fsencode(staged), fd, os.fsencode(name), 0x00000004) != 0:
+        if rename(fd, os.fsencode(staged), fd, os.fsencode(name), flag) != 0:
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code))
     else:
         os.link(staged, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
         os.unlink(staged, dir_fd=fd)
+
+
+def publish_upload(fd, staged, name):
+    _rename_exclusive(fd, staged, name)
+
+
+def _same_file(fd, name, original):
+    current = info_at(fd, name)
+    if not os.path.samestat(original, current) or (original.st_size, original.st_mtime_ns) != (
+            current.st_size, current.st_mtime_ns):
+        raise HTTPException(409, "file_version_changed")
+    return current
 
 
 class FilePath(BaseModel):
@@ -149,7 +163,7 @@ def byte_range(header, size):
     raise HTTPException(416, "invalid_range", headers={"Content-Range": f"bytes */{size}"})
 
 
-def register_mobile_files(api, root: Path, require_owner, audit_delete):
+def register_mobile_files(api, root: Path, require_owner, audit_delete, *, db=None):
     router = APIRouter(prefix="/files", dependencies=[Depends(require_owner)])
 
     shares = MacFileShares(root)
@@ -235,17 +249,19 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
         if len(target) != 1:
             raise HTTPException(422, "invalid_filename")
         with opened(names[:-1]) as fd:
-            # Serialize check + rename against other file-center writers in this folder.
             fcntl.flock(fd, fcntl.LOCK_EX)
-            info_at(fd, names[-1])
+            original = info_at(fd, names[-1])
             if body.name != names[-1]:
-                try:
-                    os.stat(body.name, dir_fd=fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    os.rename(names[-1], body.name, src_dir_fd=fd, dst_dir_fd=fd)
-                else:
-                    raise HTTPException(409, "file_already_exists")
-            return entry(names[:-1] + target, info_at(fd, body.name))
+                _rename_exclusive(fd, names[-1], body.name)
+                _same_file(fd, body.name, original)
+                if db:
+                    try:
+                        file_plan.renamed(db, root, body.path, "/".join(names[:-1] + target))
+                    except Exception:
+                        _same_file(fd, body.name, original)
+                        _rename_exclusive(fd, body.name, names[-1])
+                        raise
+            return entry(names[:-1] + target, _same_file(fd, body.name, original))
 
     @router.delete("/item")
     def delete(path: str):
@@ -263,18 +279,21 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
                         # rmdir atomically enforces the empty-directory rule.
                         os.rmdir(names[-1], dir_fd=fd)
                     else:
-                        os.rename(names[-1], staged, src_dir_fd=fd, dst_dir_fd=fd)
+                        _rename_exclusive(fd, names[-1], staged)
+                        _same_file(fd, staged, info)
                     changed = True
             except Exception:
                 if changed:
                     if is_dir:
                         os.mkdir(names[-1], mode=stat.S_IMODE(info.st_mode), dir_fd=fd)
                     else:
-                        os.rename(staged, names[-1], src_dir_fd=fd, dst_dir_fd=fd)
+                        _same_file(fd, staged, info)
+                        _rename_exclusive(fd, staged, names[-1])
                 raise
             if not is_dir:
                 # The authorized name is gone and the audit committed; cleanup cannot undo the deletion.
                 try:
+                    _same_file(fd, staged, info)
                     os.unlink(staged, dir_fd=fd)
                 except OSError:
                     logging.getLogger(__name__).error("file cleanup pending for operation %s", operation)
@@ -287,23 +306,36 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete):
             staged = ".upload-" + secrets.token_hex(16)
             tmp = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             try:
-                with os.fdopen(tmp, "wb") as output:
+                with os.fdopen(tmp, "wb", closefd=False) as output:
                     size = 0
+                    sha = hashlib.sha256()
                     async for chunk in request.stream():
                         size += len(chunk)
                         if size > MAX_UPLOAD:
                             raise HTTPException(413, "file_upload_too_large")
+                        sha.update(chunk)
                         await run_in_threadpool(output.write, chunk)
                 def publish():
                     fcntl.flock(fd, fcntl.LOCK_EX)
+                    original = os.fstat(tmp)
+                    _same_file(fd, staged, original)
                     publish_upload(fd, staged, names[-1])
-                    return entry(names, info_at(fd, names[-1]))
+                    expected = _same_file(fd, names[-1], original)
+                    if db:
+                        try:
+                            file_plan.uploaded(db, root, path, sha.hexdigest(), expected=expected)
+                        except Exception:
+                            logging.getLogger(__name__).warning("Upload receipt unavailable")
+                    return entry(names, _same_file(fd, names[-1], original))
                 return await run_in_threadpool(publish)
             finally:
                 try:
-                    os.unlink(staged, dir_fd=fd)
+                    if os.path.samestat(os.fstat(tmp), os.stat(staged, dir_fd=fd, follow_symlinks=False)):
+                        os.unlink(staged, dir_fd=fd)
                 except FileNotFoundError:
                     pass
+                finally:
+                    os.close(tmp)
 
     @router.get("/preview", operation_id="preview_mobile_file")
     @router.get("/download", operation_id="download_mobile_file")

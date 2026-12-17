@@ -24,6 +24,7 @@ _LABEL_QUESTION = re.compile(
     r"|(?:瓶|罐|桶|杯|盒|饮料|水).{0,10}(?:多大|多少[毫豪]|能装多少)"
     r"|(?:多大|多少[毫豪]).{0,4}(?:瓶|罐|桶)|[毫豪]升", re.I
 )
+_DESCRIPTION = re.compile(r"牌子|什么牌|哪个牌|品牌|颜色|顏色|什么字|多少钱|价格|看到|是什么水|这是什么")
 _MEASUREMENT = re.compile(
     r"(?:(?:净含量|淨含量|容量|规格)\s*[:：为是]?\s*)?(?:大约|大概|约为?|估计有?)?"
     r"(?:\d+(?:\.\d+)?|[一二三四五六七八九十百千万零两半点]+)\s*(?:毫升|公升|升|ml|l(?![a-z]))"
@@ -37,8 +38,6 @@ def _asks_volume(prompt):
     if re.search(r"没问|没让|不是问|不想听|不关心|别[再说提]|不要|总说|总是|一直说|不用|为什么.{0,5}说"
                  r"|存储|内存|电池|硬盘|磁盘|空间|数据|充电宝", phrase):
         return False
-    if re.search(r"什么牌|哪个牌|品牌|颜色|顏色|什么字|多少钱|价格|看到了?什么|是什么水", phrase):
-        return False
     return bool(_LABEL_QUESTION.search(phrase))
 
 
@@ -50,6 +49,41 @@ def conversational(phrase):
         r"|[零一二两三四五六七八九十百\d]+(?:加|减|乘以?|除以?|[+*/])"
         r"[零一二两三四五六七八九十百\d]+(?:等于|是)?(?:多少|几))"
         r"(?:啊|呀|呢|吧|吗)?", phrase, re.I))
+
+
+def _point(frame):
+    point = frame.get("point_x"), frame.get("point_y")
+    if all(type(v) in (float, int) and 0 <= v <= 1 for v in point):
+        return list(point)
+
+
+def _target_labels(frame, prompt, *, mirrored):
+    labels = frame.get("volume_labels")
+    point = _point(frame)
+    sides = set(re.findall(r"([左右])(?:边|邊|面|侧|側|手|瓶|那|这)", prompt))
+    if len(sides) > 1 or (not point and ("point_x" in frame or "point_y" in frame or "指" in prompt)):
+        return None
+    if not point and not sides:
+        return labels
+    # The preview can be mirrored. Device-provided coordinates are already in capture space.
+    choose_left = ("左" in sides) != mirrored
+    boxes = frame.get("label_regions")
+    if not (isinstance(labels, list) and isinstance(boxes, list) and 0 < len(labels) == len(boxes) <= 4):
+        return None
+    selected = []
+    for label, box in zip(labels, boxes):
+        if (not isinstance(box, (tuple, list)) or len(box) != 4 or
+                not all(type(v) in (float, int) and 0 <= v <= 1 for v in box)):
+            return None
+        left, top, right, bottom = box
+        if not (0 < right - left <= .65 and 0 < bottom - top <= .3):
+            return None
+        if sides and (right > .5 if choose_left else left < .5):
+            continue
+        # A marker identifies a label only near that label, never by nearest neighbour.
+        if not point or (left - .04 <= point[0] <= right + .04 and top - .04 <= point[1] <= bottom + .04):
+            selected.append(label)
+    return selected
 
 
 def _volume_answer(labels):
@@ -218,7 +252,7 @@ class Scene:
         else:
             future.set_result(msg)
 
-    async def _request_frame(self, generation, *, ambient, read_label, timeout):
+    async def _request_frame(self, generation, *, ambient, read_label, timeout, describe=False):
         from .duplex import valid_camera_jpeg
         c = self.call
         if not c.camera_enabled or not generation or generation != self.generation or c.closed:
@@ -228,7 +262,7 @@ class Scene:
         self.frame = request, future
         try:
             await c.send(dict(type="request_frame", id=request, generation=generation,
-                              **({"read_label": True} if read_label else {}),
+                              **({"read_label": True, "label_regions": True, "describe": describe} if read_label else {}),
                               watch=self.mode if ambient else "once"))
             msg = await asyncio.wait_for(future, timeout)
         except TimeoutError:
@@ -248,21 +282,29 @@ class Scene:
             self.inference.cancel()
         started = monotonic()
         read_label = not ambient and self.mode == "natural" and _asks_volume(prompt)
+        describe = bool(read_label and _DESCRIPTION.search(prompt))
         budget = min(5, c.camera_timeout)
-        msg = await self._request_frame(generation, ambient=ambient, read_label=read_label, timeout=budget)
+        msg = await self._request_frame(generation, ambient=ambient, read_label=read_label,
+                                        timeout=budget, describe=describe)
+        point = _point(msg)
+        reading = None
         if read_label:
-            # A cold OCR request can miss its deadline. Retry a missing reading
-            # once, never a conflict, and never across a lens or sharing change.
+            # Only retry empty OCR. A retry may never switch to an unmarked or different target.
             remaining = budget - (monotonic() - started)
             if msg.get("volume_labels") in (None, []) and remaining >= 1.8:
-                msg = await self._request_frame(generation, ambient=False, read_label=True, timeout=remaining)
+                msg = await self._request_frame(generation, ambient=False, read_label=True,
+                                                timeout=remaining, describe=describe)
+                if point != _point(msg):
+                    return _UNCLEAR
             with c.runtime.db.sessions() as session:
                 embodiment.require_active(session)
-            return _volume_answer(msg.get("volume_labels"))
-        x, y = msg.get("point_x"), msg.get("point_y")
-        evidence = {"name":self.source, "source":self.source}
-        if all(type(v) in (float,int) and 0 <= v <= 1 for v in (x,y)):
-            evidence["point"] = [x, y]
+            reading = _volume_answer(_target_labels(msg, prompt, mirrored=self.lens == "front"))
+            if not describe:
+                return reading
+            prompt = "只说我问到的外观、文字或品牌，略过规格和数字。" + prompt
+        evidence = {"name": self.source, "source": self.source}
+        if point:
+            evidence["point"] = point
         digest = hashlib.sha256(msg["jpeg"].encode()).digest(), evidence.get("point")
         if ambient and digest == self.last_digest:
             return
@@ -273,7 +315,7 @@ class Scene:
             if generation != self.generation or not c.camera_enabled or monotonic() - started > 6:
                 fail(409, "camera_source_changed")
             summary = _grounded_description(await c.runtime.see(msg["jpeg"], prompt, evidence))
-            if (not summary and not ambient and not c.closed and c.camera_enabled
+            if (not summary and not ambient and not reading and not c.closed and c.camera_enabled
                     and generation == self.generation and monotonic() - started < 4):
                 retry = "回答这个问题，保留物品名称和特征，省略包装规格和数字。" + prompt
                 summary = _grounded_description(await c.runtime.see(msg["jpeg"], retry, evidence))
@@ -282,13 +324,13 @@ class Scene:
             raise asyncio.CancelledError
         self.last_digest = digest
         if not summary:
-            return None if ambient else "我没看清你问的细节，能指给我看吗？"
+            return None if ambient else reading or "我没看清你问的细节，能指给我看吗？"
         if ambient and re.fullmatch(r"(?:画面)?(?:没有|无)(?:明显|显著)?变化[。！! ]*", summary):
             return
         previous = (prev or {}).get("summary", "")
         self.history.append(dict(at=monotonic(), source=self.source, summary=summary[:300], generation=generation))
         if not ambient:
-            return summary
+            return summary.rstrip("，,。 ") + "。" + reading if reading else summary
         if (self.mode in ("active", "natural") and monotonic()-self.last_comment >= 30 and
                 SequenceMatcher(None, summary, previous).ratio() < 0.72 and
                 not re.search("没有变化|无变化|不确定|看不清|没看清|无法判断", summary)):

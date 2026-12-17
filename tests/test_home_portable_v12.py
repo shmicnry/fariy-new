@@ -49,7 +49,9 @@ def test_v12_package_distinguishes_storage_files_from_legacy_files(tmp_path):
 
 
 @pytest.mark.parametrize("version", [1, 2])
-@pytest.mark.parametrize("extra", ["models/mlx-env/bin/python", "identity/.secret", "models/.tmp/x"])
+@pytest.mark.parametrize("extra", [
+    "models/mlx-env/bin/python", "identity/.secret", "models/.tmp/x", "workspace/folder/Credentials.JSON",
+])
 def test_verifier_rejects_private_paths_even_if_checksum_matches(tmp_path, version, extra):
     package = tmp_path / "portable"
     _write(package, portable.DUMP)

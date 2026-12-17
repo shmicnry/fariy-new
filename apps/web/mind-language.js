@@ -5,10 +5,12 @@ function supported(data) {
     const count = n => Number.isSafeInteger(n) && n >= 0;
     const text = s => typeof s === 'string' && s.trim().length > 0;
     return typeof data?.enabled === 'boolean' && count(data.revision) && count(data.samples)
+        && (data.continuations === undefined || count(data.continuations))
         && count(data.pause_ms) && count(data.endpoint_ms)
         && Number.isFinite(data.syllables_per_second) && data.syllables_per_second >= 0
         && Array.isArray(data.corrections) && data.corrections.every(item =>
             text(item?.id) && text(item.heard) && text(item.correct) && Object.hasOwn(scopes, item.domain)
+            && (item.usage === undefined || ['speech','alias'].includes(item.usage))
             && ['active','pending'].includes(item.status) && count(item.confirmations)
             && text(item.updated_at) && Number.isFinite(Date.parse(item.updated_at)));
 }
@@ -80,7 +82,7 @@ function showLanguage(ui, panel, signal) {
         async function change(action, details = {}) {
             // Feedback lives in this panel. Dismiss the confirmation even on a conflict.
             if (!active() || version !== generation || body.inert) return false;
-            if (['confirm', 'forget', 'reset_rhythm'].includes(action)) ui.closeDialog();
+            if (['confirm', 'forget', 'reset_rhythm', 'teach'].includes(action)) ui.closeDialog();
             body.inert = true;
             notice.textContent = '正在保存…';
             try {
@@ -135,7 +137,8 @@ function rhythm(ui, data, change, read) {
     note.append(el('p', !enabled ? '已暂停学习和使用，原有词对与统计仍保留。'
         : samples ? 'Fairy 根据你说话时的停顿调整等待时间。这里只保存汇总统计，不保留录音。'
         : '通话后会逐步积累节奏统计，这里不保留录音。'));
-    if (samples) note.append(confirmButton('清空节奏', '清空说话节奏？',
+    if (data.continuations !== undefined) note.append(el('p', '可能提前断句 · ' + data.continuations + ' 次', 'muted'));
+    if (samples || data.continuations) note.append(confirmButton('清空节奏', '清空说话节奏？',
         '语速和停顿统计将清空，句末等待恢复默认值。已添加的词对会保留。', () => change('reset_rhythm')));
     section.append(head, metrics, note);
     return section;
@@ -177,7 +180,7 @@ function teach(ui, change, notice) {
         return change('teach', {heard:from, correct:to, domain:domain.value});
     }));
     section.append(el('h2', '教 Fairy 听懂一个词'), fields,
-        el('p', '每次只填一对词，请勿输入密码或电话。纠正只帮助理解，不会授权任何操作。'));
+        el('p', '手动添加的别名用于语音和文字。请勿输入密码或电话。词对不会授权操作。'));
     return section;
 }
 
@@ -192,16 +195,21 @@ function words(ui, data, change) {
         const header = el('h3', (pending ? '待确认' : data.enabled ? '使用中' : '已保存') + ' · ' + items.length);
         if (pending) header.append(el('small', '请逐条核对，新候选保留 24 小时。'));
         const list = el('ul');
-        for (const {id, heard, correct, domain, updated_at, confirmations} of items) {
+        for (const {id, heard, correct, domain, updated_at, confirmations, usage} of items) {
             const row = el('li');
             const pair = el('div', undefined, 'language-pair');
             pair.append(el('span', scopes[domain], pending ? 'mind-state attention' : 'mind-state'),
                 el('span', heard), el('span', '→'), el('strong', correct));
+            const scope = usage === 'speech' ? '仅语音' : usage === 'alias' ? '语音和文字' : '';
+            if (scope) pair.append(el('small', scope));
             if (pending && confirmations) pair.append(el('small', '原词对'));
             const date = new Date(updated_at).toLocaleString('zh-CN', {dateStyle:'medium', timeStyle:'short'});
             const actions = el('div', undefined, 'action-strip');
+            if (usage === 'speech' && data.enabled && !pending) actions.append(confirmButton('用于文字',
+                '扩展为长期别名？', '也用于手打文字中的匹配。敏感词仍需单独确认。',
+                () => change('teach', {heard, correct, domain}), 'primary'));
             if (pending && data.enabled) actions.append(confirmButton('确认使用', '确认使用这个词对？',
-                '在「' + scopes[domain] + '」范围内使用所选词对。若有冲突，只保留你确认的这一条。',
+                (scope ? scope + ' · ' : '') + '在「' + scopes[domain] + '」范围内使用。若有冲突，只保留确认的这一条。',
                 () => change('confirm', {id}), 'primary'));
             actions.append(confirmButton(pending ? '丢弃' : '忘记', pending ? '丢弃这个候选词对？' : '忘记这个词对？',
                 '这条纠正会被删除，其他词对和说话节奏不受影响。', () => change('forget', {id})));

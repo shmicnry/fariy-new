@@ -12,7 +12,12 @@ from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 
 from .service import Service, fail
+from . import world
 from .store import Record, view
+
+
+def _reserved_seconds(data):
+    return 60 * max(0, int(data.get("reserved_minutes", data.get("estimated_minutes", 0))))
 
 
 class AutonomyService(Service):
@@ -54,35 +59,19 @@ class AutonomyService(Service):
         if record.status == "active" and data.get("active_since"):
             current = reference or datetime.now(timezone.utc)
             try:
-                seconds += max(
-                    0,
-                    int(
-                        (
-                            current - cls._timestamp(data["active_since"])
-                        ).total_seconds()
-                    ),
-                )
+                elapsed = current - cls._timestamp(data["active_since"])
+                seconds += max(0, int(elapsed.total_seconds()))
             except (TypeError, ValueError):
                 pass
-        reserved = max(
-            0,
-            int(
-                data.get(
-                    "reserved_minutes",
-                    data.get("estimated_minutes", 0),
-                )
-            ),
-        )
-        return min(seconds, reserved * 60) if reserved else seconds
+        reserved = _reserved_seconds(data)
+        return min(seconds, reserved) if reserved else seconds
 
     @classmethod
     def _summary_view(cls, record):
-        data = json.loads(record.payload)
+        data = view(record)
         elapsed = cls._elapsed_seconds(record, data)
-        return {
-            "spent_seconds": elapsed,
-            "actual_minutes": math.ceil(elapsed / 60),
-        }
+        data.update(spent_seconds=elapsed, actual_minutes=math.ceil(elapsed / 60))
+        return data
 
     def _settle(self, record):
         data = json.loads(record.payload)
@@ -124,15 +113,7 @@ class AutonomyService(Service):
                 continue
             used_seconds += spent
             if is_open:
-                reserved = max(
-                    0,
-                    int(
-                        data.get(
-                            "reserved_minutes",
-                            data.get("estimated_minutes", 0),
-                        )
-                    ),
-                ) * 60
+                reserved = _reserved_seconds(data)
                 held = max(0, reserved - spent)
                 used_seconds += held
                 reserved_seconds += held
@@ -190,10 +171,7 @@ class AutonomyService(Service):
 
     def goals(self):
         with self.db.sessions() as session:
-            rows = []
-            for goal in reversed(self._goal_rows(session)):
-                rows.append(dict(view(goal), **self._summary_view(goal)))
-            return rows
+            return [self._summary_view(goal) for goal in reversed(self._goal_rows(session))]
 
     def enforce_budget(self):
         now = datetime.now(timezone.utc)
@@ -203,18 +181,10 @@ class AutonomyService(Service):
                 if goal.status != "active":
                     continue
                 data = json.loads(goal.payload)
-                reserved = max(
-                    0,
-                    int(
-                        data.get(
-                            "reserved_minutes",
-                            data.get("estimated_minutes", 0),
-                        )
-                    ),
-                )
-                if self._elapsed_seconds(goal, data, now) < reserved * 60:
+                reserved = _reserved_seconds(data)
+                if self._elapsed_seconds(goal, data, now) < reserved:
                     continue
-                data["spent_seconds"] = reserved * 60
+                data["spent_seconds"] = reserved
                 data.update(
                     active_since=None,
                     pause_reason="budget_exhausted",
@@ -241,22 +211,21 @@ class AutonomyService(Service):
             fail(409, "goal_revision_conflict")
         return goal
 
+    def _check_conflict(self, session, candidate):
+        if candidate.get("type") == "world_conflict" and not any(
+                candidate["dedupe_key"] == key for key, _, _ in world.conflicts(session, self)):
+            fail(409, "world_conflict_stale")
+
     def start(self, id, revision):
         with self.db.tx() as session:
             goal = self._goal(session, id, revision)
             if goal.status not in ("planned", "paused"):
                 fail(409, "goal_not_startable")
             data = json.loads(goal.payload)
-            reserved = max(
-                0,
-                int(
-                    data.get(
-                        "reserved_minutes",
-                        data.get("estimated_minutes", 0),
-                    )
-                ),
-            )
-            if reserved and self._elapsed_seconds(goal, data) >= reserved * 60:
+            if candidate_id := data.get("candidate_id"):
+                self._check_conflict(session, view(self.get(session, candidate_id, "autonomy_candidate")))
+            reserved = _reserved_seconds(data)
+            if reserved and self._elapsed_seconds(goal, data) >= reserved:
                 fail(409, "goal_budget_exhausted")
             data.update(
                 active_since=datetime.now(timezone.utc).isoformat(),
@@ -273,7 +242,7 @@ class AutonomyService(Service):
                 "autonomy.goal_started",
                 {"id": goal.id},
             )
-            return dict(view(goal), **self._summary_view(goal))
+            return self._summary_view(goal)
 
     def pause(self, id, revision):
         with self.db.tx() as session:
@@ -293,7 +262,7 @@ class AutonomyService(Service):
                 "autonomy.goal_paused",
                 {"id": goal.id, "reason": "owner_paused"},
             )
-            return dict(view(goal), **self._summary_view(goal))
+            return self._summary_view(goal)
 
     def complete(self, id, revision, summary):
         if not summary.strip():
@@ -316,7 +285,7 @@ class AutonomyService(Service):
                 "autonomy.goal_completed",
                 {"id": goal.id},
             )
-            return dict(view(goal), **self._summary_view(goal))
+            return self._summary_view(goal)
 
     def cancel(self, id, revision):
         with self.db.tx() as session:
@@ -340,7 +309,7 @@ class AutonomyService(Service):
                 "autonomy.goal_cancelled",
                 {"id": goal.id},
             )
-            return dict(view(goal), **self._summary_view(goal))
+            return self._summary_view(goal)
 
     @staticmethod
     def _latest_quiz_runs(session, quiz_id=None, mode=None):
@@ -395,171 +364,83 @@ class AutonomyService(Service):
             "source_ids": [*refs, quiz.id, run.id],
         }
 
-    def _refresh_quiz_reviews(self, session, candidates, existing):
-        created = []
-        available = set()
+    def _proposals(self, session):
         for run in self._latest_quiz_runs(session):
-            proposal = self._quiz_review(session, run)
-            if not proposal:
-                continue
-            key = proposal["dedupe_key"]
-            available.add(key)
-            if key not in existing:
-                row = self.db.add(session, "owner", "autonomy_candidate", proposal)
-                created.append(view(row))
-                self.db.emit(session, "owner", "autonomy.candidate_created",
-                             {"id": row.id, "type": "quiz_review"})
-        for row, data in candidates:
-            if (data.get("type") == "quiz_review" and data.get("status") == "proposed"
-                    and data["dedupe_key"] not in available):
-                data["status"] = "superseded"
-                row.revision += 1
-                row.payload = json.dumps(data)
-                self.db.emit(session, "owner", "autonomy.candidate_superseded", {"id": row.id})
-        return created
+            if proposal := self._quiz_review(session, run):
+                yield proposal
+        for course in self.rows(session, "course"):
+            data = json.loads(course.payload)
+            if course.status == "active" and data.get("stage") == "needs_practice":
+                yield {
+                    "type": "learning", "origin": "learning_gap", "dedupe_key": "course:" + course.id,
+                    "title": "继续练习：" + data["title"],
+                    "reason": "最近练习未通过或来源需要重新验证",
+                    "question": data.get("assessment", {}).get("evidence", "请补充新的练习与原文依据"),
+                    "estimated_minutes": 15, "source_ids": data["source_ids"] + [course.id],
+                }
+        for key, ids, data in world.conflicts(session, self):
+            yield {
+                "type": "world_conflict", "origin": "world_conflict", "dedupe_key": key,
+                "title": "核对冲突：" + "/".join(filter(None, world.scope(data))),
+                "reason": "存在来源不同的相反主张",
+                "question": "请复核各来源，并把未解决的分歧保留为不确定性",
+                "estimated_minutes": 20, "source_ids": ids,
+            }
+        config = self._config(session)
+        allowed_hosts = config.get("source_allowed_hosts", [])
+        if config.get("autonomy_topic_enabled") and allowed_hosts:
+            for topic in config.get("autonomy_topics", []):
+                yield {
+                    "type": "topic", "origin": "owner_topic", "dedupe_key": "topic:" + topic,
+                    "title": "自主选题：" + topic,
+                    "reason": "所有者登记的主题，仅允许在允许的来源域名内学习",
+                    "question": "在允许域名内导入至少一个来源，并完成有原文依据的练习或主张",
+                    "estimated_minutes": 20, "source_ids": [], "allowed_hosts": allowed_hosts,
+                    "success_condition": "在允许域名内导入来源并完成有原文依据的练习或主张，记录验证结果",
+                }
 
     def refresh(self):
         created = []
         with self.db.tx() as session:
             candidates = [(row, json.loads(row.payload))
                           for row in self.rows(session, "autonomy_candidate") if row.status == "active"]
-            existing = {data.get("dedupe_key") for _, data in candidates}
-            created.extend(self._refresh_quiz_reviews(session, candidates, existing))
-            for course in self.rows(session, "course"):
-                data = json.loads(course.payload)
-                if course.status != "active" or data.get("stage") != "needs_practice":
-                    continue
-                key = "course:" + course.id
+            existing = {data.get("dedupe_key") for _, data in candidates if data.get("status") != "superseded"}
+            available = set()
+            for proposal in self._proposals(session):
+                key = proposal["dedupe_key"]
+                available.add(key)
                 if key in existing:
                     continue
-                candidate = self.db.add(
-                    session,
-                    "owner",
-                    "autonomy_candidate",
-                    {
-                        "type": "learning",
-                        "status": "proposed",
-                        "dedupe_key": key,
-                        "title": "继续练习：" + data["title"],
-                        "reason": "最近练习未通过或来源需要重新验证",
-                        "question": data.get("assessment", {}).get(
-                            "evidence", "请补充新的练习与原文依据"
-                        ),
-                        "estimated_minutes": 15,
-                        "source_ids": data["source_ids"] + [course.id],
-                        "origin": "learning_gap",
-                    },
-                )
                 existing.add(key)
-                created.append(view(candidate))
-                self.db.emit(
-                    session,
-                    "owner",
-                    "autonomy.candidate_created",
-                    {"id": candidate.id, "type": "learning"},
-                )
-            # Conflict candidates are derived from active, eligible claims.
-            claims = []
-            for claim in self.rows(session, "world_claim"):
-                if claim.status != "active":
-                    continue
-                data = json.loads(claim.payload)
-                source = self.get(session, data["source_ids"][0])
-                if self.source_eligible(source):
-                    claims.append((claim, data))
-            for claim, data in claims:
-                conflicts = [
-                    other
-                    for other, other_data in claims
-                    if other.id != claim.id
-                    and other_data["subject"] == data["subject"]
-                    and other_data["predicate"] == data["predicate"]
-                    and other_data["value"] != data["value"]
-                    and set(other_data["source_ids"]).isdisjoint(
-                        set(data["source_ids"])
-                    )
-                ]
-                if not conflicts:
-                    continue
-                ids = sorted([claim.id] + [other.id for other in conflicts])
-                key = "conflict:" + ":".join(ids)
-                if key in existing:
-                    continue
-                candidate = self.db.add(
-                    session,
-                    "owner",
-                    "autonomy_candidate",
-                    {
-                        "type": "world_conflict",
-                        "status": "proposed",
-                        "dedupe_key": key,
-                        "title": "核对冲突："
-                        + data["subject"]
-                        + "/"
-                        + data["predicate"],
-                        "reason": "存在来源不同的相反主张",
-                        "question": "请复核各来源，并把未解决的分歧保留为不确定性",
-                        "estimated_minutes": 20,
-                        "source_ids": ids,
-                        "origin": "world_conflict",
-                    },
-                )
-                existing.add(key)
-                created.append(view(candidate))
-                self.db.emit(
-                    session,
-                    "owner",
-                    "autonomy.candidate_created",
-                    {"id": candidate.id, "type": "world_conflict"},
-                )
-            # Owner-registered topics become candidates only when an explicit
-            # source allowlist exists, so autonomous study stays scoped.
-            config = self._config(session)
-            allowed_hosts = config.get("source_allowed_hosts", [])
-            if config.get("autonomy_topic_enabled") and allowed_hosts:
-                for topic in config.get("autonomy_topics", []):
-                    key = "topic:" + topic
-                    if key in existing:
-                        continue
-                    candidate = self.db.add(
-                        session,
-                        "owner",
-                        "autonomy_candidate",
-                        {
-                            "type": "topic",
-                            "status": "proposed",
-                            "dedupe_key": key,
-                            "title": "自主选题：" + topic,
-                            "reason": "所有者登记的主题，仅允许在允许的来源域名内学习",
-                            "question": "在允许域名内导入至少一个来源，并完成有原文依据的练习或主张",
-                            "estimated_minutes": 20,
-                            "source_ids": [],
-                            "origin": "owner_topic",
-                            "allowed_hosts": allowed_hosts,
-                            "success_condition": "在允许域名内导入来源并完成有原文依据的练习或主张，记录验证结果",
-                        },
-                    )
-                    existing.add(key)
-                    created.append(view(candidate))
-                    self.db.emit(
-                        session,
-                        "owner",
-                        "autonomy.candidate_created",
-                        {"id": candidate.id, "type": "topic"},
-                    )
+                proposal["status"] = "proposed"
+                row = self.db.add(session, "owner", "autonomy_candidate", proposal)
+                created.append(view(row))
+                self.db.emit(session, "owner", "autonomy.candidate_created", {"id": row.id, "type": proposal["type"]})
+            for row, data in candidates:
+                if (data.get("type") in ("quiz_review", "world_conflict") and data.get("status") == "proposed"
+                        and data["dedupe_key"] not in available):
+                    data["status"] = "superseded"
+                    row.revision += 1
+                    row.payload = json.dumps(data)
+                    self.db.emit(session, "owner", "autonomy.candidate_superseded", {"id": row.id})
         return created
+
+    def _proposed(self, session, candidate_id, revision):
+        row = self.get(session, candidate_id, "autonomy_candidate")
+        data = json.loads(row.payload)
+        if row.status != "active" or row.revision != revision:
+            fail(409, "candidate_already_changed")
+        if data["status"] != "proposed":
+            fail(409, "candidate_not_proposed")
+        return row, data
 
     def accept(self, candidate_id, revision):
         with self.db.tx() as session:
-            row = self.get(session, candidate_id, "autonomy_candidate")
-            data = json.loads(row.payload)
-            if row.status != "active" or row.revision != revision:
-                fail(409, "candidate_already_changed")
-            if data["status"] != "proposed":
-                fail(409, "candidate_not_proposed")
+            row, data = self._proposed(session, candidate_id, revision)
             config = self._config(session)
             if not config.get("autonomy_enabled", False):
                 fail(409, "autonomy_disabled")
+            self._check_conflict(session, data)
             if data["type"] == "quiz_review":
                 run = self._latest_quiz_runs(session, data["quiz_id"], data["mode"]).first()
                 if not run or run.id != data["attempt_id"] or not self._quiz_review(session, run):
@@ -608,12 +489,7 @@ class AutonomyService(Service):
 
     def dismiss(self, candidate_id, revision):
         with self.db.tx() as session:
-            row = self.get(session, candidate_id, "autonomy_candidate")
-            data = json.loads(row.payload)
-            if row.status != "active" or row.revision != revision:
-                fail(409, "candidate_already_changed")
-            if data["status"] != "proposed":
-                fail(409, "candidate_not_proposed")
+            row, data = self._proposed(session, candidate_id, revision)
             data["status"] = "dismissed"
             row.payload = json.dumps(data)
             row.revision += 1

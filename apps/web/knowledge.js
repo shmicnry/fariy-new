@@ -1,6 +1,6 @@
 import {mountWebSearch} from './web-search.js';
-import {facts, recordTitle, foldPanel, panelPair, sectionNav} from './workspace.js';
-import {renderWorldExplorer} from './explorers.js';
+import {saveConfig, facts, recordTitle, foldPanel, panelPair, sectionNav} from './workspace.js';
+import {renderWorldExplorer, worldBasis, claimContext} from './explorers.js';
 
 const courseSpaces = {life: '生活空间', work: '工作空间', research: '研究空间'};
 
@@ -63,6 +63,34 @@ function courseImport(ui, box, source, review) {
         body.append(actions);
         ui.openDialog(action + '到' + name, body, {variant: 'confirm', dismissOnBackdrop: false});
     }, 'secondary'));
+}
+
+function worldFields({el, controlLabel}, form) {
+    const grid = el('div', undefined, 'field-grid');
+    form.append(grid);
+    const marker = controlLabel('对象标记', el('input'), grid, {maxChars:120, help:'可选，用于区分同名对象。'});
+    const basis = el('select');
+    for (const [key,label] of Object.entries(worldBasis)) basis.append(new Option(label,key));
+    controlLabel('依据类型', basis, grid, {help:'直接观察的值须见于原文。预测由后续独立观察核对。'});
+    const time = label => {
+        const field = el('input');
+        field.type = 'datetime-local';
+        return controlLabel(label, field, grid, {help:'可选，按设备本地时间。'});
+    };
+    const from = time('生效时间'), to = time('截止时间');
+    return () => {
+        const data = {};
+        if (marker.value.trim()) data.instance = marker.value.trim();
+        if (basis.value && basis.value !== 'statement') data.basis = basis.value;
+        for (const [key, field] of [['valid_from',from], ['valid_to',to]]) {
+            if (!field.value && !field.validity?.badInput) continue;
+            const date = new Date(field.value);
+            if (!Number.isFinite(date.getTime())) throw Error('请填写完整的本地日期和时间。');
+            data[key] = date.toISOString();
+        }
+        if (data.valid_to && data.valid_from >= data.valid_to) throw Error('截止时间需晚于生效时间。');
+        return data;
+    };
 }
 
 export async function renderKnowledge(ui) {
@@ -133,22 +161,8 @@ export async function renderKnowledge(ui) {
     refreshSettings.append(
         button('保存来源检查计划', async () => {
             if (!validateFields(refreshInterval, refreshLimit)) return false;
-            await api('config', 'PUT', {
-                revision: sourceConfig.revision,
-                daily_minutes: sourceConfig.daily_minutes ?? 45,
-                pet_enabled: sourceConfig.pet_enabled ?? false,
-                pet_skin: sourceConfig.pet_skin ?? 'builtin',
-                pet_model_url: sourceConfig.pet_model_url ?? '',
-                mac_execute: sourceConfig.mac_execute ?? false,
-                mac_file_write: sourceConfig.mac_file_write ?? false,
-                mac_allowed_apps: sourceConfig.mac_allowed_apps || [],
-                mac_allowed_paths: sourceConfig.mac_allowed_paths || [],
+            await saveConfig(api, sourceConfig, {
                 autonomous_paid: sourceConfig.autonomous_paid ?? false,
-                autonomy_enabled: sourceConfig.autonomy_enabled ?? false,
-                autonomy_daily_minutes: sourceConfig.autonomy_daily_minutes ?? 30,
-                autonomy_daily_items: sourceConfig.autonomy_daily_items ?? 10,
-                autonomy_topic_enabled: Boolean(sourceConfig.autonomy_topic_enabled),
-                autonomy_topics: sourceConfig.autonomy_topics || [],
                 source_refresh_enabled: refreshEnabled.checked,
                 source_refresh_interval_hours: Number(refreshInterval.value),
                 source_refresh_daily_limit: Number(refreshLimit.value),
@@ -303,6 +317,7 @@ export async function renderKnowledge(ui) {
     const subject = controlLabel('实体', el('input'), identity, {maxChars: 160, required: true});
     const predicate = controlLabel('关系', el('input'), identity, {maxChars: 160, required: true});
     const value = controlLabel('主张值', el('textarea'), form, {rows: 2, maxChars: 2000, required: true});
+    const context = ui.capabilities?.world_context ? worldFields(ui, form) : null;
     const source = el('select');
     source.classList.add('source-select');
     source.append(new Option('请选择材料', ''), ...materials.filter(item => item.source_eligible).map(item => new Option(item.title, item.id)));
@@ -310,7 +325,12 @@ export async function renderKnowledge(ui) {
     const quote = controlLabel('原文依据', el('textarea'), form, {rows: 3, maxChars: 4000, required: true, help: '逐字摘录材料中的原文。'});
     form.append(button('登记知识主张', async () => {
         if (!validateFields(subject, predicate, value, source, quote)) return false;
+        const qualifiers = context?.();
+        if (qualifiers?.basis === 'observation' && !quote.value.includes(value.value.trim())) {
+            throw Error('直接观察的主张值需出现在引用原文中。');
+        }
         await api('world/claims', 'POST', {
+            ...qualifiers,
             subject: subject.value,
             predicate: predicate.value,
             value: value.value,
@@ -327,7 +347,7 @@ export async function renderKnowledge(ui) {
                 || (state.value === 'eligible' && c.source_eligible)
                 || (state.value === 'ineligible' && !c.source_eligible)
                 || (state.value === 'conflict' && c.conflicts_with?.length)) &&
-            [c.subject, c.predicate, c.value].some(value => String(value ?? '').toLocaleLowerCase().includes(keyword))
+            [c.subject, c.instance, c.predicate, c.value].some(value => String(value ?? '').toLocaleLowerCase().includes(keyword))
         ));
         if (!match.length) rows.append(el('p', '没有符合条件的知识主张。', 'workspace-empty'));
         for (const c of match) {
@@ -335,9 +355,10 @@ export async function renderKnowledge(ui) {
             const evidence = el('details', undefined, 'record-disclosure');
             evidence.append(el('summary', '原文依据与修订'), el('blockquote', c.quote), el('p', '修订号 ' + c.revision + ' · 来源 ID ' + (c.source_ids || []).join('、'), 'muted'));
             card.append(
-                el('h3', c.subject + ' / ' + c.predicate),
+                el('h3', [c.subject,c.instance,c.predicate].filter(Boolean).join(' / ')),
                 el('p', c.value, 'record-text'),
-                el('small', (c.source_eligible ? '来源当前有效' : '来源当前不参与检索') + ' · 不同主张 ' + (c.conflicts_with?.length || 0) + ' 条'),
+                el('small', [claimContext(c), c.source_eligible ? '来源当前有效' : '来源当前不参与检索',
+                    '不同主张 ' + (c.conflicts_with?.length || 0) + ' 条'].filter(Boolean).join(' · ')),
                 evidence,
                 confirmButton(
                     '撤回这条主张',

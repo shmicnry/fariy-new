@@ -1,6 +1,7 @@
 """Explicit voice replies in the owner's chat, synthesized with the selected local voice."""
 import asyncio
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -131,6 +132,7 @@ def _publish(file_root, name, audio):
             os.link(staged, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
         finally:
             os.unlink(staged, dir_fd=fd)
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
 
 
 def discard_chat_voice(file_root, media_ref):
@@ -155,12 +157,13 @@ async def render_voice_answer(answer, turn_id, voice, file_root, *, verbatim=Fal
                 extension, audio, seconds = await asyncio.to_thread(lambda: _voice_note(voice.speak(words)))
         name = f"Fairy-语音-{UUID(turn_id)}{extension}"
         # A late result after timeout or cancellation must never publish a file.
-        _publish(file_root, name, audio)
+        published = _publish(file_root, name, audio)
     except TimeoutError:
         return answer, {"voice_error": "voice_timeout"}
     except (HTTPException, OSError, ValueError, wave.Error, EOFError):
         return answer, {"voice_error": "voice_unavailable"}
-    return answer, {"reply_type": "audio", "reply_media_ref": name, "reply_voice_seconds": seconds}
+    return answer, {"reply_type": "audio", "reply_media_ref": name, "reply_voice_seconds": seconds,
+                    "_file_proof": ((file_root / name).absolute(), published, hashlib.sha256(audio).hexdigest())}
 
 
 def attach_voice_receipt(service, finished, route):
@@ -171,6 +174,8 @@ def attach_voice_receipt(service, finished, route):
         if row.status != "completed" or row.revision != finished["revision"] or not current.get("reply"):
             return current
         data = json.loads(row.payload)
+        from .file_plan import voice_receipt
+        voice_receipt(service.db, session, row, route)
         data["model_route"] = {**(data.get("model_route") or {}), **route}
         row.payload = json.dumps(data, ensure_ascii=False)
         row.revision += 1

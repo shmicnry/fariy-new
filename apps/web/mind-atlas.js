@@ -1,7 +1,7 @@
 export const capabilityNote = '能力和组合仅供查看。执行时仍需核实授权、设备和服务状态。';
 
 // These are display records, not evidence, new memories or executable actions.
-function awarenessRecords(data) {
+function awarenessRecords(data, active) {
     const rows = key => Array.isArray(data?.[key]) ? data[key] : [];
     const facts = (key, category) => rows(key).map((title, index) => ({
         id:'awareness:' + key + ':' + index, category, title
@@ -16,7 +16,29 @@ function awarenessRecords(data) {
         state:task.state, detail:task.next_step, updated_at:task.updated_at,
         detailLabel:['已完成','已取消'].includes(task.state) ? '回执' : '下一步'
     }));
+    const methods = active ? rows('methods') : [];
+    const review = active && data?.judgment;
+    const texts = arr => Array.isArray(arr) && arr.every(s => typeof s === 'string');
+    let judgment;
+    if (review && texts(review.basis) && texts(review.seed_ids) &&
+        texts([review.focus, review.approach, review.uncertainty, review.next_step])) {
+        const {focus, approach, basis, seed_ids, uncertainty, next_step} = review;
+        judgment = {focus, approach, basis, seed_ids, uncertainty, next_step};
+    }
     return {
+        judgment,
+        methods:new Set(methods.map(m => m?.id)).size !== methods.length ? [] : methods.filter(m =>
+            typeof m?.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(m.id)
+            && Number.isSafeInteger(m.revision) && m.revision > 0
+            && [m.successes, m.failures].every(n => Number.isSafeInteger(n) && n >= 0)
+            && [m.goal, m.method, m.state].every(s => typeof s === 'string' && s.trim()) && typeof m.detail === 'string')
+            .map(({id,revision,goal,method,successes,failures,state,detail,trials,matches}) =>
+                ({id,revision,goal,method,successes,failures,state,detail,
+                 ...([trials,matches].every(Number.isSafeInteger) && trials > 0 && matches >= 0 && matches <= trials
+                      ? {trials,matches} : {})})),
+        overview:rows('overview').filter(item => ['goal','delivery','review'].includes(item?.kind)
+            && ['title','state','detail','next_step'].every(key => typeof item[key] === 'string'))
+            .map(({kind,title,state,detail,next_step}) => ({kind,title,state,detail,next_step})),
         capabilities, tasks, owner:facts('owner','主人的目标与偏好'),
         environment:facts('environment','环境与执行回执'), experiences:facts('experiences','经验与改进')
     };
@@ -47,7 +69,7 @@ export function mindTopology(snapshot) {
         const ids = memories.filter(m => m.subject === subject).map(m => m.id);
         return ids.length ? [{id:'subject:'+subject,kind:'subject_summary',title,memory_ids:ids}] : [];
     });
-    const awareness = awarenessRecords(snapshot.awareness);
+    const awareness = awarenessRecords(snapshot.awareness, snapshot.embodiment?.state === '运行中');
     const {capabilities, tasks} = awareness;
     // Additional atlas nodes must not change the independent owner and history lists.
     const owner = [...awareness.owner], environment = [...awareness.environment], experiences = [...awareness.experiences];

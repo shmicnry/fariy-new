@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import text as sql
 
+from . import expression as feedback_text
 from .chat_reminders import local_zone
 from .todo_groups import item
 
@@ -23,7 +24,7 @@ def answer_if_requested(service, question, timezone_name):
         return None
     zone = local_zone(timezone_name)
     if zone is None:
-        return "我没认出设备的时区。请检查时区后再问我。", {}, None
+        return feedback_text.ZONE.say(), {}, None
     now = datetime.now(zone)
     period = listing["when"] if listing else None
     todos = bool(listing and listing["kind"] in ("待办", "待办事项"))

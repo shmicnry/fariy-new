@@ -30,6 +30,7 @@ from uuid import uuid4
 from fastapi import HTTPException, WebSocket
 from pydantic import ValidationError
 
+from . import expression as feedback_text
 from . import awareness, chat_capabilities, initiative, live_senses, live_priority
 from . import language_dialogue as language, language_profile, read_tools
 from .understanding import spoken_city as _spoken_city, weather_request as _weather_request
@@ -77,6 +78,8 @@ class EnergyVad:
         self.voiced_ms = 0
         self.endpoint_ms = 600
         self.longest_pause_ms = 0
+        self._gap_ms = 0
+        self.continuation_ms = None
         self.silence_ms = 0
         self._voiced_run = 0
         self._until_quiet = 0
@@ -100,8 +103,12 @@ class EnergyVad:
             if not voiced:
                 self.noise_floor = 0.95 * self.noise_floor + 0.05 * rms
             if not self.in_speech:
+                if not voiced and self._gap_ms:
+                    self._gap_ms = self._gap_ms + 20 if self._gap_ms < 1000 else 0
                 self._voiced_run = self._voiced_run + 1 if voiced else 0
                 if self._voiced_run >= 2:
+                    self.continuation_ms = self._gap_ms or None
+                    self._gap_ms = 0
                     self._continued = bool(self._until_quiet)
                     self.in_speech = True
                     self.longest_pause_ms = 0
@@ -129,6 +136,8 @@ class EnergyVad:
                         self._until_quiet = max(0, max(600, offset) - self.silence_ms)
                     if self._continued or self._until_quiet or self.speech_ms >= 30000:
                         events[-1]["truncated"] = True
+                    elif self.voiced_ms >= 500:
+                        self._gap_ms = self.silence_ms
                     self.in_speech = False
                     self.speech_ms = 0
                     self.voiced_ms = 0
@@ -175,6 +184,8 @@ class DuplexSession:
         self.camera_enabled = False
         self.scene = live_senses.Scene(self)
         self.call_only = self.turn_options.get("call_only", False)
+        if self.call_only and self.turn_options.get("owner_chat"):
+            self.turn_options = dict(self.turn_options, reminder_scope=uuid4().hex)
         self.client_speech = client_speech and not self.call_only
         self.segmented_audio = segmented_audio and self.call_only
         self.camera_timeout = camera_timeout
@@ -185,6 +196,7 @@ class DuplexSession:
         self.weather_pending = None
         self.clarification = None
         self.rhythm_loaded = False
+        self.speech_ended_at = 0.0
         self.previous_phrase = None
         self.location_request = None
         self.call_followup_task: asyncio.Task | None = None
@@ -247,6 +259,10 @@ class DuplexSession:
         started = any(e["event"] == "speech_start" for e in events)
         ended = [e for e in events if e["event"] in ("speech_end", "speech_discarded")]
         if started:
+            # Ignore a normal exchange or a transport gap. Never splice ASR or replay actions.
+            if (self.state not in ("listening", "thinking") or self.playback
+                    or time.monotonic() - self.speech_ended_at > 0.65):
+                self.vad.continuation_ms = None
             self.utterance_generation = self.scene.generation
             if self.scene.inference and not self.scene.inference.done():
                 self.scene.inference.cancel()
@@ -302,8 +318,10 @@ class DuplexSession:
             return
         if self.turn_task and not self.turn_task.done():
             self.turn_task.cancel()
-        self.turn_task = asyncio.create_task(self._process(audio, dict(event, generation=self.utterance_generation,
-                                                                    pause_ms=self.vad.longest_pause_ms)))
+        self.speech_ended_at = time.monotonic()
+        segment = dict(event, generation=self.utterance_generation, pause_ms=self.vad.longest_pause_ms,
+                       continuation_ms=self.vad.continuation_ms)
+        self.turn_task = asyncio.create_task(self._process(audio, segment))
 
     async def _transcribe(self, audio):
         body = LiveInput(audio_base64=base64.b64encode(wav_wrap(audio)).decode(),
@@ -364,12 +382,19 @@ class DuplexSession:
                 return
         if self.call_only and local_command and event.get("voiced_ms") and hasattr(self.runtime.db, "sessions"):
             syllables = len(re.findall(r"[一-鿿]|[A-Za-z]+|[0-9]", text))
+            unfinished = re.fullmatch(r"我话?还没[说讲]完[呢啊]?", language.terms.normalize(call_phrase(text)))
+            gap = event.get("continuation_ms") if event["voiced_ms"] >= 500 and not intent else None
+            if unfinished:
+                gap = min(1000, self.vad.endpoint_ms + 80)
             try:
                 await asyncio.to_thread(language_profile.observe, self.runtime.db, syllables,
-                                        event["voiced_ms"], event.get("pause_ms") or None)
+                                        event["voiced_ms"], event.get("pause_ms") or None, gap)
                 await self._refresh_rhythm()
             except Exception:
                 LOG.warning("Speech rhythm observation unavailable")
+            if unfinished:
+                await self._set_state("idle")
+                return
         if self.closed or self.ending:
             return
         if not self.call_only:
@@ -438,7 +463,10 @@ class DuplexSession:
             options = dict(self.turn_options, perception_channel=channel)
             reading = language.Reading()
             if self.call_only and self.turn_options.get("owner_chat") and channel == "audio":
-                if not intent:
+                if notice := read_tools.local_constraint(text):
+                    reading = language.Reading(reply=notice)
+                    intent = "language"
+                elif not intent:
                     reading = await asyncio.to_thread(language.interpret, self.runtime.db, text,
                                                       self.weather_pending, self.clarification, alternate,
                                                       self.previous_phrase)
@@ -579,7 +607,7 @@ class DuplexSession:
             # Only keep the requested period and metric. Never carry a fix across turns.
             self.weather_pending = (time.monotonic() + WEATHER_FOLLOWUP_SECONDS, weather)
             if not self.location_enabled or not self.location_status:
-                return "这通电话暂时取不到手机所在城市。告诉我城市名，我可以直接查。"
+                return feedback_text.CITY.say()
         if check and not (self.location_enabled and self.location_status):
             return status_answer()
         if purpose == "weather" and not self.location_status:

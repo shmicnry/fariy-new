@@ -429,6 +429,9 @@ class Service:
                 refs = [s.get(Record, id) for id in ids]
                 if any(not self.source_eligible(x) or x.scope != "owner" or not self.turn_source_visible(s, x) for x in refs):
                     continue
+                if any(ref.kind == "world_claim" for ref in refs):
+                    # Reload the live claims, never yesterday's answer as supporting evidence.
+                    continue
                 if not include_calls and any(
                     ref.kind == "turn" and json.loads(ref.payload).get("call_only") for ref in refs[1:]
                 ):
@@ -461,26 +464,6 @@ class Service:
                 "budget_unit": "characters",
                 **({"_latest_contact": True} if latest_contact else {}),
             }, snapshot
-
-    def memory(self, text, sources, key):
-        with self.db.tx() as s:
-            body = {"text": text, "source_ids": sources}
-            cached = self.replay(s, key, body)
-            if cached is not None:
-                return cached
-            if not sources:
-                fail(422, "evidence_required")
-            for id in sources:
-                r = self.get(s, id)
-                if r.kind not in ("evidence", "material") or r.status != "active":
-                    fail(422, "invalid_source")
-                if text not in json.loads(r.payload).get("text", ""):
-                    fail(422, "exact_source_quote_required")
-            r = self.db.add(s, "owner", "memory", body)
-            self.db.emit(s, "owner", "memory.created", {"id": r.id})
-            result = view(r)
-            self.remember_result(s, key, body, result)
-            return result
 
     def invalidate(self, id, revision):
         with self.db.tx() as s:
@@ -535,9 +518,12 @@ class Service:
 
     def start_turn(self, text, key, routing="auto", session_id=None, media_type="text",
                    media_ref=None, asr_text=None, retry_of=None, device_location=None, owner_chat=None,
-                   perception_channel=None, call_only=False, streamed=False, private_language=False):
+                   perception_channel=None, call_only=False, streamed=False, private_language=False,
+                   reminder_scope=None):
         with self.db.tx() as s:
             metadata = {"call_only": True} if call_only else {}
+            if call_only and owner_chat and reminder_scope:
+                metadata["reminder_scope"] = reminder_scope
             if session_id:
                 self.active_topic(s, session_id)
                 metadata["session_id"] = session_id
@@ -657,6 +643,8 @@ class Service:
         growth_alias=None,
         failed_rule=None,
         briefing=False,
+        check_goals=False,
+        method_trial=None,
         brief_read=None,
         card_style=None,
         desktop_command=False,
@@ -664,6 +652,7 @@ class Service:
         capabilities=None,
     ):
         from . import dynamic_cards, growth, growth_chat
+        from .expression import Gap
 
         with self.db.tx() as s:
             r = self.get(s, id, "turn")
@@ -684,11 +673,30 @@ class Service:
                 decision, text, snapshot = decide(s, practice, self)
                 snapshot[data["evidence_id"]] = self.get(s, data["evidence_id"], "evidence").revision
                 focus = decision["focus"]
+            claims = set()
             for source_id, revision in (snapshot or {}).items():
                 source = s.get(Record, source_id)
                 if not self.snapshot_source_valid(source, revision, s):
                     error = "context_snapshot_invalidated"
                     text = None
+                elif source.kind == "world_claim":
+                    claims.add(source_id)
+            if claims and not error:
+                from . import world
+
+                if review := world.recheck(s, self, claims, snapshot, data["text"]):
+                    metadata = {**(metadata or {}), "world_review": review}
+                    if (reminder or approval_request or todo_batch or briefing or desktop_command or
+                            reminder_draft_id or study_topic or card_style or growth_alias or check_goals):
+                        error, text = "context_snapshot_invalidated", None
+                    else:
+                        proposals, presentation = [], None
+                        text = Gap("unverified", "这项结论", reason={
+                            "expired": "此前的记录已不适用于现在",
+                            "disputed": "相关记录存在分歧",
+                            "changed": "出现了新的观察结果",
+                            "ambiguous": "还需确认具体指的是哪一个对象",
+                        }[review])
             search = None
             if (metadata or {}).get("provider") == "home":
                 from .home_chat import SearchSources
@@ -705,6 +713,12 @@ class Service:
             if (metadata or {}).get("attachment_source_turn_id") == id and "user" in data.get("hidden_roles", []):
                 error = "context_snapshot_invalidated"
                 text = None
+            if method_trial is not None:
+                from . import embodiment
+
+                if (r.revision != method_trial.revision or not self.turn_source_visible(s, r)
+                        or not data.get("owner_chat") or embodiment.require_active(s) != method_trial.epoch):
+                    error, text = "context_snapshot_invalidated", None
             if (approval_request or reminder or todo_batch) and data.get("hidden_roles"):
                 error = "context_snapshot_invalidated"
                 text = None
@@ -735,6 +749,12 @@ class Service:
                     fail(403, "owner_chat_required")
                 text = dynamic_cards.adjust_recent(self.db, s, data, card_style)
                 metadata = {"provider": "card_style", "cloud_used": False}
+            if check_goals and not error:
+                from . import continuity
+
+                if not data.get("owner_chat") or data.get("hidden_roles"):
+                    fail(403, "owner_chat_required")
+                text, metadata = continuity.check(self, s, r, data)
             if (briefing or brief_read) and not error:
                 from . import briefings
 
@@ -758,6 +778,9 @@ class Service:
                 if not eligible:
                     fail(403, "owner_chat_required")
                 text, reminder, rule = growth_chat.authorize(self.db, s, growth_alias, text, reminder)
+            if isinstance(text, Gap):
+                metadata = {**(metadata or {}), "gap": text.record()}
+                text = text.say(spoken=bool(data.get("call_only") or data.get("media_type") == "audio"))
             if (data.get("call_only") and data.get("owner_chat") and not error
                     and (metadata or {}).get("provider") in ("ollama", "cloud")):
                 text, _ = growth_chat.guard(data["text"], text, metadata=metadata, capabilities=capabilities)
@@ -782,6 +805,9 @@ class Service:
                 text = queue_requested_study(self.db, s, r, data, study_topic)
             data.update(reply=text, error=error, finished_at=now())
             if metadata:
+                if "_file_proof" in metadata:
+                    from .file_plan import voice_receipt
+                    voice_receipt(self.db, s, r, metadata)
                 data["model_route"] = metadata
                 if _uses_language_profile(metadata):
                     # Prevent idle reflection and proactive contact from
@@ -863,6 +889,10 @@ class Service:
                     from .initiative import observe_completed_turn
 
                     from . import continuity
+                    if method_trial:
+                        from .method_memory import record
+
+                        record(self.db, s, r, method_trial)
                     continuity.track(self.db, s, r, data)
                     observe_completed_turn(self.db, s, r, data)
                 self.db.add(
@@ -1117,6 +1147,19 @@ class Service:
         self.db.emit(s, "owner", "learning.queued", {"course_id": course.id})
         return material, course
 
+    def _latest_practice(self, s, course_id):
+        latest = None
+        for row in self.rows(s, "practice"):
+            if row.status != "active":
+                continue
+            attempt = json.loads(row.payload)
+            if attempt.get("course_id") != course_id or attempt.get("evaluation") == "ungraded":
+                continue
+            # Preserve the original stable ordering when reviews share a timestamp.
+            if latest is None or attempt.get("reviewed_at", "") >= latest.get("reviewed_at", ""):
+                latest = attempt
+        return latest
+
     def acquire(self, course_id, key):
         with self.db.tx() as s:
             course = self.get(s, course_id, "course")
@@ -1125,22 +1168,8 @@ class Service:
                 fail(409, "course_not_verified")
             if any(not self.source_eligible(self.get(s, x)) for x in d["source_ids"]):
                 fail(409, "source_not_eligible")
-            if d.get("practice_required"):
-                reviewed = [
-                    x
-                    for x in self.rows(s, "practice")
-                    if x.status == "active"
-                    and json.loads(x.payload).get("course_id") == course_id
-                    and json.loads(x.payload).get("evaluation") != "ungraded"
-                ]
-                reviewed.sort(
-                    key=lambda x: json.loads(x.payload).get("reviewed_at", "")
-                )
-                if (
-                    not reviewed
-                    or json.loads(reviewed[-1].payload).get("evaluation") != "passed"
-                ):
-                    fail(409, "practice_not_currently_passed")
+            if d.get("practice_required") and (self._latest_practice(s, course_id) or {}).get("evaluation") != "passed":
+                fail(409, "practice_not_currently_passed")
             body = {"course_id": course_id}
             old = self.replay(s, key, body)
             if old is not None:
@@ -1184,20 +1213,7 @@ class Service:
             if any(not self.source_eligible(self.get(s, x)) for x in d["source_ids"]):
                 fail(409, "source_invalidated")
             if passed and d.get("practice_required"):
-                reviewed = [
-                    x
-                    for x in self.rows(s, "practice")
-                    if x.status == "active"
-                    and json.loads(x.payload).get("course_id") == id
-                    and json.loads(x.payload).get("evaluation") != "ungraded"
-                ]
-                reviewed.sort(
-                    key=lambda x: json.loads(x.payload).get("reviewed_at", "")
-                )
-                if (
-                    not reviewed
-                    or json.loads(reviewed[-1].payload).get("evaluation") != "passed"
-                ):
+                if (self._latest_practice(s, id) or {}).get("evaluation") != "passed":
                     fail(409, "reviewed_practice_required")
                 if not any(
                     evidence

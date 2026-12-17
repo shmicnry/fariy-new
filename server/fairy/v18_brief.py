@@ -34,7 +34,7 @@ def _fix(location):
     return ("city", city) if city else ("unavailable", None)
 
 
-async def handle(service, turn, text, device_location, forecasts):
+def handle(service, turn, text, device_location):
     """Preview the intent. finish_turn repeats all authority checks under the owner lock."""
     if (turn.get("owner_chat") is not True or turn.get("call_only") or turn.get("media_ref")
             or turn.get("media_type", "text") != "text"):

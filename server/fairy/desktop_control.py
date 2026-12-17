@@ -141,6 +141,11 @@ def spoken_status(s):
 
 
 def change(db, s, pause, expected):
+    set_paused(db, s, pause, expected)
+    return snapshot(s)
+
+
+def set_paused(db, s, pause, expected):
     """Serialize handoff with task admission. Resume never releases old work."""
     from .home import _change
     from .home_tasks import _tasks, _transition
@@ -150,7 +155,7 @@ def change(db, s, pause, expected):
     if expected != (row.revision if row else 0):
         fail(409, "revision_conflict")
     if pause == bool(row and row.status == "paused"):
-        return snapshot(s)
+        return
     target = "paused" if pause else "active"
     if row:
         _change(row, target)
@@ -165,7 +170,6 @@ def change(db, s, pause, expected):
         )):
             _transition(db, s, task, "pause", "paused", approved=False, grant_id=None, code="desktop_paused")
     db.emit(s, "owner", "home.desktop_changed", {"paused": pause, "revision": row.revision})
-    return snapshot(s)
 
 
 def progress(db, rid, stage, completed=0, total=0, *, vision=None, issued=False):

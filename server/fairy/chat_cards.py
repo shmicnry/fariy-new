@@ -5,6 +5,7 @@ from datetime import datetime
 
 from sqlalchemy import text as sql
 
+from . import expression as feedback_text
 from . import chat_anniversaries
 from .card_schedule import aware_time
 from .chat_reminders import local_zone
@@ -75,7 +76,7 @@ def _list_cards(service, turn, kind, timezone_name):
         condition = "(kind='note' AND p->>'card_id' IS NULL) OR (kind='card' AND p->>'subtype'='note')"
     zone = local_zone(timezone_name)
     if category == "anniversary" and zone is None:
-        return service.finish_turn(turn["id"], text="没有识别到时区，请检查后再问。")
+        return service.finish_turn(turn["id"], text=feedback_text.ZONE)
     current = datetime.fromisoformat(turn["created_at"])
     rows = []
     with service.db.sessions() as session:
@@ -146,8 +147,10 @@ def answer_if_requested(service, turn, timezone_name=None):
         kind, body = command
         if kind == "unsupported":
             return service.finish_turn(turn["id"], text="事项确认目前只支持确认后保存笔记。这次没有执行任何操作。")
-        if not body or len(body) > 16000:
-            return service.finish_turn(turn["id"], text="请把便笺和正文一起发给我，正文最多 16000 字。")
+        if gap := feedback_text.Gap.from_checks("unsaved", "便笺", {
+            "正文": bool(body), "16000 字以内的正文": len(body) <= 16000,
+        }):
+            return service.finish_turn(turn["id"], text=gap)
         title = body.splitlines()[0].strip().rstrip("。!！")[:48] or body[:48]
         if kind == "approval":
             return service.finish_turn(turn["id"], text="已发出保存笔记的确认请求。你点同意后才会保存。",

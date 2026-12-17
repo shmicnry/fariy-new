@@ -2,18 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-class Element extends EventTarget {
-    constructor(tag, text, doc) {
-        super();
-        Object.assign(this, {tag, textContent:text || '', ownerDocument:doc, children:[], isConnected:true});
-    }
-    append(...items) { this.children.push(...items); }
-    replaceChildren(...items) { this.children = items; }
-    setAttribute(key, value) { this[key] = value; }
-    get all() { return [this, ...this.children.flatMap(n => n.all)]; }
-    get text() { return this.all.map(n => n.textContent).join(' '); }
-    button(name) { return this.all.find(n => n.tag === 'button' && n.textContent === name); }
-}
+const Element = require('./support/web-element.cjs');
 
 const candidate = {url:'https://example.org/ffmpeg', sha256:'b'.repeat(64)};
 const id = '5c46a008-d191-4550-9860-688c79b42314';
@@ -23,8 +12,8 @@ const desktop = {revision:4, paused:false, summary:'正在核对', attention:{
     source:'mac_window', completed:1, remaining:2, uncertain:1, summary:'已核对 1 步，1 步待核实，2 步尚未执行。',
     observed_at:'2026-12-16T00:00:00Z'}};
 
-async function fixture(t, data, reply) {
-    const {renderResources} = await import('../apps/web/mind-resources.js');
+async function fixture(t, data, reply, files = false) {
+    const {renderResources, renderFileOrganization} = await import('../apps/web/mind-resources.js');
     const life = new AbortController(), calls = [], doc = new EventTarget(), fields = {};
     const el = (tag, text) => new Element(tag, text, doc);
     const root = el('section');
@@ -41,7 +30,7 @@ async function fixture(t, data, reply) {
             return reply?.(path, body);
         }
     };
-    renderResources(ui, root);
+    (files ? renderFileOrganization : renderResources)(ui, root);
     const panel = root.children[0];
     t.after(() => life.abort());
     assert.equal(calls.length, 0);
@@ -53,6 +42,76 @@ async function fixture(t, data, reply) {
     await toggle(true);
     return {calls, panel, fields, toggle};
 }
+
+const filesPage = {
+    zones:[{key:'work', title:'工作空间', count:21}], total:21, pending:1, partial:true,
+    items:[{id:'receipt', zone:'work', area:'workspace', name:'调研.pdf', path:'results/调研.pdf',
+        size:5023, source:'桌面任务', purpose:'任务成果', stage:'已完成', reason:'关联任务仍可追溯',
+        references:1, updated_at:'2026-12-17T00:00:00+00:00', privateText:'不要展示原文'}]
+};
+
+test('only a server advertising planned file types can choose a destination', async () => {
+    const {fileTarget} = await import('../apps/web/p3.js');
+    const formats = ['.txt', '.csv'];
+    assert.deepEqual(fileTarget(' 报告.txt ', formats), {query:'报告.txt', path:null});
+    for (const types of [undefined, [], formats]) {
+        assert.deepEqual(fileTarget('/资料/明细.json', types), {query:'', path:'/资料/明细.json'});
+        for (const invalid of ['../越界.txt', '归档/明细.csv', '报告.json', '隐藏\\文件.txt', '.记录.txt', '']) {
+            assert.equal(fileTarget(invalid, types), undefined);
+        }
+    }
+    assert.equal(fileTarget('报告.txt'), undefined);
+});
+
+test('file index is lazy and pages server-side by zone without storing or exposing raw data', async t => {
+    const page = await fixture(t, null, () => filesPage, true);
+    assert.deepEqual(page.calls, [['files/organization?offset=0&limit=20', 'GET', undefined]]);
+    assert.match(page.panel.text, /工作空间/);
+    assert.match(page.panel.text, /桌面任务/);
+    assert.match(page.panel.text, /任务成果/);
+    assert.match(page.panel.text, /关联任务仍可追溯/);
+    assert.match(page.panel.text, /部分目录/);
+    assert.match(page.panel.text, /results\/调研.pdf/);
+    assert.doesNotMatch(page.panel.text, /不要展示原文/);
+    const zones = page.panel.querySelector('select');
+    zones.value = 'work';
+    await zones.onchange();
+    assert.equal(page.calls.at(-1)[0], 'files/organization?offset=0&limit=20&zone=work');
+    await page.panel.button('下一页').click();
+    assert.equal(page.calls.at(-1)[0], 'files/organization?offset=20&limit=20&zone=work');
+    await page.panel.button('上一页').click();
+    assert.ok(page.calls.every(([,method]) => method === 'GET'));
+    await page.toggle(false);
+    assert.doesNotMatch(page.panel.text, /调研/);
+});
+
+test('legacy and unauthorized servers show no file data, including late responses', async t => {
+    for (const status of [404,403]) {
+        let fail = false;
+        const page = await fixture(t, null, () => {
+            if (fail) throw Error(status + ' secret');
+            return filesPage;
+        }, true);
+        fail = true;
+        await page.panel.button('刷新').click();
+        assert.match(page.panel.text, status === 404 ? /版本/ : /主人/);
+        assert.doesNotMatch(page.panel.text, /调研|secret/);
+    }
+    let resolve;
+    const page = await fixture(t, null, () => new Promise(done => { resolve = done; }), true);
+    await page.toggle(false);
+    resolve(filesPage);
+    await settle();
+    assert.doesNotMatch(page.panel.text, /调研/);
+});
+
+test('invalid file paths or reference counts do not surface in the file index', async t => {
+    for (const bad of [{path:'../secret'}, {path:'/private/secret'}, {references:-1}]) {
+        const page = await fixture(t, null, () => ({...filesPage, items:[{...filesPage.items[0],...bad}]}), true);
+        assert.doesNotMatch(page.panel.text, /secret|调研/);
+        assert.ok(page.panel.button('重新读取'));
+    }
+});
 
 test('desktop takeover uses the displayed revision without blocking behind tool status', async t => {
     let release;

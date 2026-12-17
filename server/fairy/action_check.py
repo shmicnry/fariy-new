@@ -2,6 +2,8 @@
 import re
 import unicodedata
 
+from . import expression as feedback_text
+
 _DOMAINS = (
     ("briefings", re.compile(r"简报|早报|晨报|(?:每天|每日|天天).{0,16}(?:新闻|要闻|资讯)|新闻(?:订阅|摘要|推送)|定时推送|订阅.{0,6}新闻")),
     ("reminders", re.compile(r"提醒|闹钟|待办|到[时点].{0,6}(?:喊|叫|通知)|叫醒|叫你起床")),
@@ -32,6 +34,12 @@ _DENY = re.compile(
     r"我(?:现在|目前|还|暂时|本身|也)?(?:没有|没法|无法|不能|不支持|没办法|不具备|不会|做不到)"
     r"|(?:不具备|不支持|没有).{0,16}(?:能力|功能)|(?:没有|不支持)定时推送"
 )
+_CONDITIONAL = re.compile(r"如果|假如|若|要是|假设|的话")
+_ASKS = re.compile(r"(?:fairy,?)?(?:请问,?)?你?(?:现在|目前|还)?(?:能|会|可|支持|有|不能|帮我|替我|给我)", re.I)
+_REFERENCE = re.compile(
+    r"(?:([^,?。!;]{1,36})[,?。!;])??(?:(?:不过|但是|但|抱歉),?)?"
+    r"(?:这个|这[个项种]?(?:功能|能力))[,、]?我(?:暂时|目前|现在|还)?(?:没有|不具备|不支持|做不到|办不到)"
+)
 _MAC_CLAIM = re.compile(r"(?:已(?:经)?|我刚|我帮你|我替你).{0,14}(?:打开|启动|点击|按下|切到|核对|接管|解除接管|暂停操作)"
                         r"|(?:打开|启动|点击|接管|解除接管).{0,16}(?:成功|完成)")
 _CLAIM = re.compile(
@@ -49,7 +57,7 @@ _EXAMPLE = re.compile(r"「[^」]*」|“[^”]*”|‘[^’]*’|《[^》]*》|
 _OPT_OUT = re.compile(r"(?:不要|不用|不必|无需|不需要|别)(?:再|给我|帮我|你)?(?:提醒|叫醒|通知|设置提醒|发简报|推送|定位|获取.{0,5}位置)")
 _NEGATIVE = re.compile(r"不要|不用|不必|无需|不需要|别再|别帮|如果|假如|他说|她说|转述|[?？]|[吗么呢]$")
 _UNCERTAIN = re.compile(r"还没|尚未|未能|未设置|未开启|未订阅|没设置|请确认|请告诉|需要确认|想让我|几点|[?？]")
-_LIMITATION = re.compile(r"(?:不|无法)(?:能|会)?保证|权限|未授权|锁屏|手机系统|第三方|(?:这次|本轮|目前).{0,4}没有(?:给你|为你|帮你)?(?:设置|创建|订阅|修改|取消)|没有(?:收到|看到|找到)")
+_LIMITATION = re.compile(r"(?:不|无法)(?:能|会)?保证|权限|未授权|锁屏|手机系统|第三方|(?:这次|本轮|目前).{0,4}没有(?:给你|为你|帮你)?(?:设置|创建|订阅|修改|取消)|没有(?:收到|看到|找到|开启|启用|打开|关闭)")
 _REQUEST = re.compile(r"(?:请|麻烦|帮我|替我|给我|为我).{0,24}(?:提醒|闹钟|待办|便笺|便签|订阅|简报|早报|通知我)"
                       r"|(?:每天|每日|天天|每早|每晚).{0,35}(?:新闻|简报|晨报|早报|资讯|要闻)"
                       r"|(?:提醒我|到点叫我|通知我|叫醒我)")
@@ -90,6 +98,24 @@ def aligned(words, start, end, next_start, when, title, single):
     return when.endswith(words[start:end].strip()) and title in (words if single else words[end:next_start])
 
 
+def _inherited_denial(question, body):
+    # Only a reply to one directly addressed capability can omit its subject.
+    reply = re.sub(r"\s+", "", body).rstrip("。!")
+    if _LIMITATION.search(reply) or _CONDITIONAL.search(question):
+        return
+    if match := _REFERENCE.fullmatch(reply):
+        subject = match[1]
+        if subject and not (domain(subject) and (subject in question or subject.startswith(("我支持", "我可以", "我能")))):
+            return
+    elif not re.fullmatch(
+            r"(?:抱歉,|对不起,)?我?(?:做不到|办不到|无法做到|没这个功能|没有这个能力|不会|不支持)"
+            r"(?:,我(?:没这个功能|没有这个能力|做不到))?", reply):
+        return
+    candidates = set(domains(question) + domains(reply))
+    if len(candidates) == 1:
+        return candidates.pop()
+
+
 def classify(words, reply):
     """The reply itself can reveal a false denial even on a completely novel request."""
     if not reply or _QUOTING.search(words):
@@ -97,6 +123,8 @@ def classify(words, reply):
     body = unicodedata.normalize("NFKC", reply)
     desktop_request = domain(words) == "desktop"
     opted_out = _OPT_OUT.search(words)
+    question = re.sub(r"\s+", "", unicodedata.normalize("NFKC", words))
+    directed = _ASKS.match(question) or any(p.match(question) for _, p in _DOMAINS)
     for sentence in re.split(r"[。!;\n]", body):
         # "已经设好了，明天的提醒" names the action in a separate clause.
         # Don't let a trailing question hide a claim or a quotation become one.
@@ -110,18 +138,16 @@ def classify(words, reply):
             if ((feature or topic) == "desktop" and _MAC_CLAIM.search(clause)
                     and not _UNCERTAIN.search(clause)):
                 return "unsupported_claim", "desktop"
-            if feature and not opted_out and _DENY.search(clause) and not _LIMITATION.search(clause):
+            if (feature and not opted_out and not _NEGATIVE.search(clause) and not _LIMITATION.search(clause)
+                    and not _CONDITIONAL.search(clause) and (denial := _DENY.search(clause))
+                    and (denial[0].startswith("我") or directed and denial.start() == 0)):
                 return "denial", feature
             if ((feature or topic) in ("reminders", "briefings", "cards", "initiative")
                     and (_CLAIM.search(clause) or _TIMED_PROMISE.search(clause))
                     and not _UNCERTAIN.search(clause)):
                 return "unsupported_claim", feature or topic
-    # A short denial can inherit the subject of a direct question. Never infer a
-    # claim from quotes, conditions, opt-outs or a legitimate temporary limit.
-    if (not opted_out and domain(words) and re.fullmatch(
-            r"(?:抱歉,|对不起,)?(?:我)?(?:做不到|办不到|无法做到|没这个功能|没有这个能力|不会|不支持)"
-            r"(?:,我(?:没这个功能|没有这个能力|做不到))?[。! ]*", body.strip())):
-        return "denial", domain(words)
+    if directed and not opted_out and (feature := _inherited_denial(question, body)):
+        return "denial", feature
     if mismatched(words):
         return "misunderstood", domain(words)
     if (not opted_out and _REQUEST.search(words) and not _NEGATIVE.search(words)
@@ -142,7 +168,7 @@ def correction(feature, capabilities):
         state = capabilities.get(feature, "我可以按授权操作后端 Mac。")
         return state + "本轮没有执行桌面操作。发「Mac 操作进度」可以核对状态。"
     if feature == "reminders":
-        return "我可以在聊天里设置提醒和待办。这次还没建卡，请确认日期、时间和事项。"
+        return "我可以在聊天里设置提醒和待办。" + feedback_text.SCHEDULE.say()
     if feature == "briefings":
         return capabilities.get("briefings") or "我支持每日简报。这次未设置或修改订阅，请告诉我主题和北京时间。"
     if feature == "cards":

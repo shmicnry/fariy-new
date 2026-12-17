@@ -71,6 +71,10 @@ class MobileCallAudio(BaseModel):
         return pcm, len(encoded)
 
 
+UnitCoordinate = Annotated[float, Field(ge=0, le=1, strict=True)]
+LabelBox = tuple[UnitCoordinate, UnitCoordinate, UnitCoordinate, UnitCoordinate]
+
+
 class MobileCallControl(BaseModel):
     model_config = ConfigDict(extra="forbid")
     type: Literal["camera_mode", "camera_frame", "device_location", "playback_started", "playback_ack"]
@@ -79,6 +83,7 @@ class MobileCallControl(BaseModel):
     lens: Literal["front","back"] | None = None
     watch: Literal["once","quiet","active","natural"] | None = None
     volume_labels: list[Annotated[str, Field(max_length=20)]] | None = Field(default=None, max_length=4)
+    label_regions: list[LabelBox] | None = Field(default=None, max_length=4)
     point_x: float | None = Field(default=None, ge=0, le=1)
     point_y: float | None = Field(default=None, ge=0, le=1)
     age_ms: int | None = Field(default=None, ge=0, le=2000)

@@ -9,7 +9,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import link_fetch, resource_gate as gate, resource_video, storage_layout
+from . import file_plan, link_fetch, resource_gate as gate, resource_video, storage_layout
 from .home import _change, _rows
 from .service import fail
 from .store import Record, view
@@ -178,6 +178,9 @@ def register(router, db, busy):
             with db.tx() as s:
                 row = check(s)
                 _change(row, target, **extra)
+                if body.action == "install":
+                    file_plan.produced(db, s, binary.absolute(), origin="tool", task_id=rid,
+                                       digest=data["candidate"]["sha256"])
                 return public(row)
         except (OSError, ValueError, HTTPException, http.client.HTTPException) as exc:
             remove(folder)

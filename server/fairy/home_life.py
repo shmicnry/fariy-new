@@ -259,6 +259,14 @@ def _rank(options, data, day, prefs):
     highest = max(ratings.values(), default=0)
     for score, action, reason in options:
         name = action.activity
+        # A single bad day is not a habit. Retry after recovery, revocation or expiry.
+        failed_days = 0
+        for event in data["mood"]["evidence"]:
+            if name in event["verified"]:
+                break
+            failed_days += name in event["blocked"]
+        if failed_days >= 2 and name not in due:
+            continue
         trait = data["traits"][name]
         bonuses = []
         if trait["feedback"] >= 0 and ratings[name] >= highest - 1:

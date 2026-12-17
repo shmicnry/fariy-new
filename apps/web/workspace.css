@@ -309,7 +309,6 @@ main > header h1 {
     color: var(--muted);
 }
 
-.overview-layout,
 .fairy-profile {
     display: grid;
     grid-template-columns: minmax(180px, .62fr) minmax(0, 1.38fr);
@@ -393,71 +392,10 @@ main > header h1 {
     background: var(--action-hover);
 }
 
-.mind-stage {
-    overflow: hidden;
-    padding: 2px 14px;
-    border-radius: 11px;
-    background: #101a2c;
-    color: #eef3ff;
-}
-
-.mind-stage[hidden],
-.flow-design[hidden],
-.flow-events[hidden],
 .course-card[hidden],
 .skill-library [hidden],
 .workspace-view [hidden] {
     display: none;
-}
-
-.mind-lane {
-    display: grid;
-    grid-template-columns: 148px minmax(0, 1fr);
-    gap: 8px 16px;
-    align-items: center;
-    padding: 12px 0;
-    border-bottom: 1px solid #2d405d;
-}
-
-.mind-stage a {
-    color: #c1d1ff;
-}
-
-.mind-lane:last-child {
-    border-bottom: 0;
-}
-
-.mind-lane h3 {
-    margin: 0;
-    color: #f0f5ff;
-    font-size: 14px;
-}
-
-.mind-lane-heading span,
-.mind-empty {
-    color: #b8c5db;
-    font-size: 12px;
-}
-
-.mind-nodes {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-}
-
-.mind-nodes .button-secondary {
-    max-width: 13rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    justify-content: flex-start;
-    border-color: #576b90;
-    background: #203453;
-    color: #f0f5ff;
-}
-
-.mind-nodes .button-secondary:hover {
-    background: #2b456f;
 }
 
 .flow-steps {
@@ -618,7 +556,6 @@ main > header h1 {
         display: inline;
     }
 
-    .overview-layout,
     .fairy-profile {
         grid-template-columns: minmax(0, 1fr);
     }
@@ -644,10 +581,6 @@ main > header h1 {
     .workspace-view .source-record > summary {
         min-height: 44px;
         align-items: center;
-    }
-
-    .mind-lane {
-        grid-template-columns: minmax(0, 1fr);
     }
 
     .page-group {

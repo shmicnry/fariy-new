@@ -1,5 +1,5 @@
 import {showQuizReview} from './assessments.js';
-import {linkSection, panelPair, sectionNav} from './workspace.js';
+import {saveConfig, linkSection, panelPair, sectionNav} from './workspace.js';
 
 const evolutionSample = {
     name: '回答约束实验',
@@ -366,26 +366,12 @@ export async function renderAutonomy(ui) {
     autonomy.append(
         button('保存自主预算', async () => {
             if (!validateFields(minutes, items)) return false;
-            await api('config', 'PUT', {
-                revision: config.revision,
-                daily_minutes: config.daily_minutes,
-                pet_enabled: config.pet_enabled,
-                pet_skin: config.pet_skin ?? 'builtin',
-                pet_model_url: config.pet_model_url ?? '',
-                mac_execute: Boolean(config.mac_execute),
-                mac_file_write: Boolean(config.mac_file_write),
-                autonomous_paid: false,
-                mac_allowed_apps: config.mac_allowed_apps || [],
-                mac_allowed_paths: config.mac_allowed_paths || [],
+            await saveConfig(api, config, {
                 autonomy_enabled: enabled.checked,
                 autonomy_daily_minutes: Number(minutes.value),
                 autonomy_daily_items: Number(items.value),
                 autonomy_topic_enabled: topicEnabled.checked,
                 autonomy_topics: topics.value.split('\n').map(value => value.trim()).filter(Boolean),
-                source_refresh_enabled: Boolean(config.source_refresh_enabled),
-                source_refresh_interval_hours: config.source_refresh_interval_hours ?? 24,
-                source_refresh_daily_limit: config.source_refresh_daily_limit ?? 5,
-                source_allowed_hosts: config.source_allowed_hosts || [],
             });
             await ui.refresh();
         }),
@@ -479,25 +465,11 @@ export async function renderAutonomy(ui) {
                 button('查看原作答', () => showQuizReview(ui, origin.attempt_id), 'secondary'), quizBank);
         }
 
-        if (goal.status === 'planned') {
-            row.append(button('开始执行', async () => {
-                await api('autonomy/goals/' + goal.id + '/start', 'POST', {
-                    revision: goal.revision,
-                });
-                await ui.refresh();
-            }));
-        } else if (goal.status === 'active') {
-            row.append(button('暂停并保留进度', async () => {
-                await api('autonomy/goals/' + goal.id + '/pause', 'POST', {
-                    revision: goal.revision,
-                });
-                await ui.refresh();
-            }));
-        } else if (goal.status === 'paused') {
-            row.append(button('继续执行', async () => {
-                await api('autonomy/goals/' + goal.id + '/start', 'POST', {
-                    revision: goal.revision,
-                });
+        const action = {planned:'开始执行', active:'暂停并保留进度', paused:'继续执行'};
+        if (Object.hasOwn(action, goal.status)) {
+            row.append(button(action[goal.status], async () => {
+                const op = goal.status === 'active' ? 'pause' : 'start';
+                await api('autonomy/goals/' + goal.id + '/' + op, 'POST', {revision:goal.revision});
                 await ui.refresh();
             }));
         }

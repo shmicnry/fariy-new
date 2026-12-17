@@ -27,7 +27,7 @@ _REQUEST = re.compile(
     r"(?:取|拿)快递|(?:交|提交|整理|写|准备)(?:资料|材料|作业|报告|周报|文件))"
     r" *[,，。;；] *(?P<alias>" + _ALIAS.pattern + r") *[。！!]? *"
 )
-_SOURCES = ("__init__.py", "persona.py", "store.py", "chat_reminders.py", "chat_schedule.py",
+_SOURCES = ("__init__.py", "expression.py", "persona.py", "store.py", "chat_reminders.py", "chat_schedule.py",
             "card_intent.py", "growth_lab.py", "growth_probe.py")
 _ROOT = Path(__file__).parent
 _RUN = "import sys; sys.path.insert(0, '.'); from fairy.growth_probe import main; main()"

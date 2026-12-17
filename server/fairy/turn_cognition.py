@@ -5,12 +5,14 @@ import json
 import math
 import re
 
-from sqlalchemy import text as sql
+from sqlalchemy import select, text as sql
 
 from .cognition import explicit_recall, relevance
 from .history_claims import current_history_claim
 from .initiative import eligible_owner_statement, relevant_reflections, safe_topic_query
-from .store import Record
+from .store import Record, view
+from .seeds import project_seeds
+from . import growth, live_priority
 
 
 def initial_decision(evidence_id, channel, question):
@@ -120,6 +122,7 @@ class Candidate:
     entry: dict
     strength: float
     revisions: dict
+    seed: str | None = None
 
 
 def _clip(value):
@@ -151,14 +154,41 @@ def _carry(session, turn, entries):
     return {item["ref"]: carry_bonus(item["score"], elapsed) for item in previous if "score" in item}
 
 
-def _compete(candidates, previous, threshold):
-    # The original backend memory candidates use fixed novelty=.95, goal=1
-    # and an affect baseline of .35. No bodily need or reaction risk is measured
-    # for these records. Their memory strength comes from this turn's retrieval.
+def _consolidate(session, service, candidates, query, snapshot):
+    """A repeated personal statement occupies one slot. All witnesses stay revocable."""
+    items = {c.ref: c for c in candidates if c.entry["kind"] == "quoted_memory"
+             and c.entry.get("subject") in ("owner", "assistant")}
+    if len(items) < 2 or growth.settings(session)[0] == "off":
+        return
+    rows = session.scalars(select(Record).where(Record.id.in_(items), Record.kind == "memory"))
+    current = [view(r) for r in rows if snapshot.get(r.id) == r.revision and service.source_eligible(r)]
+    suppressed = json.loads(service.policy(session).payload)["suppressed_source_ids"]
+    for seed in project_seeds(session, service, current, suppressed, visible_source_ids=snapshot, personal=True):
+        group = sorted((items[key] for key in seed["memory_ids"]), key=lambda c: -c.strength)
+        lead = group[0]
+        for other in group[1:]:
+            candidates.remove(other)
+            lead.revisions.update(other.revisions)
+        if re.search("这次|这回|今天只|临时|别再|不要|不用|纠正|改成|改为|换成", query):
+            continue
+        lead.seed = seed["id"]
+        lead.entry["independent_support"] = seed["source_count"]
+
+
+def _compete(candidates, previous, threshold, affect=0):
     ranked = []
     for candidate in candidates:
-        score = _clip(.2 * .95 + .25 + .15 * .35 + .15 * _clip(candidate.strength)
-                      + previous.get(candidate.ref, 0.))
+        kind = candidate.entry["kind"]
+        relevant = _clip(candidate.strength)
+        goal = kind == "active_goal"
+        continuity = previous.get(candidate.ref, 0.)
+        # Warm context and reviewed experience break ties. Neither can summon unrelated material.
+        support = .08 if candidate.seed else 0.
+        if kind == "prior_owner_statement":
+            support += .04 * _clip(affect)
+        score = _clip(.46 + .32 * relevant + .06 * goal + continuity + support)
+        if relevant < .2:
+            score = 0.
         ranked.append((score, candidate))
     chosen = []
     seen = set()
@@ -209,6 +239,7 @@ def attend(service, turn, query, context, snapshot, *, conversational):
             candidates.append(Candidate(ref, entry, strength, revisions))
 
         if conversational and not context.get("query_subject"):
+            _consolidate(session, service, candidates, query, snapshot)
             for r in relevant_reflections(session, turn.get("session_id"), query,
                                           for_chat=not turn.get("call_only")):
                 if ((r.get("study_topic") and r["study_topic"].casefold() in query.casefold())
@@ -228,14 +259,22 @@ def attend(service, turn, query, context, snapshot, *, conversational):
         candidate_refs.discard(entry.get("id"))
         candidate_refs.discard(entry.get("turn_id"))
     original_revisions = {ref: snapshot.pop(ref) for ref in candidate_refs}
-    threshold = workspace_threshold(context.get("workload"), context.get("reaction_risk"))
-    selected, deferred = _compete(candidates, previous, threshold)
+    claims = [e for e in required if e["kind"] == "world_claim"]
+    if claims:
+        workspace["world"] = sorted({e.get("assessment", "reported") for e in claims})
+    workload = context.get("workload")
+    if workload is None and candidates:
+        workload = float(live_priority.host_pressure())
+    threshold = workspace_threshold(workload, context.get("reaction_risk"))
+    selected, deferred = _compete(candidates, previous, threshold, tone.get("strength", 0))
     workspace.update(threshold=threshold, deferred_count=deferred)
     workspace["source_ids"] = [e["turn_id"] for e in required if e["kind"] == "recent_dialogue"][-3:]
     chosen_entries = []
     for candidate, score in selected:
         kind = candidate.entry["kind"]
         workspace["selected"].append({"ref": candidate.ref, "kind": kind, "score": round(score, 6)})
+        if candidate.seed:
+            consolidated.setdefault("seed_ids", []).append(candidate.seed)
         chosen_entries.append(candidate.entry)
         for ref, revision in candidate.revisions.items():
             snapshot.setdefault(ref, original_revisions.get(ref, revision))
@@ -265,7 +304,7 @@ def attend(service, turn, query, context, snapshot, *, conversational):
 
 
 _FAST_FOCUS = {"capabilities": "说明可用能力", "reminders": "核对提醒安排", "cards": "查询卡片",
-               "iphone_location": "回应当前位置",
+               "iphone_location": "回应当前位置", "verified_tools": "核对只读结果",
                "local_file": "核对附件原文", "searxng": "核对公开搜索结果", "open-meteo": "核对天气预报",
                "local_tts": "生成语音答复", "learning": "处理学习请求"}
 
@@ -287,6 +326,8 @@ def finish_decision(decision, focus, metadata, reminder, snapshot):
         workspace["task"] = task
         if (metadata or {}).get("v18_task"):
             workspace["focus"] = task["goal"]
-    if (metadata or {}).get("review_level"):
-        decision["self"]["review"] = metadata["review_level"]
+    for field, key in (("review_level", "review"), ("world_review", "world_review"),
+                       ("read_attempts", "read_attempts"), ("comparison", "comparison")):
+        if field in (metadata or {}):
+            decision["self"][key] = metadata[field]
     return workspace["focus"]

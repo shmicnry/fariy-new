@@ -64,7 +64,7 @@ def public_city(word):
     return word in CITIES or word in gazetteer()[0]
 
 
-def _weight(item):
+def weight(item):
     # Confidence grows only from corrections, never from a model's answer or a lookup.
     try:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(item["updated_at"])).days
@@ -85,7 +85,7 @@ def resolve(word, domain, entries):
     if len(word) < 3 or domain in ("person", "project"):
         return Choice()
     key = sounds(word)
-    matches = {r["correct"] for r in pool if _weight(r) > 0 and sounds(r["heard"]) == key}
+    matches = {r["correct"] for r in pool if weight(r) > 0 and sounds(r["heard"]) == key}
     return Choice(next(iter(matches))) if len(matches) == 1 else Choice(None, tuple(sorted(matches)))
 
 
@@ -168,7 +168,7 @@ def term_question(text):
     return bool(subject(text))
 
 
-def hint(text, entries):
+def hint(text, entries, *, spoken=True):
     """Only a non-operative, local conversational hint. Never rewrite the recorded text."""
     if not entries or len(text) > 128:
         return
@@ -176,12 +176,13 @@ def hint(text, entries):
     if CONTROL.search(text):
         return
     domain = domain_for(text)
+    word = subject(text)
     matches = set()
     for r in entries:
         if r["domain"] != domain or r["status"] != "active" or CONTROL.search(r["correct"]):
             continue
         heard = normalize(r["heard"])
-        if len(heard) < 2:
+        if len(heard) < 2 or (r.get("usage") == "speech" and (not spoken or heard != word)):
             continue
         if heard.isascii():
             present = re.search(r"(?<![a-z0-9])" + re.escape(heard) + r"(?![a-z0-9])", text, re.I)
@@ -191,9 +192,8 @@ def hint(text, entries):
             matches.add((heard, r["correct"]))
     if len(matches) == 1:
         return matches.pop()
-    if not matches:
+    if spoken and not matches:
         # Only use less certain homophones inside an explicit term boundary.
-        word = subject(text)
         if word and (choice := resolve(word, domain, entries)).value:
             return word, choice.value
 

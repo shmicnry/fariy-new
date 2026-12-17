@@ -16,6 +16,8 @@ from .weather import CityForecasts
 
 _READ = re.compile(r"(?:请)?(?:给我|帮我整理|看看|查看)?(?:一份)?(?:今天的?|最近的?)?" + intent.TOPIC + "简报")
 _ROUTE = {"provider": "home", "cloud_used": False, "brief_request": True}
+_CITY_NOTE = "按你确认的城市查询，不会后台定位。"
+_CANCEL = "发「取消每日简报」可关闭。"
 
 
 def matches(words):
@@ -139,8 +141,8 @@ def _draft(route, plan, start, data):
                                 replacing=data.get("brief_turn"))
     if plan.minute is None:
         return f"每天{plan.period}几点发{plan.topic}简报？请告诉我北京时间。本次未设置。"
-    return (f"要订阅{_description(plan.topic, plan.minute, start)}吗？"
-            "这会替换原订阅。回复「确认」订阅，也可更改时间或取消。本次未设置。")
+    change = "这会替换原订阅。" if data.get("brief_turn") else ""
+    return f"要订阅{_description(plan.topic, plan.minute, start)}吗？{change}回复「确认」订阅。本次未设置。"
 
 
 def propose(service, turn, topic, minute, *, snapshot, read_now=False):
@@ -224,6 +226,7 @@ class _ReceiptMismatch(Exception):
 
 
 def _save(db, s, row, data, turn_id, receipt=None, city=None):
+    data.pop("brief_block", None)
     if city:
         data["brief_city"] = city
     else:
@@ -314,26 +317,28 @@ def handle(db, s, turn, words, route, *, references=None):
     data = outlook._data(row)
     if kind == "inquiry":
         block = capability_center.news_block(s, data)
-        return (f"可以按北京时间订阅每日简报。{block}"
-                "发「每天09:00给我发新闻简报」就能申请订阅。这次未设置或修改订阅。")
+        return f"每日简报按北京时间安排。{block}这次未设置或修改订阅。"
     if kind == "status":
         active = _subscription(s, data)
         if not active:
             return "未设置每日简报。"
         origin, minute, topic, start = active
         route["brief_status"] = origin.id
-        if city := data.get("brief_city"):
+        sid = json.loads(origin.payload).get("session_id") or "legacy"
+        same = sid == (json.loads(turn.payload).get("session_id") or "legacy")
+        city = data.get("brief_city")
+        if city:
             v18_brief.task(route, "completed", "按已保存的城市查询预报")
-            if (json.loads(origin.payload).get("session_id") or "legacy") != (json.loads(turn.payload).get("session_id") or "legacy"):
+            if not same:
                 return "已在其他话题设置新闻与气温简报。请回到原话题查看城市或修改订阅。"
-            return _description(topic, minute, start, city) + "。按你确认的城市查询，不会后台定位。发「取消每日简报」可关闭。"
-        return _description(topic, minute, start) + "。发送「取消每日简报」可关闭。"
+        detail = _progress(s, outlook._now(), data, active, dated=False)["detail"] if same else "回原话题查看本期进度。"
+        return _description(topic, minute, start, city) + "。" + (_CITY_NOTE if city else "") + detail + _CANCEL
     source = json.loads(turn.payload)
     refs = references if references is not None else source["source_ids"]
     schedule = city = None
     if route.get("resume_checkpoint"):
         from . import continuity
-        return continuity.resume(s, turn, source, words, route, refs, data)
+        return continuity.resume(s, turn, source, route, refs, data)
     if "_weather_input" in route:
         result = v18_brief.resolve(s, turn, source, words, route, refs, data)
         if isinstance(result, str):
@@ -356,12 +361,13 @@ def handle(db, s, turn, words, route, *, references=None):
         combined = data.get("brief_city")
         if data.get("brief_turn") and not _save(db, s, row, data, None):
             return "无法核实取消结果，原有简报订阅不变。"
+        route["brief_cancelled"] = True
         if combined:
             v18_brief.task(route, "cancelled", "已关闭简报并移除订阅城市")
         return "已取消每日简报。"
     if not schedule:
         route["brief_unparsed"] = True
-        return "本次未设置。请用北京时间，例如「每天08:30给我发科技简报」。"
+        return "本次未设置。你想看什么主题的简报，每天北京时间几点发？"
     if reason := capability_center.news_block(s, data):
         return reason + "未设置每日简报。"
     sid = source.get("session_id") or "legacy"
@@ -383,11 +389,13 @@ def handle(db, s, turn, words, route, *, references=None):
     route["brief_schedule"] = confirmed
     if city:
         v18_brief.task(route, "completed", "按已保存的城市查询预报并发送简报")
-        return (f"已设置{_description(plan.topic, plan.minute, start, city)}。按你确认的城市查询，不会后台定位。"
-                "在约定时间后两小时内空闲时发到本话题，遵守静默和联系额度。发「取消每日简报」可关闭。")
     change = "，替换之前的订阅" if replacing else ""
-    return (f"已设置{_description(plan.topic, plan.minute, start)}{change}。"
-            "只在之后两小时内空闲且有新报道时发到本话题，遵守静默和联系额度。发「取消每日简报」可关闭。")
+    local = datetime.fromisoformat(turn.created_at).astimezone(initiative.ZONE)
+    scheduled = local.replace(hour=plan.minute // 60, minute=plan.minute % 60)
+    if initiative._quiet_window(initiative._prefs(s), scheduled):
+        change += "。约定时间在当前静默时段内，可能延后或错过"
+    return (f"已设置{_description(plan.topic, plan.minute, start, city)}{change}。" + (_CITY_NOTE if city else "")
+            + "约定后两小时内，空闲且有新内容时发到本话题，遵守静默和联系额度。" + _CANCEL)
 
 
 def preferred_topic(s, data):
@@ -424,23 +432,129 @@ def _edition_digest(origin, rows, reply, finished_at):
     return hashlib.sha256(json.dumps([origin, rows, reply, finished_at], sort_keys=True).encode()).hexdigest()
 
 
-def due(s, current, *, weather=None):
+BLOCKED = object()  # A pending commitment takes priority over idle conversation.
+_WINDOW = timedelta(hours=2)
+_REASONS = {
+    "disabled": "主动联系未开启", "snoozed": "今天已暂停联系", "quiet": "静默时段",
+    "resting": "休息中", "busy": "当前忙碌", "daily": "当日额度已用尽", "weekly": "本周额度已用尽",
+    "cooldown": "联系间隔未到", "unanswered": "当天的主动消息还没有回复",
+    "privacy": "隐私保护", "permission": "新闻来源或阅读权限不可用",
+    "empty": "暂无符合条件的新报道", "missing": "报道和气温均不可用",
+}
+
+
+def _edition(active, current):
+    origin, minute, _, start = active
+    local = current.astimezone(initiative.ZONE)
+    at = local.replace(hour=minute // 60, minute=minute % 60, second=0, microsecond=0)
+    if local < at - timedelta(days=1) + _WINDOW:
+        at -= timedelta(days=1)
+    created = datetime.fromisoformat(origin.created_at)
+    first = max(outlook._day(created), date.fromisoformat(start) if start else date.min)
+    at = datetime.combine(max(at.date(), first), at.timetz())
+    if created >= at + _WINDOW:
+        at += timedelta(days=1)
+    return at, f"news_brief:{at.date()}"
+
+
+def fulfillment(s, current=None):
+    """Owner view. Never trigger a lookup, reserve budget or expose a city or message."""
     data = outlook._data(outlook._row(s))
+    if active := _subscription(s, data):
+        return _progress(s, current or outlook._now(), data, active)
+
+
+def _progress(s, current, data, active, *, dated=True):
+    at, key = _edition(active, current)
+    label = f"北京时间 {at:%m月%d日 %H:%M} · " if dated else ""
+
+    def summary(state, detail, next_step):
+        return dict(state=state, title="每日简报", detail=label + detail + "。", next_step=next_step)
+
+    if current < at:
+        return summary("scheduled", "已安排", "到点后核对权限与内容")
+    attempt = s.scalar(initiative._records("initiative_attempt", initiative.DATA["key"].astext == key))
+    if attempt:
+        # Match the existing content-free ledger to the chat created in the same transaction.
+        route = initiative.DATA["model_route"]
+        turn = s.scalar(initiative._records("turn", Record.status == "completed",
+                        Record.created_at == attempt.created_at, route["provider"].astext == "initiative",
+                        route["trigger"].astext == "news_brief", route["source_turn_id"].astext == active[0].id))
+        if not turn or "assistant" in json.loads(turn.payload).get("hidden_roles", []):
+            return summary("blocked", "本期已有发送记录，当前消息无法核实", "不重复发送")
+        delivery = s.scalar(initiative._records("initiative_delivery", initiative.DATA["turn_id"].astext == turn.id))
+        attempts = json.loads(delivery.payload).get("attempts", {}) if delivery else {}
+        accepted = any(a.get("result") == "sent" for a in attempts.values())
+        push = "推送服务已受理，" if accepted else ""
+        return summary("posted", f"已发到聊天，{push}手机送达未知", "可在原话题查看")
+    block = data.get("brief_block", {})
+    reason = _REASONS.get(block.get("reason")) if block.get("key") == key else None
+    if current >= at + _WINDOW:
+        suffix = f"，上次检查因{reason}暂停" if reason else ""
+        return summary("missed", "已过发送时段，未发出" + suffix, "下期重新检查")
+    step = f"在 {(at + _WINDOW):%H:%M} 前重新检查"
+    return summary("blocked", f"上次检查因{reason}暂停", step) if reason else summary("pending", "待发送", step)
+
+
+def _pause(s, current, origin, pause):
+    if pause == "unanswered":
+        # An unanswered conversation yesterday doesn't cancel today's explicit subscription.
+        last = s.scalar(initiative._latest(initiative._records("initiative_attempt")).limit(1))
+        if last and outlook._day(initiative._instant(last.created_at)) < outlook._day(current):
+            pause = None
+    if pause or initiative._quiet_window(initiative._prefs(s), current):
+        return pause or "quiet"
+    latest = s.scalar(initiative._chat_turns().limit(1))
+    if latest and latest.id != origin.id:
+        data = json.loads(latest.payload)
+        suppressed = initiative._suppressed(s)
+        if not isinstance(data.get("text"), str):
+            return "privacy"
+        words = re.sub(r"(?<=\d):(?=\d{2}(?!\d))", "时", data["text"])
+        if (latest.id in suppressed or initiative._private(data) or not initiative._visible_statement(s, data, suppressed)
+                or initiative.LOCAL_PRIVATE.search(words) or initiative.SENSITIVE.search(words)):
+            return "privacy"
+
+
+def _reserve(s, prefs, current, at):
+    # Forecast a *single* optional contact. No attempt is booked or quota bypassed.
+    if prefs["contact_mode"] == "adaptive":
+        from .contact_rhythm import DEFAULT_DELAY
+
+        return at - current <= timedelta(minutes=DEFAULT_DELAY)
+    return (at.date() == current.astimezone(initiative.ZONE).date()
+            and initiative._limit_reason(s, prefs, current, reserve=1))
+
+
+def due(s, current, *, weather=None, db=None, pause=None, prefs=None):
+    row = outlook._row(s)
+    data = outlook._data(row)
     active = _subscription(s, data)
     if not active:
         return
-    origin, minute, topic, start = active
-    local = current.astimezone(initiative.ZONE)
-    if start and local.date() < date.fromisoformat(start):
+    origin, _, topic, _ = active
+    at, key = _edition(active, current)
+    if not at <= current < at + _WINDOW or not initiative._unused(s, key):
+        if prefs and not pause and weather is None:
+            upcoming = at if current < at else at + timedelta(days=1)
+            if _reserve(s, prefs, current, upcoming) and initiative._unused(s, f"news_brief:{upcoming.date()}"):
+                return BLOCKED
         return
-    if not 0 <= local.hour * 60 + local.minute - minute < 120:
-        return
-    key = f"news_brief:{local.date()}"
-    if not initiative._unused(s, key):
-        return
-    if city := data.get("brief_city"):
-        if capability_center.news_block(s, data):
+
+    def blocked(reason):
+        # Keep only the last reason code for this edition. Never copy conversation content.
+        if db is None:
             return
+        block = {"key": key, "reason": reason}
+        if data.get("brief_block") != block:
+            outlook._save(db, s, row, dict(data, brief_block=block), announce=False)
+        return BLOCKED
+
+    if reason := _pause(s, current, origin, pause):
+        return blocked(reason)
+    if capability_center.news_block(s, data):
+        return blocked("permission")
+    if city := data.get("brief_city"):
         request = ForecastRequest(origin.id, key, city)
         if weather is None:
             return request
@@ -449,7 +563,7 @@ def due(s, current, *, weather=None):
         rows, _ = _articles(s, current, topic, daily=True, balanced=True)
         forecast = request.forecast(weather[1], current)
         if not rows and not forecast:
-            return
+            return blocked("missing")
         note = "按已保存城市查询。" + (forecast or f"{city}今天的气温预报暂未获取。")
         reply = _render("国内外新闻与气温", rows, weather=note)
         digest = _edition_digest(origin.id, rows, reply, current.isoformat())
@@ -461,6 +575,7 @@ def due(s, current, *, weather=None):
     if rows:
         return origin, dict(key=key, trigger="news_brief", source_id=origin.id, refs=[],
                             reason="按你设置的每日简报整理。", reply=_render(topic, rows))
+    return blocked("empty")
 
 
 def live(s, payload, at):

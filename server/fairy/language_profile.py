@@ -108,6 +108,8 @@ def _load(s):
     state["epoch"] = epoch
     cutoff = (_now() - timedelta(days=1)).isoformat()
     state["corrections"] = [c for c in state["corrections"] if c["status"] == "active" or c["updated_at"] > cutoff]
+    for item in state["corrections"]:
+        item.setdefault("usage", "speech")  # V20 did not record permission to use a repair in text.
     stats = json.loads(rhythm.payload) if rhythm else {}
     return config, state, rhythm, stats if stats.get("epoch") == epoch else {}
 
@@ -137,7 +139,10 @@ def _view(state, stats):
     if state["enabled"] and samples >= 4:
         target = max(600 + (4.5 - rate) * 65, pause + 240)
         endpoint = max(480, min(1000, round(target / 20) * 20))
+    if state["enabled"]:
+        endpoint = max(endpoint, stats.get("wait_floor", 0))
     return dict(enabled=state["enabled"], revision=state["revision"], samples=samples,
+                continuations=stats.get("continuations", 0),
                 syllables_per_second=round(rate, 2), pause_ms=pause, endpoint_ms=endpoint,
                 corrections=sorted(words, key=lambda c: c["updated_at"], reverse=True))
 
@@ -157,10 +162,11 @@ def snapshot(db):
         return _view(dict(_empty(), enabled=False), {})
 
 
-def observe(db, syllables, voiced_ms, pause_ms):
+def observe(db, syllables, voiced_ms, pause_ms, continuation_ms=None):
     """Only keep bounded running statistics. Silence after the utterance is excluded."""
     if (type(syllables) is not int or type(voiced_ms) is not int
             or not 3 <= syllables <= 300 or not 400 <= voiced_ms <= 30000
+            or continuation_ms is not None and (type(continuation_ms) is not int or not 480 <= continuation_ms <= 1000)
             or pause_ms is not None and (type(pause_ms) is not int or not 0 <= pause_ms <= 1000)):
         return False
     rate = syllables * 1000 / voiced_ms
@@ -178,6 +184,13 @@ def observe(db, syllables, voiced_ms, pause_ms):
             if config is None or state != json.loads(config.payload):
                 _write(db, s, config, "profile", state)
             stats["epoch"] = state["epoch"]
+            # A gap beyond the previous endpoint is missing from the within-sentence mean.
+            # Give it temporary headroom, then yield back to the measured rhythm.
+            if continuation_ms:
+                stats["continuations"] = stats.get("continuations", 0) + 1
+                stats["wait_floor"] = min(1000, round(continuation_ms / 20) * 20 + 80)
+            elif stats.get("wait_floor"):
+                stats["wait_floor"] -= 20
             for name, count, value in (("rate", "samples", rate), ("pause", "pauses", pause_ms)):
                 if value is not None:
                     stats[count] = stats.get(count, 0) + 1
@@ -191,26 +204,30 @@ def observe(db, syllables, voiced_ms, pause_ms):
         return False
 
 
-def _teach(entries, heard, correct, domain, review):
+def _teach(entries, heard, correct, domain, review, usage):
     matches = [c for c in entries if _group(c) == (domain, _key(heard))]
     for item in matches:
         if _key(item["correct"]) == _key(correct):
+            if item["usage"] == "speech" and usage == "alias":
+                if review and item["status"] == "active":
+                    continue  # Keep the original if the wider grant is declined or expires.
+                item.update(usage=usage, updated_at=_now().isoformat())
             if item["status"] == "active" and len(matches) == 1:
                 item.update(confirmations=item["confirmations"] + 1, updated_at=_now().isoformat())
             return item
     if len(entries) >= _LIMIT:
         fail(409, "language_profile_full")
     pending = matches or review
-    item = dict(id=uid(), heard=heard, correct=correct, domain=domain, status="pending" if pending else "active",
+    item = dict(id=uid(), heard=heard, correct=correct, domain=domain, usage=usage, status="pending" if pending else "active",
                 confirmations=0 if pending else 1, updated_at=_now().isoformat())
     entries.append(item)
     return item
 
 
-def _change(db, action, revision, *, id=None, heard=None, correct=None, domain=None):
+def _change(db, action, revision, *, id=None, heard=None, correct=None, domain=None, usage="alias"):
     if action == "teach":
         heard, correct = _term(heard), _term(correct)
-        if domain not in get_args(Domain) or _key(heard) == _key(correct):
+        if domain not in get_args(Domain) or usage not in ("alias", "speech") or _key(heard) == _key(correct):
             fail(422, "invalid_language_term")
         # First use may build the public city index. Keep it outside the
         # owner write lock so other calls and controls remain responsive.
@@ -226,7 +243,7 @@ def _change(db, action, revision, *, id=None, heard=None, correct=None, domain=N
             fail(409, "language_profile_disabled")
         entries = state["corrections"]
         if action == "teach":
-            item = _teach(entries, heard, correct, domain, review)
+            item = _teach(entries, heard, correct, domain, review, usage)
             if revision is None:  # Internal teach returns only the effective entry.
                 id = item["id"]
         elif action in ("confirm", "forget"):
@@ -256,10 +273,10 @@ def _change(db, action, revision, *, id=None, heard=None, correct=None, domain=N
         return result
 
 
-def teach(db, heard, correct, domain):
+def teach(db, heard, correct, domain, *, usage="alias"):
     """Caller has identified an explicit correction, not inferred it from a transcript."""
     try:
-        return _change(db, "teach", None, heard=heard, correct=correct, domain=domain)
+        return _change(db, "teach", None, heard=heard, correct=correct, domain=domain, usage=usage)
     except HTTPException:
         return None
 

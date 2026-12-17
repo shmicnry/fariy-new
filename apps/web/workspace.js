@@ -11,6 +11,32 @@ const designs = [
     ['本机动作链', ['识别设备', '复核任务范围', '执行或安全停止', '核对回执']],
 ];
 
+// PUT replaces the complete configuration. Keep the revision and only editable fields.
+export function saveConfig(api, config, changes) {
+    return api('config', 'PUT', {
+        revision: config.revision,
+        daily_minutes: config.daily_minutes ?? 45,
+        pet_enabled: config.pet_enabled ?? false,
+        pet_skin: config.pet_skin ?? 'builtin',
+        pet_model_url: config.pet_model_url ?? '',
+        mac_execute: config.mac_execute ?? false,
+        mac_file_write: config.mac_file_write ?? false,
+        mac_allowed_apps: config.mac_allowed_apps || [],
+        mac_allowed_paths: config.mac_allowed_paths || [],
+        autonomous_paid: false,
+        autonomy_enabled: config.autonomy_enabled ?? false,
+        autonomy_daily_minutes: config.autonomy_daily_minutes ?? 30,
+        autonomy_daily_items: config.autonomy_daily_items ?? 10,
+        autonomy_topic_enabled: config.autonomy_topic_enabled ?? false,
+        autonomy_topics: config.autonomy_topics || [],
+        source_refresh_enabled: config.source_refresh_enabled ?? false,
+        source_refresh_interval_hours: config.source_refresh_interval_hours ?? 24,
+        source_refresh_daily_limit: config.source_refresh_daily_limit ?? 5,
+        source_allowed_hosts: config.source_allowed_hosts || [],
+        ...changes,
+    });
+}
+
 function link(ui, title, route, variant = 'secondary') {
     const a = ui.el('a', title, 'button button-' + variant);
     a.href = '#' + route;

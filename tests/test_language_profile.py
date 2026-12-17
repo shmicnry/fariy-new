@@ -54,7 +54,8 @@ def test_owner_only_no_store_and_revision(db, api):
         assert api.request(method, URL, headers={"Authorization": "Bearer device"}, **body).status_code == 403
     response = api.get(URL, headers={"Authorization": "Bearer owner"})
     assert response.json() == profile.snapshot(db) == dict(
-        enabled=True, revision=0, corrections=[], samples=0, syllables_per_second=0.0, pause_ms=0, endpoint_ms=600)
+        enabled=True, revision=0, corrections=[], samples=0, continuations=0,
+        syllables_per_second=0.0, pause_ms=0, endpoint_ms=600)
     assert "no-store" in response.headers["cache-control"]
     for action, revision, values in (("teach", 0, {}), ("forget", 0, {}), ("reset_rhythm", 0, {"correct": "书"}),
                                      ("enable", True, {}), ("disable", 0, {"raw_audio": "ignored"})):

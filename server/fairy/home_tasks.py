@@ -105,11 +105,42 @@ def busy(s, current=None):
     )
 
 
+def goal_observed_at(s, task, now):
+    """A later authorized foreground sample is evidence for an open goal only, not a receipt."""
+    if (task["status"] != "unknown" or not task.get("desktop") or task.get("action") != "open"
+            or task.get("activity") not in ("desktop", "game") or not task.get("application")
+            or task.get("desktop_steps") or task.get("source") or not task.get("attempted_at")):
+        return
+    from .home import _rows
+    from .initiative import DATA
+
+    last = s.scalar(_rows("home_activity").where(DATA["desktop_revision"].astext.is_not(None)).limit(1))
+    if not last or last.status != "completed":
+        return
+    proof = view(last)
+    if (proof.get("action") != "observe" or proof.get("verification") != "foreground_observed"
+            or proof.get("autonomous") is not False or proof.get("desktop_labels")
+            or proof.get("application") != task["application"] or proof.get("desktop_stop")
+            or proof.get("desktop_topic") != task.get("desktop_topic")
+            or proof["desktop_revision"] != task.get("desktop_revision")
+            or desktop_control.state(s) != (False, proof["desktop_revision"])):
+        return
+    try:
+        start = datetime.fromisoformat(proof["desktop_started_at"])
+        if (datetime.fromisoformat(task["attempted_at"]) < start <= datetime.fromisoformat(proof["finished_at"]) <= now
+                and now - start <= timedelta(seconds=30) and _policy(s, task) == task["policy_revision"]):
+            return proof["finished_at"]
+    except (KeyError, TypeError, ValueError, HTTPException):
+        return
+
+
 def _public(session, row):
     task = view(row)
     result = {k: task.get(k) for k in PUBLIC}
     if task.get("desktop_steps"):
         result["desktop_plan"] = True
+    if observed := goal_observed_at(session, task, datetime.now(UTC)):
+        result["goal_observed_at"] = observed
     for field in ("knowledge_id", "result_id"):
         if task.get(field):
             status = session.scalar(
@@ -488,6 +519,7 @@ def tick(home, current=None):
             row,
             "running",
             attempts=task["attempts"] + 1,
+            attempted_at=datetime.now(UTC).isoformat() if task["desktop"] else None,
             desktop_revision=desktop_control.require_available(s) if task["desktop"] else None,
             code="",
             lease_until=(max(clock, datetime.now(UTC)) + LEASE).isoformat(),
@@ -525,6 +557,11 @@ def tick(home, current=None):
         status = result.get("status")
         if task["desktop"] and status == "cancelled":
             return _recover(db, s, row)
+
+        def invalid_step():
+            status = "unknown" if task["desktop"] else "failed"
+            return _transition(db, s, row, "failed", status, code="invalid_step_result")
+
         checkpoint = result.get("checkpoint", task["checkpoint"])
         if (
             status not in ("queued", "completed", "blocked", "unknown", "failed", "awaiting_approval")
@@ -532,14 +569,7 @@ def tick(home, current=None):
             or checkpoint < task["checkpoint"]
             or (status == "queued" and checkpoint == task["checkpoint"])
         ):
-            return _transition(
-                db,
-                s,
-                row,
-                "failed",
-                "unknown" if task["desktop"] else "failed",
-                code="invalid_step_result",
-            )
+            return invalid_step()
         changes = {"checkpoint": checkpoint, "interruptions": 0}
         if status == "queued":
             changes["due_at"] = clock.isoformat(timespec="microseconds")
@@ -547,14 +577,7 @@ def tick(home, current=None):
             try:
                 changes["result_id"] = str(UUID(str(result["result_id"])))
             except ValueError:
-                return _transition(
-                    db,
-                    s,
-                    row,
-                    "failed",
-                    "unknown" if task["desktop"] else "failed",
-                    code="invalid_step_result",
-                )
+                return invalid_step()
         if status != "queued":
             changes["approved"] = False
         return _transition(

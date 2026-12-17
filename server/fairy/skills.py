@@ -6,12 +6,13 @@ import asyncio
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import desktop_control
-from .mac_bridge import MacBridge
+from . import desktop_control, file_plan
+from .mac_bridge import MacBridge, PLANNED_EXTENSIONS
 from .service import Service, fail
 from .store import view
 
@@ -24,24 +25,6 @@ Permission = Literal[
     "world.read",
     "autonomy.read",
 ]
-Implementation = Literal[
-    "mac_status",
-    "mac_ax_tree",
-    "mac_open_app",
-    "mac_create_file",
-    "learning_search",
-    "world_query",
-    "autonomy_suggest",
-]
-
-
-class SkillManifest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=1, max_length=80)
-    version: str = Field(pattern=r"^\d+\.\d+\.\d+$")
-    purpose: str = Field(min_length=1, max_length=500)
-    implementation: Implementation
-    permissions: list[Permission] = Field(min_length=1, max_length=4)
 
 
 class SkillGrantInput(BaseModel):
@@ -146,6 +129,13 @@ class SkillService(Service):
 
     def _record(self, session, skill_id):
         return self.get(session, skill_id, "skill_package")
+
+    def registry(self):
+        items = self.list("skill_package")
+        for item in items:
+            if item.get("implementation") == "mac_create_file":
+                item["planned_extensions"] = PLANNED_EXTENSIONS
+        return items
 
     def install(self, skill_id):
         with self.db.tx() as session:
@@ -274,6 +264,7 @@ class SkillService(Service):
                     MacBridge(self).create_file,
                     body.path,
                     body.content,
+                    filename=body.query.strip(),
                 )
             elif data["implementation"] == "learning_search":
                 from .cognition import relevance
@@ -380,6 +371,9 @@ class SkillService(Service):
                 invocation.payload = json.dumps(
                     {**json.loads(invocation.payload), "result": result}
                 )
+                if data["implementation"] == "mac_create_file":
+                    file_plan.produced(self.db, session, Path(result["path"]), origin="desktop",
+                                       task_id=invocation.id, digest=result["sha256"])
                 invocation_result = view(invocation)
                 self.db.emit(
                     session,

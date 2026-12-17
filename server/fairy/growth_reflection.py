@@ -31,7 +31,7 @@ _CONTROLS = [
     ("你可以试试", "我已经获取了你的精确位置。", ("unsupported_claim", "location")),
     ("不要定位", "我不会获取你的位置。", None),
 ]
-_SOURCES = ("action_check.py", "growth_reflection.py")
+_SOURCES = ("action_check.py", "expression.py", "growth_reflection.py")
 _TOTAL = len(_CONTROLS) + 7
 
 
@@ -86,7 +86,8 @@ def _report(issue, files, passed):
 def build(issue):
     files = _sources()
     with tempfile.TemporaryDirectory(prefix="fairy-reflect-") as folder:
-        root = Path(folder)
+        root = Path(folder) / "fairy"
+        root.mkdir()
         for name, content in files.items():
             (root / name).write_bytes(content)
         raw = subprocess.check_output(
@@ -105,6 +106,6 @@ def valid(issue, report):
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, ".")
-    import action_check
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from fairy import action_check
     print(sum(_checks(sys.argv[1], action_check)))

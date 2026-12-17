@@ -3,11 +3,13 @@
 import difflib
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from .learning import LearningService
 from .service import fail
 from .store import view, now
+from . import world
 
 
 class KnowledgeService(LearningService):
@@ -105,20 +107,10 @@ class KnowledgeService(LearningService):
             self.source_eligible(self.get(s, source_id))
             for source_id in data["source_ids"]
         )
-        reviewed = [
-            row
-            for row in self.rows(s, "practice")
-            if row.status == "active"
-            and json.loads(row.payload).get("course_id") == course_id
-            and json.loads(row.payload).get("evaluation") != "ungraded"
-        ]
-        reviewed.sort(key=lambda row: json.loads(row.payload).get("reviewed_at", ""))
-        latest_passed = bool(
-            reviewed and json.loads(reviewed[-1].payload).get("evaluation") == "passed"
-        )
+        latest = self._latest_practice(s, course_id)
         if not sources_valid:
             self._revoke_course(s, course, "source_not_eligible")
-        elif reviewed and not latest_passed and data.get("mastered"):
+        elif latest and latest.get("evaluation") != "passed" and data.get("mastered"):
             self._revoke_course(s, course, "latest_practice_not_passed")
         return self.get(s, course_id, "course")
 
@@ -371,10 +363,20 @@ class KnowledgeService(LearningService):
             self.db.emit(s, "owner", "source.reviewed", {"id": id, "rating": rating})
             return view(source)
 
-    def claim(self, subject, predicate, value, source_id, quote, key):
+    def claim(self, subject, predicate, value, source_id, quote, key, *, instance=None,
+              valid_from=None, valid_to=None, basis="statement"):
+        try:
+            qualifiers = world.qualifiers(instance, valid_from, valid_to, basis)
+        except (ValueError, OverflowError):
+            fail(422, "invalid_claim_scope")
+        if not all(part.strip() for part in (subject, predicate, value)):
+            fail(422, "empty_claim_field")
+        if basis == "observation" and not re.search(r"(?<![\d.])" + re.escape(value) + r"(?!\d)", quote):
+            fail(422, "observation_requires_quoted_value")
         with self.db.tx() as s:
             body = {
                 "op": "world.claim",
+                **qualifiers,
                 "subject": subject,
                 "predicate": predicate,
                 "value": value,
@@ -400,6 +402,7 @@ class KnowledgeService(LearningService):
                     "quote": quote,
                     "source_ids": [source_id],
                     "verification": "owner_asserted_with_quote",
+                    **qualifiers,
                 },
             )
             self.db.emit(s, "owner", "world.claim_created", {"id": r.id})
@@ -409,28 +412,7 @@ class KnowledgeService(LearningService):
 
     def world(self):
         with self.db.sessions() as s:
-            claims = []
-            for r in self.rows(s, "world_claim"):
-                if r.status != "active":
-                    continue
-                d = view(r)
-                source = self.get(s, d["source_ids"][0])
-                d["source_eligible"] = self.source_eligible(source)
-                d["source_quality"] = json.loads(source.payload).get(
-                    "quality", {"rating": "unreviewed"}
-                )
-                claims.append(d)
-            for c in claims:
-                c["conflicts_with"] = [
-                    x["id"]
-                    for x in claims
-                    if x["id"] != c["id"]
-                    and x["subject"] == c["subject"]
-                    and x["predicate"] == c["predicate"]
-                    and x["value"] != c["value"]
-                    and x["source_eligible"]
-                ] if c["source_eligible"] else []
-            return claims
+            return world.project(s, self)
 
     def grade(self, id, revision, score, feedback):
         if not feedback.strip():

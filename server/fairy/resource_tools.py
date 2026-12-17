@@ -4,12 +4,11 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from datetime import datetime
 from pathlib import Path
 import re
-import tempfile
 
 from fastapi import APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
 
-from . import (live_priority, media_extract, peer_tasks, resource_gate as gate,
+from . import (file_plan, file_scratch, live_priority, media_extract, peer_tasks, resource_gate as gate,
                resource_install, resource_video, web_search)
 from .home import _change, _rows
 from .home_routes import private
@@ -118,9 +117,9 @@ def _copy(db, root, rid, reference, tool, limit, preferred, expected):
             with db.sessions() as s:
                 _copy_state(s, rid)
 
-        with tempfile.TemporaryDirectory(prefix="fairy-video-") as folder:
-            output = Path(folder) / "verified.mp4"
-            source = Path(folder) / ("input" + Path(reference).suffix.lower())
+        with file_scratch.workspace("video") as folder:
+            output = folder / "verified.mp4"
+            source = folder / ("input" + Path(reference).suffix.lower())
             guard()
             proof = resource_video.prepare(root, reference, source, output, limit, tool,
                                            lambda: _busy(db), guard, preferred, expected)
@@ -130,10 +129,14 @@ def _copy(db, root, rid, reference, tool, limit, preferred, expected):
                     row = _copy_state(s, rid)
                     if _tool(s) != tool:
                         fail(409, "tool_version_changed")
-                    _record_skill(db, s, tool, proof, view(row))
+                    task = view(row)
+                    _record_skill(db, s, tool, proof, task)
                     _change(row, "completed", filename=filename, **proof)
                     s.flush()
                     release()
+                    path = root.absolute() / Path(reference).with_name(filename)
+                    file_plan.produced(db, s, path, origin="video", task_id=rid,
+                                       source_id=task["source_id"], digest=proof["output_sha256"])
             resource_video.publish(root, reference, output, rid, proof, commit)
     except (HTTPException, OSError, ValueError) as exc:
         with db.tx() as s:
@@ -275,7 +278,7 @@ async def handle(service, turn, text, root):
                                metadata={"provider": "resources", "cloud_used": False})
 
 
-def register(app, api, db, owner, root, busy=lambda: False):
+def register(app, api, db, owner, busy=lambda: False):
     def realtime():
         return busy() or live_priority.busy(db)
     db.resource_busy = realtime

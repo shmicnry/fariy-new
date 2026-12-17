@@ -6,9 +6,12 @@ device, participant or topic. An API crash must never indefinitely pause the wor
 import asyncio
 from datetime import UTC, datetime, timedelta
 import logging
+import os
 
-from sqlalchemy import delete, select, update
-from sqlalchemy.exc import SQLAlchemyError
+import psutil
+from sqlalchemy import and_, cast, delete, or_, select, update
+from sqlalchemy.dialects.postgresql import JSON
+from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
 from fastapi import HTTPException
 
 from .store import Record, uid
@@ -23,14 +26,41 @@ def clock():
     return datetime.now(UTC)
 
 
-def busy(db):
-    """Only defer optional work. Caller continues deadlines and worker status."""
+def host_pressure():
+    """Non-blocking samples only. Missing OS counters do not prevent work."""
+    try:
+        if psutil.virtual_memory().available < 512 * 1024**2:
+            return True
+    except (OSError, ValueError, psutil.Error):
+        pass
+    try:
+        cores = os.cpu_count()
+        return bool(cores and os.getloadavg()[0] > 1.5 * cores)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def busy(db, *, include_load=False):
+    """Keep call-only consumers independent of optional-work throttling."""
+    if include_load and host_pressure():
+        return True
     current = clock()
-    with db.sessions() as s:
-        return bool(s.scalar(select(Record.id).where(
-            *_KIND, Record.created_at > (current - TTL).isoformat(),
-            Record.created_at <= (current + TTL).isoformat()
-        ).limit(1)))
+    active = and_(*_KIND, Record.created_at > (current - TTL).isoformat(),
+                  Record.created_at <= (current + TTL).isoformat())
+    if include_load:
+        data = cast(Record.payload, JSON)
+        active = or_(active, and_(
+            Record.scope == "owner", Record.kind == "model_invocation", Record.status == "started",
+            data["phase"].astext == "local", data["deadline_at"].astext > current.isoformat(),
+        ))
+    try:
+        with db.sessions() as s:
+            return bool(s.scalar(select(Record.id).where(active).limit(1)))
+    except (OperationalError, PoolTimeout):
+        if not include_load:
+            raise
+        # Drop optional work, never fail the foreground turn on this probe alone.
+        return True
 
 
 def _touch(db, key, operation):

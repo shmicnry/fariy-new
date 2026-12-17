@@ -11,6 +11,7 @@ import unicodedata
 
 from . import storage_layout as layout
 
+TMP_MARKER = b"fairy-tmp-v1\n"
 _OLD_SPACES = {"工作空间": "work", "研究空间": "research"}
 _OLD_ROOTS = {
     "backups",
@@ -52,6 +53,8 @@ def _destination(rel: Path, modern, flat, support):
     if not parts or parts == ("使用说明.txt",):
         return None
     folder, *tail = parts
+    if folder == "evolution":
+        return Path("workspace", *parts)
     if folder in layout.MEDIA:
         space = "life"
         if tail and tail[0] in _OLD_SPACES:
@@ -91,6 +94,19 @@ def _entry(dest, src, info, root):
 
 def _raise(error):
     raise error
+
+
+def is_managed_tmp(directory: int) -> bool:
+    """The name alone cannot distinguish scratch space from a preexisting folder."""
+    try:
+        info = os.stat(".managed", dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(TMP_MARKER):
+            return False
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(".managed", flags, dir_fd=directory), "rb") as marker:
+            return os.path.samestat(info, os.fstat(marker.fileno())) and marker.read(len(TMP_MARKER) + 1) == TMP_MARKER
+    except FileNotFoundError:
+        return False
 
 
 def inventory(root: Path, *, support=False):
@@ -148,6 +164,13 @@ def inventory(root: Path, *, support=False):
                             raise ValueError(f"保留文件名被占用，请先核对：{rel}")
                 continue
             if directory:
+                if dest == Path("workspace/.fairy-tmp"):
+                    scratch = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        if is_managed_tmp(scratch):
+                            continue
+                    finally:
+                        os.close(scratch)
                 keep.append(name)
             key = _key(dest)
             if directory and dest == Path("skills") and key in seen:

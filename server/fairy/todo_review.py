@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import case, func
 
+from . import expression as feedback_text
 from .card_schedule import aware_time
 from .chat_reminders import local_zone
 from .initiative import DATA, _records, _suppressed
@@ -33,7 +34,7 @@ def answer_if_requested(service, question, timezone_name, session_id=None):
         return None
     zone = local_zone(timezone_name)
     if not zone:
-        return "我没认出设备的时区。请检查时区后再问我。", {}
+        return feedback_text.ZONE.say(), {}
     today = datetime.now(zone).date()
     all_topics = "话题" in words
     sections = {"completed": []}
