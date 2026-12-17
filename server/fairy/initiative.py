@@ -66,9 +66,13 @@ def _latest(query):
     return query.order_by(Record.created_at.desc(), Record.id.desc())
 
 
-def _prefs(s):
+def preference_state(s):
     row = s.scalar(_records("initiative_preferences", Record.status == "active"))
-    return {**DEFAULTS, **(json.loads(row.payload) if row else {})}
+    return {**DEFAULTS, **(json.loads(row.payload) if row else {})}, row.revision if row else 0
+
+
+def _prefs(s):
+    return preference_state(s)[0]
 
 
 def preferences(db):

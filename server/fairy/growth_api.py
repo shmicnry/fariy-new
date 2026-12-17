@@ -77,17 +77,18 @@ def capabilities(db, state_dir, actions=None):
     return result
 
 
+def refresh_outlook(db, state_dir):
+    from . import growth_storage
+
+    try:
+        growth_storage.sync(db, state_dir, outlook_only=True)
+    except OSError as error:
+        # The durable preference has already changed. The worker retries the private view.
+        logging.getLogger(__name__).warning("Outlook sync failed: %s", type(error).__name__)
+
+
 def register(api, db, file_owner, state_dir, actions):
     routes = APIRouter(prefix="/evolution/growth", dependencies=[Depends(file_owner), Depends(private)])
-
-    def refresh_outlook():
-        from . import growth_storage
-
-        try:
-            growth_storage.sync(db, state_dir, outlook_only=True)
-        except OSError as error:
-            # The durable preference has already changed. The worker retries the private view.
-            logging.getLogger(__name__).warning("Outlook sync failed: %s", type(error).__name__)
 
     @routes.get("")
     def growth_status():
@@ -100,7 +101,7 @@ def register(api, db, file_owner, state_dir, actions):
         with db.tx() as s:
             outlook.configure(db, s, body.news_enabled, body.revision)
         if not body.news_enabled:
-            refresh_outlook()
+            refresh_outlook(db, state_dir)
         return {"ok": True}
 
     @routes.post("/mode")
@@ -108,7 +109,7 @@ def register(api, db, file_owner, state_dir, actions):
         with db.tx() as s:
             growth.set_mode(db, s, body.mode, body.revision)
         if body.mode == "off":
-            refresh_outlook()
+            refresh_outlook(db, state_dir)
         return {"ok": True}
 
     @routes.post("/{task_id}/{action}")

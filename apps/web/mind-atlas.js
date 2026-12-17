@@ -1,4 +1,4 @@
-export const capabilityNote = '能力和组合仅供查看。执行时仍需核实授权、设备和服务状态。';
+export const capabilityNote = '可在「认知与经验」核实状态、管理授权。组合关系不代表已经获得许可。';
 
 // These are display records, not evidence, new memories or executable actions.
 function awarenessRecords(data, active) {

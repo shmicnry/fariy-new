@@ -152,3 +152,85 @@ test('judgment references current seeds only, and separates method availability 
     const malformed = await topology({awareness:{judgment:{...judgment,basis:'untrusted'}}, embodiment:body});
     assert.ok(!renderAwareness(ui,malformed).text.includes('untrusted'));
 });
+const control = {revision:0, enabled:false, enable_label:'允许联系', disable_label:'暂停联系', notice:'保留每天的联系上限。'};
+const report = (setting = control) => ({
+    checked_at:'2026-12-17T12:23:01+08:00', items:[
+        {key:'initiative', label:'主动联系', detail:'当前策略', state:'请核对', evidence:['已读取本机策略'],
+            next_step:'检查联系上限', related:['简报'], control:setting},
+        {key:'location', label:'手机定位', state:'手机端核实', detail:'按次使用', related:[],
+            evidence:['由手机确认'], next_step:'在 iPhone 上核对'}
+    ]
+});
+async function permissionPanel(t, reply) {
+    const {renderAwareness} = await import('../apps/web/mind-awareness.js');
+    const fixture = await topology({awareness:{capabilities:report().items}, embodiment:body});
+    const calls = [], notices = [], life = new AbortController();
+    t.after(()=>life.abort());
+    const el = (tag,text) => new Element(tag,text);
+    const ui = {
+        el, view:el('main'), mindBrowsing:{}, viewSignal:life.signal, icon:() => el('svg'),
+        panel(title, parent) { const p = el('section'); p.append(el('h2',title)); parent.append(p); return p; },
+        button:(label, click)=>Object.assign(el('button',label),{click}),
+        confirmButton:(label, title, message, confirm)=>Object.assign(el('button',label),{message, confirm}),
+        closeDialog(){}, showToast:msg=>notices.push(msg),
+        async api(path,verb,data) {
+            calls.push([path,verb,data]);
+            return reply(verb,calls.length);
+        }
+    };
+    const panel = renderAwareness(ui,fixture);
+    await new Promise(resolve => setImmediate(resolve));
+    return {panel,calls,notices,life};
+}
+
+test('live capability checks are read-only and toggling a grant confirms its version exactly once', async t => {
+    let enabled = false;
+    const {panel,calls} = await permissionPanel(t, verb => {
+        if (verb === 'POST') enabled = true;
+        return report({...control,enabled,revision:Number(enabled)});
+    });
+    assert.deepEqual(calls,[['cognition/capabilities','GET',undefined]]);
+    assert.match(panel.text,/已读取本机策略/);
+    assert.match(panel.text,/检查联系上限/);
+    assert.match(panel.text,/在 iPhone 上核对/);
+    const filter = panel.querySelector('select');
+    filter.value = '@managed';
+    filter.onchange();
+    assert.doesNotMatch(panel.text,/手机定位/);
+    const trigger=panel.button('允许联系');
+    assert.equal(trigger.message,control.notice);
+    await Promise.all([trigger.confirm(),trigger.confirm()]);
+    await trigger.confirm();
+    assert.deepEqual(calls.filter(x => x[1]==='POST'),[['cognition/capabilities','POST',
+        {key:'initiative',revision:0,enabled:true}]]);
+    assert.ok(panel.button('暂停联系'));
+    await panel.button('重新核实').click();
+    assert.equal(calls.at(-1)[1],'GET');
+});
+
+test('a stale policy is reread without replay and revoked views cannot submit old grants', async t => {
+    const {panel,calls,life} = await permissionPanel(t,(verb,n)=>{
+        if (verb === 'POST') throw Error('409 secret');
+        return report({...control,enabled:n>1});
+    });
+    await panel.button('允许联系').confirm();
+    assert.deepEqual(calls.map(x=>x[1]),['GET','POST','GET']);
+    assert.doesNotMatch(panel.text,/secret/);
+    const trigger=panel.button('暂停联系');
+    life.abort();
+    await trigger.confirm();
+    assert.equal(calls.length,3);
+});
+
+test('legacy and malformed permission snapshots expose no authority', async t => {
+    for (const response of [Error('404 secret'), Error('403 secret'), report({...control,revision:-1}),
+        report({...control,enabled:1}),{...report(),items:[...report().items,...report().items]}]) {
+        const {panel} = await permissionPanel(t,()=>{
+            if (response instanceof Error) throw response;
+            return response;
+        });
+        assert.equal(panel.button('允许联系'),undefined);
+        assert.equal(panel.button('暂停联系'),undefined);
+        assert.doesNotMatch(panel.text,/secret/);
+    }
+});

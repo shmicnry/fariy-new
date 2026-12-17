@@ -1,3 +1,4 @@
+import {fileList} from './mind-files.js';
 import {desktopPanel} from './home_desktop.js';
 
 const installStates = {
@@ -212,11 +213,12 @@ export function renderResources(ui, root) {
     privatePanel(ui, root, 'Mac 桌面、工具与协作', show);
 }
 
-function privatePanel(ui, root, title, render) {
+function privatePanel(ui, root, title, render, first = false) {
     const panel = ui.el('details', undefined, 'panel mind-resources');
     const body = ui.el('div');
     panel.append(ui.el('summary', title), body);
-    root.append(panel);
+    if (first) root.prepend(panel);
+    else root.append(panel);
     let active;
     function stop() {
         active?.abort();
@@ -243,74 +245,16 @@ function privatePanel(ui, root, title, render) {
     return panel;
 }
 
-const pageSize = 20;
-function validPage(data, zone) {
-    const count = n => Number.isSafeInteger(n) && n >= 0;
-    const key = s => typeof s === 'string' && /^[a-z][a-z0-9_-]{0,47}$/.test(s);
-    const label = s => typeof s === 'string' && s.trim().length;
-    if (!count(data?.total) || !count(data.pending) || !Array.isArray(data.zones)
-        || !data.zones.every(z => key(z?.key) && label(z.title) && count(z.count))) return false;
-    const keys = new Set(data.zones.map(z => z.key));
-    return keys.size === data.zones.length && (!zone || keys.has(zone)) && Array.isArray(data.items)
-        && data.items.length <= Math.min(pageSize, data.total) && data.items.every(item =>
-            keys.has(item?.zone) && (!zone || item.zone === zone) && key(item.area)
-            && [item.name, item.path, item.source, item.purpose, item.stage, item.reason].every(label)
-            && !item.name.includes('/') && !item.path.includes('\\')
-            && item.path.split('/').every(part => part && part !== '.' && part !== '..')
-            && count(item.size) && count(item.references) && Number.isFinite(Date.parse(item.updated_at)));
-}
-
-export function renderFileOrganization(ui, root) {
-    const panel = privatePanel(ui, root, '识海文件', ({el, api, button}, body, signal) => {
-        const notice = el('p'), records = el('div');
-        notice.setAttribute('role', 'status');
-        body.append(notice, records);
-        async function read(zone = '', start = 0) {
-            records.replaceChildren();
-            notice.textContent = '正在读取识海文件…';
-            try {
-                const path = 'files/organization?offset=' + start + '&limit=' + pageSize + (zone ? '&zone=' + zone : '');
-                const data = await api(path, 'GET', undefined, signal);
-                if (signal.aborted) return false;
-                if (!validPage(data, zone)) throw Error();
-                notice.textContent = '当前 ' + data.total + ' 份 · 各分类共 ' + data.pending + ' 份待确认'
-                    + (data.partial ? '。部分目录尚未完成核对，当前仅显示已核对的文件。' : '');
-                const controls = el('div', undefined, 'button-row'), filter = el('select');
-                filter.setAttribute('aria-label', '文件分类');
-                filter.append(Object.assign(el('option', '全部分类'), {value:''}));
-                const titles = new Map();
-                for (const group of data.zones) {
-                    titles.set(group.key, group.title);
-                    filter.append(Object.assign(el('option', group.title + ' · ' + group.count), {value:group.key}));
-                }
-                filter.value = zone;
-                filter.onchange = () => titles.has(filter.value) || !filter.value ? read(filter.value) : false;
-                controls.append(filter, button('刷新', () => read(zone), 'secondary'));
-                if (start) controls.append(button('上一页', () => read(zone, start - pageSize), 'secondary'));
-                if (start || data.total > pageSize) controls.append(el('span', '第 ' + (1 + start / pageSize) + ' 页'));
-                if (start + pageSize < data.total) controls.append(button('下一页', () => read(zone, start + pageSize), 'secondary'));
-                records.append(controls);
-                if (!data.items.length) records.append(el('p', '当前没有文件记录。'));
-                for (const item of data.items) {
-                    const row = el('details', undefined, 'file-entry');
-                    const heading = el('summary');
-                    heading.append(el('strong', item.name), el('small', titles.get(item.zone) + ' · ' + item.stage + ' · ' + item.references + ' 条引用'));
-                    row.append(heading, el('p', '来源　' + item.source), el('p', '用途　' + item.purpose),
-                        el('p', '保留依据　' + item.reason), el('code', item.area + '/' + item.path),
-                        el('small', item.size.toLocaleString('zh-CN') + ' 字节 · ' + new Date(item.updated_at).toLocaleString('zh-CN')));
-                    records.append(row);
-                }
-            } catch (error) {
-                if (signal.aborted) return false;
-                notice.textContent = /^(401|403)\b/.test(error?.message) ? '仅主人可以查看，请重新登录。'
-                    : /^404\b/.test(error?.message) ? '当前服务版本尚不支持识海文件。' : '暂时无法读取识海文件，请检查连接。';
-                records.replaceChildren(button('重新读取', () => read(), 'secondary'));
-            }
-            return false;
-        }
-        void read();
-    });
-    root.ownerDocument.addEventListener('visibilitychange', () => {
-        if (root.ownerDocument.hidden) panel.open = false;
+export function renderFileOrganization(ui, root, locate) {
+    const panel = privatePanel(ui, root, '识海文件', (_, body, signal) => fileList(ui, body, signal, locate), true);
+    panel.classList.add('file-browser');
+    const close = () => {
+        panel.open = false;
+        panel.ontoggle();
+    };
+    const doc = root.ownerDocument;
+    doc.addEventListener('visibilitychange', () => {
+        if (doc.hidden) close();
     }, {signal:ui.viewSignal});
+    doc.defaultView.addEventListener?.('pagehide', close, {signal:ui.viewSignal});
 }

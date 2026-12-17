@@ -345,67 +345,80 @@ def register_mobile_files(api, root: Path, require_owner, audit_delete, *, db=No
         names = path_parts(path)
         with opened(names[:-1]) as fd:
             fh = os.open(names[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
-        try:
-            metadata = os.fstat(fh)
-            if not stat.S_ISREG(metadata.st_mode) or not visible(metadata):
-                raise HTTPException(404, "file_not_found")
-            size = metadata.st_size
-            start, end = 0, size - 1
-            etag = file_version(metadata)
-            expected = request.headers.get("if-match")
-            modified = formatdate(metadata.st_mtime, usegmt=True)
-            headers = {"Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": modified,
-                       "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
-            range_header = request.headers.get("range")
-            if (request.method == "GET" and request.url.path.endswith("/content")
-                    and request.headers.get("accept") == "audio/mp4" and 16_384 <= size <= 8_000_000
-                    and re.fullmatch(r"Fairy-语音-[a-f0-9-]{36}\.wav", names[-1])):
-                try:
-                    extension, audio = compact_chat_clip(os.pread(fh, size, 0))
-                except (OSError, ValueError, wave.Error, EOFError):
-                    extension = ".wav"
-                if extension == ".m4a":
-                    variant = '"' + hashlib.sha256(audio).hexdigest() + '"'
-                    if expected is not None and expected != "*" and variant not in (tag.strip() for tag in expected.split(",")):
-                        raise HTTPException(412, "file_version_changed", headers={"ETag": variant})
-                    headers.update({"ETag": variant, "Vary": "Accept"})
-                    if range_header and request.headers.get("if-range") in (None, variant):
-                        left, right = byte_range(range_header, len(audio))
-                        headers["Content-Range"] = f"bytes {left}-{right}/{len(audio)}"
-                        return Response(audio[left:right + 1], status_code=206, media_type="audio/mp4", headers=headers)
-                    return Response(audio, media_type="audio/mp4", headers=headers)
-            if expected is not None and expected != "*" and etag not in (tag.strip() for tag in expected.split(",")):
-                raise HTTPException(412, "file_version_changed", headers={"ETag": etag})
-            # Last-Modified has one-second precision. Only an exact strong ETag permits validated resume.
-            partial = range_header and request.headers.get("if-range") in (None, etag)
-            if partial:
-                start, end = byte_range(range_header, size)
-                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-            length = end - start + 1
-            headers["Content-Length"] = str(length)
-            mime = file_mime(names[-1])
-            disposition = "attachment" if mime == "application/octet-stream" or request.url.path.endswith("/download") else "inline"
-            headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''{quote(names[-1], safe='')}"
-            options = dict(status_code=206 if partial else 200, media_type=mime, headers=headers)
-            if request.method == "HEAD":
-                return Response(**options)
-            stream = os.fdopen(fh, "rb")
-            fh = None
-            def chunks():
-                with stream:
-                    stream.seek(start)
-                    remaining = length
-                    while remaining:
-                        block = stream.read(min(CHUNK, remaining))
-                        if not block:
-                            break
-                        remaining -= len(block)
-                        yield block
-            return StreamingResponse(chunks(), background=BackgroundTask(stream.close), **options)
-        finally:
-            if fh is not None:
-                os.close(fh)
+        return stream_file(fh, names[-1], request)
 
     api.add_api_route("/upload", upload, methods=["POST"], dependencies=[Depends(require_owner)],
                       operation_id="upload_mobile_file")
     api.include_router(router)
+
+
+def stream_file(fh, name, request, *, version=None, pinned=None, mime=None, download=False):
+    """Own the open descriptor through HEAD, ranged playback, errors and client disconnects."""
+    try:
+        metadata = os.fstat(fh)
+        if not stat.S_ISREG(metadata.st_mode) or not visible(metadata):
+            raise HTTPException(404, "file_not_found")
+        if pinned is not None and file_plan._version(metadata) != pinned:
+            raise HTTPException(409, "file_version_changed")
+        size = metadata.st_size
+        start, end = 0, size - 1
+        etag = f'"{version}"' if version else file_version(metadata)
+        expected = request.headers.get("if-match")
+        modified = formatdate(metadata.st_mtime, usegmt=True)
+        headers = {"Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": modified,
+                   "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        range_header = request.headers.get("range")
+        if (not version and request.method == "GET" and request.url.path.endswith("/content")
+                and request.headers.get("accept") == "audio/mp4" and 16_384 <= size <= 8_000_000
+                and re.fullmatch(r"Fairy-语音-[a-f0-9-]{36}\.wav", name)):
+            try:
+                extension, audio = compact_chat_clip(os.pread(fh, size, 0))
+            except (OSError, ValueError, wave.Error, EOFError):
+                extension = ".wav"
+            if extension == ".m4a":
+                variant = '"' + hashlib.sha256(audio).hexdigest() + '"'
+                if expected is not None and expected != "*" and variant not in (tag.strip() for tag in expected.split(",")):
+                    raise HTTPException(412, "file_version_changed", headers={"ETag": variant})
+                headers.update({"ETag": variant, "Vary": "Accept"})
+                if range_header and request.headers.get("if-range") in (None, variant):
+                    left, right = byte_range(range_header, len(audio))
+                    headers["Content-Range"] = f"bytes {left}-{right}/{len(audio)}"
+                    return Response(audio[left:right + 1], status_code=206, media_type="audio/mp4", headers=headers)
+                return Response(audio, media_type="audio/mp4", headers=headers)
+        if expected is not None and expected != "*" and etag not in (tag.strip() for tag in expected.split(",")):
+            raise HTTPException(412, "file_version_changed", headers={"ETag": etag})
+        # Last-Modified has one-second precision. Only an exact strong ETag permits validated resume.
+        partial = range_header and request.headers.get("if-range") in (None, etag)
+        if partial:
+            start, end = byte_range(range_header, size)
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        length = end - start + 1
+        headers["Content-Length"] = str(length)
+        mime = mime or file_mime(name)
+        attachment = download or mime == "application/octet-stream" or request.url.path.endswith("/download")
+        disposition = "attachment" if attachment else "inline"
+        headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''{quote(name, safe='')}"
+        if version:
+            headers["Referrer-Policy"] = "no-referrer"
+            headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        options = dict(status_code=206 if partial else 200, media_type=mime, headers=headers)
+        if request.method == "HEAD":
+            return Response(**options)
+        stream = os.fdopen(fh, "rb")
+        fh = None
+        def chunks():
+            with stream:
+                stream.seek(start)
+                remaining = length
+                while remaining:
+                    block = stream.read(min(CHUNK, remaining))
+                    if pinned is not None and file_plan._version(os.fstat(stream.fileno())) != pinned:
+                        return  # Never continue into a modified edition.
+                    if not block:
+                        break
+                    remaining -= len(block)
+                    yield block
+        return StreamingResponse(chunks(), background=BackgroundTask(stream.close), **options)
+    finally:
+        if fh is not None:
+            os.close(fh)

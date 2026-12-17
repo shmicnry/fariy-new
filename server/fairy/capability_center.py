@@ -39,6 +39,7 @@ class Snapshot(dict):
         super().__init__(actions)
         self.status = status
         self.local = {}
+        self.checks = {}
 
 
 def news_block(s, data, *, contact_enabled=None):
@@ -97,6 +98,31 @@ def _desktop(s):
     return Status(True, "已开启 Mac 桌面，仅可执行已授权的居家活动。")
 
 
+def check_desktop(actions, probe):
+    """Check host permissions without taking a screenshot, bringing an app forward or asking for access."""
+    if not actions.status["desktop"].available:
+        return
+    try:
+        flags = probe()
+    except (OSError, ValueError, SubprocessError, TimeoutError):
+        flags = {}
+    checks = []
+    blockers = []
+    for key, label in (("accessibility_permission", "辅助功能"), ("screen_recording_permission", "录屏")):
+        value = flags.get(key)
+        state = "已允许" if value is True else "未允许" if value is False else "未能核实"
+        checks.append(label + state)
+        if value is not True:
+            blockers.append(checks[-1])
+    if not all(flags.get(key) is True for key in ("desktop_live", "desktop_guard", "desktop_vision")):
+        blockers.append("桌面桥接尚未就绪")
+    actions.checks["desktop"] = checks
+    if blockers:
+        detail = "、".join(blockers) + "。无法确认完整桌面协作可用，请在 Mac 检查。"
+        actions.status["desktop"] = Status(False, detail)
+        actions["desktop"] = detail
+
+
 def snapshot(db, actions, *, worker_ready: bool) -> Snapshot:
     prefs, pause = initiative.contact_status(db)
     # Never load article text, subscriptions, topic names, or source credentials
@@ -127,6 +153,7 @@ def snapshot(db, actions, *, worker_ready: bool) -> Snapshot:
         "desktop": desktop,
     }
     result = Snapshot(actions, status)
+    result.worker_ready = worker_ready
     result["location"] = LOCATION
     result["weather"] = WEATHER
     result["initiative"] = chat_capabilities.contact_answer(prefs, pause, worker_ready)
@@ -187,8 +214,14 @@ def directory(snapshot):
             state = "暂不可用"
         elif status and not status.available:
             state = "暂不可用"
-        elif key in ("weather", "desktop", "briefings", "initiative", "voice_call", "video_call"):
-            state = "有条件"
+        elif key in ("voice_call", "video_call"):
+            state = "服务就绪"
+        elif key == "weather":
+            state = "按城市查询"
+        elif key == "desktop" and key not in getattr(snapshot, "checks", {}):
+            state = "按应用授权"
+        elif key in ("briefings", "initiative"):
+            state = "已启用"
         else:
             state = "可用"
         rows.append(dict(key=key, label=label, state=state, detail=status.detail if status else answer(snapshot, key),

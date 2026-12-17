@@ -1,4 +1,4 @@
-import {capabilityNote} from './mind-atlas.js';
+import {linkSection} from './workspace.js';
 
 const ongoing = new Set(['待授权', '待补充', '待确认', '受阻', '待复核', '待核实', '已错过']);
 
@@ -75,48 +75,162 @@ function renderTasks(ui, root, {awareness:{tasks, overview, judgment}, seeds}, f
     render();
 }
 
+const management = {
+    knowledge:['知识空间', 'mac',3], desktop:['桌面授权', 'mac',1], initiative:['联系设置','mac',3],
+    briefings:['新闻偏好','evolution',2], learning:['成长设置','evolution',2], memory:['记忆审阅','memories',0,'memory'],
+    voice_call:['语音通话','duplex',0], reminders:['查看提醒','cards',0]
+};
+
+function validReport(report) {
+    const text = s => typeof s === 'string' && !!s.trim();
+    const strings = arr => Array.isArray(arr) && arr.every(text);
+    return text(report?.checked_at) && Number.isFinite(Date.parse(report.checked_at)) &&
+        Array.isArray(report.items) && report.items.length &&
+        new Set(report.items.map(item => item?.key)).size === report.items.length &&
+        report.items.every(item => text(item?.key) && /^[a-z][a-z0-9_]{0,63}$/.test(item.key)
+            && text(item.label) && text(item.state) && typeof item.detail === 'string' && text(item.next_step)
+            && strings(item.related) && strings(item.evidence));
+}
+
 function renderCapabilities(ui, root, capabilities, locate) {
-    const {el, mindBrowsing:state} = ui;
-    const panel = ui.panel('Fairy 的能力与限制', root);
+    const {el, mindBrowsing:state, viewSignal} = ui;
+    const panel = ui.panel('能力与权限', root);
     panel.classList.add('awareness-capabilities');
     const heading = el('div', undefined, 'awareness-heading');
     panel.prepend(heading);
     heading.append(panel.querySelector('h2'));
-    panel.append(el('p', capabilityNote, 'muted'));
     if (!capabilities.length) {
         panel.append(el('p', '暂无已登记的能力', 'muted'));
         return;
     }
-    const filter = el('select');
+    const filter = el('select'), notice = el('p', '', 'muted'), list = el('ul', undefined, 'awareness-abilities');
     filter.setAttribute('aria-label', '按能力状态筛选');
-    filter.add(new Option('全部状态 · ' + capabilities.length, ''));
-    const counts = new Map();
-    for (const item of capabilities) counts.set(item.state, (counts.get(item.state) || 0) + 1);
-    for (const [label, count] of counts) filter.add(new Option(label + ' · ' + count, label));
-    filter.value = counts.has(state.capabilityFilter) ? state.capabilityFilter : '';
-    heading.append(filter);
-    const list = el('ul', undefined, 'awareness-abilities');
-    list.setAttribute('aria-live', 'polite');
-    panel.append(list);
-    const render = () => {
-        state.capabilityFilter = filter.value;
+    notice.setAttribute('role', 'status');
+    const controls = el('div', undefined, 'button-row');
+    const refresh = ui.button('重新核实', () => check(), 'secondary');
+    controls.append(filter, refresh);
+    heading.append(controls);
+    panel.append(notice, list);
+    let busy = false, epoch = 0;
+    const active = () => !viewSignal.aborted && root.isConnected;
+    const endpoint = 'cognition/capabilities';
+    const existing = new Map(capabilities.map(item => [item.id,item]));
+    function display(rows, message) {
+        const revision = ++epoch;
+        notice.textContent = message;
+        const counts = new Map();
+        for (const item of rows) counts.set(item.state, (counts.get(item.state) || 0) + 1);
+        filter.replaceChildren();
+        const option = (title,value) => filter.append(Object.assign(el('option',title),{value}));
+        option('全部状态 · ' + rows.length,'');
+        const managed = rows.filter(item => item.control).length;
+        if (managed) option('可直接管理 · ' + managed, '@managed');
+        for (const [label, count] of counts) option(label + ' · ' + count,label);
+        const keep = counts.has(state.capabilityFilter) || (managed && state.capabilityFilter === '@managed');
+        filter.value = keep ? state.capabilityFilter : '';
+        filter.onchange = () => {
+            state.capabilityFilter = filter.value;
+            display(rows,message);
+        };
         list.replaceChildren();
-        for (const item of capabilities) {
-            if (filter.value && filter.value !== item.state) continue;
+        for (const item of rows) {
+            if (filter.value === '@managed' ? !item.control : filter.value && filter.value !== item.state) continue;
             const row = el('li');
-            const button = el('button', item.title);
-            button.type = 'button';
-            button.setAttribute('aria-label', '在星图中查看' + item.title);
-            button.title = '在星图中查看';
-            button.append(ui.icon('mind'));
-            button.onclick = () => locate(item.id);
-            row.append(button, badge(el, item.state), el('p', item.detail));
-            if (item.related.length) row.append(el('small', '可组合 · ' + item.related.join('、')));
+            const entry = existing.get('awareness:capability:' + item.key);
+            const title = el(entry ? 'button' : 'strong', item.label, 'ability-name');
+            if (entry) {
+                title.type = 'button';
+                title.setAttribute('aria-label', '在星图中查看' + item.label);
+                title.title = '在星图中查看';
+                title.append(ui.icon('mind'));
+                title.onclick = () => locate(entry.id);
+                Object.assign(entry,{state:item.state,detail:item.detail});
+            }
+            const description = el('div',undefined,'ability-description');
+            description.append(el('p',item.detail));
+            const actions = el('div',undefined,'ability-actions');
+            const c = item.control;
+            if (typeof c?.enabled === 'boolean' && Number.isSafeInteger(c.revision) && c.revision >= 0
+                && [c.enable_label,c.disable_label,c.notice].every(s => typeof s === 'string' && s.trim())) {
+                const label = c.enabled ? c.disable_label : c.enable_label;
+                actions.append(ui.confirmButton(label, label + '？', c.notice, async () => {
+                    if (!active() || root.hidden || busy) return false;
+                    if (revision !== epoch) {
+                        ui.closeDialog();
+                        ui.showToast('状态已更新，请重新核对。');
+                        return false;
+                    }
+                    ui.closeDialog();
+                    return check({key:item.key, enabled:!c.enabled, revision:c.revision});
+                }, c.enabled ? 'danger' : 'secondary'));
+            }
+            if (Object.hasOwn(management,item.key)) {
+                const [label, route, section, key] = management[item.key];
+                const link = el('a',label);
+                linkSection(link, route, section, key);
+                actions.append(link);
+            }
+            if (item.next_step) description.append(el('p','下一步 · ' + item.next_step,'ability-next'));
+            if (item.evidence?.length || item.related?.length) {
+                const proof = el('details');
+                proof.append(el('summary','核实依据与关联'));
+                for (const line of item.evidence || []) proof.append(el('p',line));
+                if (item.related.length) proof.append(el('p','可组合 · ' + item.related.join('、')));
+                description.append(proof);
+            }
+            row.append(title, badge(el,item.state), description, actions);
             list.append(row);
         }
-    };
-    filter.onchange = render;
-    render();
+    }
+    async function check(change) {
+        if (busy || !active() || root.hidden) return false;
+        busy = true;
+        ++epoch;
+        filter.disabled = true;
+        notice.textContent = change ? '正在提交并核实…' : '正在核实授权和运行条件…';
+        list.replaceChildren();
+        const read = () => ui.api(endpoint,'GET',undefined,viewSignal);
+        let data, result = '';
+        try {
+            if (change) {
+                try {
+                    data = await ui.api(endpoint,'POST',change,viewSignal);
+                    if (!validReport(data)) throw Error();
+                    const current = data.items.find(item=>item.key===change.key)?.control;
+                    result = current?.enabled === change.enabled ? '已核实变更。' : '当前设置已有变化。';
+                } catch (error) {
+                    if (!active()) return false;
+                    result = /^409\b/.test(error?.message) ? '设置已变化，请核对后再决定。' : '未确认变更，请核对当前设置。';
+                    data = await read();
+                }
+                if (state.capabilityFilter !== '@managed') state.capabilityFilter = '';
+            } else data = await read();
+            if (!active()) return false;
+            if (!validReport(data)) throw Error();
+            const checked = new Date(data.checked_at).toLocaleString('zh-CN',{dateStyle:'medium',timeStyle:'medium'});
+            const ordered = data.items.slice().sort((a,b) => Number(!!b.control) - Number(!!a.control));
+            display(ordered, result + '最近核实 · ' + checked + '。手机系统授权请在 iPhone 上核对。');
+        } catch (error) {
+            if (!active()) return false;
+            const legacy = /^404\b/.test(error?.message);
+            const rows = legacy ? capabilities.map(({id,title,state,detail,related})=>({
+                key:id.slice('awareness:capability:'.length), label:title,state,detail,related
+            })) : [];
+            display(rows, legacy ? '当前服务仅提供只读快照。' : '暂时无法确认权限，请检查连接和主人授权后重新核实。');
+        } finally {
+            busy = filter.disabled = false;
+        }
+        return false;
+    }
+    const doc = root.ownerDocument;
+    if (doc) {
+        const observer = new doc.defaultView.MutationObserver(() => { if (!root.hidden) void check(); });
+        observer.observe(root,{attributes:true, attributeFilter:['hidden']});
+        viewSignal.addEventListener('abort',()=>observer.disconnect(),{once:true});
+        doc.addEventListener('visibilitychange',()=>{ if (!doc.hidden) void check(); },{signal:viewSignal});
+    }
+    // sectionNav sets the initial hidden state at the end of this render.
+    queueMicrotask(() => check());
 }
 
 function methodRow(ui, {id, revision, goal, method, successes, failures, state, detail, trials, matches}) {

@@ -417,16 +417,17 @@ export async function renderCognitionGraph(ui) {
     ui.view.append(layers);
     const sections = [['星图', atlasPanel], ['四层与心流', layers]];
     if (snapshot.awareness) {
-        const panel = renderAwareness(ui, topology, focus, snapshot.last_decision?.focus, id => {
+        const showNode = id => {
             showMindView(0);
             atlas.locate(id);
             atlasRoot.scrollIntoView({block:'nearest'});
-        });
+        };
+        const panel = renderAwareness(ui, topology, focus, snapshot.last_decision?.focus, showNode);
         if (snapshot.embodiment) {
             renderBody(ui, panel, snapshot.embodiment);
             if (snapshot.embodiment.state === '运行中') renderResources(ui, panel);
         }
-        renderFileOrganization(ui, panel);
+        renderFileOrganization(ui, panel, {has:id => all.has(id), show:showNode});
         sections.push(['认知与经验', panel]);
         const language = languageSection(ui, snapshot);
         if (language) sections.push(language);

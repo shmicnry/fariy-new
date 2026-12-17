@@ -45,8 +45,6 @@ def parse(text):
         return Command("resume")
     if re.fullmatch(rf"(?:查看)?{_MAC}(?:桌面)?(?:操作进度|操作状态|状态|在做什么|在干什么)\??", words):
         return Command("status")
-    if re.fullmatch(rf"你(?:能|可以|会)(?:操作|控制){_MAC}(?:桌面)?吗\??", words):
-        return Command("help")
     if re.fullmatch(rf"取消刚才的{_MAC}任务", words):
         return Command("cancel")
     if re.fullmatch(rf"(?:取消|停止)(?:当前|正在执行的){_MAC}任务", words):
@@ -130,10 +128,6 @@ def _apply(db, s, turn, data, command, audio, route):
     op = command.op
     if op == "status":
         return desktop_control.spoken_status(s)
-    if op == "help":
-        return ("我可以按授权准备多个应用、观察目标窗口或点击计算器按钮。"
-                "例如「在 Mac 上连续观察抖音画面」或「在 Mac 上标出计算器的等号」。你可以说「我来接管 Mac」。\n"
-                + desktop_control.snapshot(s)["summary"])
     if audio and op in ("resume", "replace", "cancel", "redirect", "stop"):
         return "这项变更请用文字发送，避免语音识别出错。本次没有改动。"
     paused, revision = desktop_control.state(s)

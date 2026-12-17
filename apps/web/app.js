@@ -166,7 +166,7 @@ async function apiResponse(path, method = 'GET', body, signal) {
     }
     const r = await fetch('/v2/' + path, {
         signal,
-        cache: path.startsWith('cognition/') || path.startsWith('files/organization?') ? 'no-store' : 'default',
+        cache: path.startsWith('cognition/') || path.startsWith('files/organization') ? 'no-store' : 'default',
         method,
         headers,
         body: binary ? body : body ? JSON.stringify(body) : undefined

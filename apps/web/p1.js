@@ -1056,7 +1056,7 @@ export async function renderConversation(ui) {
     earlier.hidden = true;
     toolbar.prepend(earlier);
     history.append(toolbar, output);
-    let followLatest = true;
+    let followLatest = true, destination = ui.recordDestination;
     const updateFollowState = () => {
         const distance = output.scrollHeight - output.scrollTop - output.clientHeight;
         followLatest = distance < 48;
@@ -1083,6 +1083,13 @@ export async function renderConversation(ui) {
             turns.some(helpId) && requests.read()]);
         if (disposed || request !== readSequence) return;
         latestTurns = turns;
+        if (destination) {
+            const index = turns.findIndex(turn => turn.id === destination);
+            if (index >= 0) {
+                turnLimit = Math.max(turnLimit, turns.length - index);
+                followLatest = false;
+            }
+        }
         // A response to a button can overtake a list request. Never restore retired buttons.
         const known = new Map(latestCards.map(card => [card.id, card]));
         latestCards = cards.map(card => known.get(card.id)?.revision > card.revision ? known.get(card.id) : card);
@@ -1196,8 +1203,13 @@ export async function renderConversation(ui) {
         if (focused && document.activeElement === document.body) {
             (focused.isConnected ? focused : output).focus({preventScroll:true});
         }
+        const reveal = destination && !followLatest;
+        destination = null;
         requestAnimationFrame(() => {
-            if (followLatest) {
+            if (reveal) {
+                // The shell focuses the requested turn once the rest of the page is ready.
+                updateFollowState();
+            } else if (followLatest) {
                 // Start a newly delivered long card at its title. A later refresh keeps the reader's position.
                 const id = visible.at(-1)?.id;
                 const card = !pendingPreview && visibleDynamic.get(id);

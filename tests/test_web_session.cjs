@@ -64,7 +64,9 @@ async function consolePage(cards = []) {
 
 test('private language and file data bypass the browser HTTP cache', async () => {
     const {panels:[ui], requests} = await consolePage();
-    for (const route of ['cognition/language', 'files/organization?offset=0&limit=20']) {
+    for (const route of ['cognition/language', 'cognition/capabilities',
+        'files/organization/hash?version=a', 'files/organization/hash/content?version=a',
+        'files/organization?offset=0&limit=20']) {
         await ui.api(route);
         assert.equal(requests.at(-1).url, '/v2/' + route);
         assert.equal(requests.at(-1).options.cache, 'no-store');

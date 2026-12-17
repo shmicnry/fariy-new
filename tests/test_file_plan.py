@@ -153,7 +153,11 @@ def test_pending_no_implicit_delete_and_private_paths(managed):
     assert doc["pending"] == 1
     assert not any(n in str(doc) for n in ("credentials", "api-token", "secrets", "integrations"))
     file_plan.organize(db, root / "storage/state")
-    assert current.read_text() == "newer" and current.stat() == stamp
+    # The test's own read can advance atime across a second boundary.
+    current_stat = current.stat()
+    assert current.read_text() == "newer"
+    for field in ("st_dev", "st_ino", "st_ctime_ns", "st_mtime_ns", "st_size", "st_mode", "st_nlink", "st_uid", "st_gid"):
+        assert getattr(current_stat, field) == getattr(stamp, field)
     assert current.name in str(doc)
 
 

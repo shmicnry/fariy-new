@@ -191,7 +191,7 @@ function growthOutlook(ui, {outlook, mode}, confirm, reload) {
     if (typeof enabled === 'boolean' && Number.isSafeInteger(revision) && revision >= 0) {
         const label = enabled ? '关闭新闻阅读' : '开启新闻阅读';
         let detail = enabled
-            ? '将清空新闻记录和相关方向，保留本地经历。之后 Fairy 可以根据本地经历形成新的方向。'
+            ? '关闭后会取消每日简报订阅，移除已保存的简报城市，并清空新闻记录和相关方向。重新开启阅读不会自动恢复订阅和城市。Fairy 会保留本地经历，仍可据此形成新的方向。'
             : 'Fairy 会读取公开新闻索引，尝试摘取少量正文，不会将私人对话或本地经历发给新闻来源。报道未经独立核实。';
         if (paused) detail += '当前已停止学习，恢复学习后才会按偏好阅读。';
         head.append(confirm(label, '确认' + label, detail, 'outlook', {news_enabled: !enabled, revision},

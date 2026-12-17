@@ -70,7 +70,7 @@ def _roots(state_dir=None):
              "workspace": data / "workspace", "transfers": data / "transfers",
              "tools": state / "resource-tools"}
     if home.bound:
-        roots.update({key: data / key for key in ("models", "identity", "backups")})
+        roots.update({key: data / key for key in ("models", "identity")})
     if home.v12:
         roots.update({key: data / key for key in (*storage_layout.VIEWS.values(), "memory", "resources")})
     else:
@@ -78,6 +78,8 @@ def _roots(state_dir=None):
         roots["growth"] = home.root / "evolution"
         for folder, key in storage_layout.MEDIA.items():
             roots[key] = home.root / folder
+    if home.bound:
+        roots["backups"] = data / "backups"
     return roots
 
 
@@ -92,6 +94,29 @@ def _regular(info):
 def _receipt(s, area, path):
     return s.scalar(RECORDS.where(text("payload::jsonb->>'area'=:area AND payload::jsonb->>'path'=:path")
                                   .bindparams(area=area, path=path)))
+
+
+def _upload_key(rid, data):
+    proof = [rid, data.get("version"), data.get("sha256")]
+    return hashlib.sha256(json.dumps(proof).encode()).hexdigest()
+
+
+def audio_receipt(s, media_ref):
+    """Bind the owner's transcript to a verified upload, not just its display name."""
+    path = Path(media_ref)
+    if path.is_absolute() or not path.parts or not all(_valid(name) for name in path.parts):
+        return
+    row = _receipt(s, "files", media_ref)
+    if row and row.status == "active":
+        data = json.loads(row.payload)
+        if data["origin"] == "upload" and data.get("sha256"):
+            try:
+                with walk(_roots()["files"], path.parts[:-1]) as directory:
+                    info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                if _regular(info) and _version(info) == data["version"]:
+                    return _upload_key(row.id, data)
+            except (ValueError, OSError):
+                pass
 
 
 def produced(db, s, path, *, origin, task_id, source_id=None, digest=None, expected=None):
@@ -215,7 +240,7 @@ def _verified(root, relative, info, sha256):
             return sha256 == actual and _version(os.fstat(f.fileno())) == _version(info)
 
 
-def _links(service, s):
+def _links(service, s, *, relative=None, tracing=False):
     from .cognition_snapshot import cognition_snapshot
 
     refs = defaultdict(list)
@@ -223,24 +248,29 @@ def _links(service, s):
     mind = defaultdict(dict)
     for kind in ("memory", "goal", "course"):
         for record in groups[kind]:
+            excerpt = (record.get("text") or record.get("title") or record.get("topic") or "") if tracing else ""
             for evidence in record["evidence_ids"]:
-                mind[evidence][record["id"]] = kind
+                mind[evidence][record["id"]] = (kind, excerpt[:512])
     rows = s.execute(text("""
-        SELECT m.media_ref, m.role, t.id, t.payload::jsonb#>>'{model_route,attachment_sha256}' AS digest,
+        SELECT m.media_ref, m.role, m.msg_id, m.session_id, t.id,
+               CASE WHEN :tracing THEN left(coalesce(nullif(m.asr_text,''),m.content),1024) END AS excerpt,
+               t.payload::jsonb->>'audio_upload' AS audio_upload,
+               t.payload::jsonb#>>'{model_route,attachment_sha256}' AS digest,
                e.id evidence, e.payload::jsonb - 'text' AS policy, e.status
         FROM chat_messages m JOIN records t ON t.id=m.turn_id
         JOIN records e ON e.id=t.payload::jsonb->>'evidence_id' AND e.kind='evidence'
         LEFT JOIN records topic ON topic.id=m.session_id
         WHERE m.media_ref IS NOT NULL AND t.scope='owner' AND e.scope='owner'
+          AND (CAST(:relative AS text) IS NULL OR m.media_ref=:relative)
           AND e.status='active' AND t.status NOT IN ('deleted','invalidated')
           AND NOT (e.payload::jsonb ? 'attachment_file_removed')
           AND NOT (t.payload::jsonb ? 'retried_by')
           AND coalesce(t.payload::jsonb->>'owner_chat','true') = 'true'
           AND ((m.session_id='legacy' AND topic.id IS NULL) OR
                (topic.kind='chat_session' AND topic.scope='owner' AND topic.status='active'))
-    """))
+    """), {"tracing": tracing, "relative": relative})
     for r in rows:
-        if r.evidence in suppressed or r.id in suppressed:
+        if r.evidence in suppressed or r.id in suppressed or r.session_id in suppressed:
             continue
         evidence = Record(kind="evidence", status=r.status, payload=json.dumps(r.policy))
         if service.source_eligible(evidence):
@@ -313,7 +343,7 @@ def _classify(area, path, info, receipt, tasks, linked, stale):
     if linked:
         for row, edges in linked:
             refs.update([row.id, *edges])
-        memory = {kind for _, edges in linked for kind in edges.values()}
+        memory = any(edges for _, edges in linked)
         source = "语音回复" if linked[0][0].role == "assistant" else "对话附件"
         zone, purpose, stage, reason = "senses", "对话记录", "使用中", "对话仍引用原文件"
         if memory:
@@ -334,12 +364,42 @@ def _media_ratings(s):
     return {k: v for k, v in ratings.items() if k not in excluded}
 
 
-def _scan(service, state_dir):
+def _inventory_rows(roots, failures):
+    visited = 0
+    for area, root in roots.items():
+        for path, info in _inventory(root, (), failures):
+            visited += 1
+            if visited > 25000:
+                failures.add(root)
+                return
+            key = hashlib.sha256(f"{area}/{path}".encode()).hexdigest()
+            yield key, area, path, info
+
+
+def _scan(service, state_dir, *, lookup=None):
+    from . import file_detail
+
     home = FairyHome(state_dir)
     roots = _roots(state_dir)
+    failures = set()
+    inventory = _inventory_rows(roots, failures)
+    area, relative = None, None
+    query = RECORDS.where(Record.status == "active")
+    if lookup is not None:
+        # Locate by server-generated id before querying any private provenance.
+        try:
+            hit = next((r for r in inventory if r[0] == lookup.key), None)
+        finally:
+            inventory.close()
+        if hit is None:
+            return [], bool(failures)
+        inventory = [hit]
+        area, relative = hit[1], str(hit[2])
+        query = query.where(text("payload::jsonb->>'area'=:area AND payload::jsonb->>'path'=:path")
+                            .bindparams(area=area, path=relative))
     with service.db.sessions() as s:
         s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-        receipts = {(d["area"], d["path"]): d for row in s.scalars(RECORDS.where(Record.status == "active"))
+        receipts = {(d["area"], d["path"]): dict(d, rid=row.id) for row in s.scalars(query)
                     if (d := json.loads(row.payload)).get("origin") in SOURCES}
         ids = {d["task_id"] for d in receipts.values() if d.get("task_id")}
         tasks = {r.id: r for r in s.execute(select(Record.id, Record.status, Record.kind, Record.created_at).where(
@@ -350,58 +410,80 @@ def _scan(service, state_dir):
                 copy = json.loads(s.get(Record, key).payload)
                 if not all(resource_gate.source_live(s, {"turn_id": copy[k]}) for k in ("source_id", "turn_id")):
                     del tasks[key]
-        links = _links(service, s)
-        ratings = _media_ratings(s)
-    rows, failures = [], set()
-    for area, root in roots.items():
-        for path, info in _inventory(root, (), failures):
-            if len(rows) >= 25000:
-                return rows, True
-            relative = str(path)
-            receipt = receipts.get((area, relative), {})
-            stale = False
-            try:
-                if receipt and receipt.get("version") != _version(info):
-                    stale = not _verified(root, path, info, receipt.get("sha256"))
-                matches = []
-                if area == "files":
-                    for row, edges in links.get(relative, []):
-                        if row.role == "assistant":
-                            if receipt.get("origin") != "voice" or receipt.get("task_id") != row.id:
-                                continue
-                        elif row.digest:
-                            if row.digest != receipt.get("sha256") and not _verified(root, path, info, row.digest):
-                                continue
-                        else:
+        links = (_links(service, s, relative=relative, tracing=lookup is not None and lookup.trace)
+                 if area in (None, "files") else {})
+        library = area in (None, "resources") or area in storage_layout.MEDIA.values()
+        ratings = _media_ratings(s) if library else {}
+        access = file_detail.library_access(s) if library else None
+        transfers = {r.id: r.filename for r in s.execute(text("""
+            SELECT id, payload::jsonb->>'filename' AS filename FROM records
+            WHERE kind='file_transfer' AND scope='owner' AND status='active' AND id=ANY(CAST(:ids AS text[]))
+        """), {"ids": list(ids)})} if ids else {}
+    rows = []
+    for key, area, path, info in inventory:
+        relative = str(path)
+        root = roots[area]
+        receipt = receipts.get((area, relative), {})
+        stale = False
+        try:
+            if receipt and receipt.get("version") != _version(info):
+                old = receipt.get("version")
+                # Different byte counts cannot represent the same published edition.
+                stale = (not isinstance(old, list) or len(old) != 5 or old[-1] != info.st_size
+                         or not _verified(root, path, info, receipt.get("sha256")))
+            matches = []
+            if area == "files" and not stale:
+                for row, edges in links.get(relative, []):
+                    if row.role == "assistant":
+                        if receipt.get("origin") != "voice" or receipt.get("task_id") != row.id:
                             continue
-                        matches.append((row, edges))
-                    stale |= bool(links.get(relative) and not matches)
-            except OSError:
-                failures.add(root)
-                continue
-            plan = _classify(area, path, info, receipt, tasks, matches, stale)
-            # Media preference keys are stable across v1 -> v12 and only apply to the life shelf.
-            if ratings and (area == "resources" and len(path.parts) >= 3 and path.parts[1] == "life"
-                            and path.parts[0] in storage_layout.MEDIA.values()
-                            or area in storage_layout.MEDIA.values() and path.parts[0] not in ("研究空间", "工作空间")):
-                score = ratings.get(home.source_key(root / path))
-                if score:
-                    plan.update(stage="优先使用" if score > 0 else "仅手动选择",
-                                reason="沿用你对这个位置设置的资料偏好", references=1)
-            key = hashlib.sha256(f"{area}/{relative}".encode()).hexdigest()
-            stamp = datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()
-            rows.append(dict(id=key, area=area, path=relative, name=path.name, size=info.st_size,
-                             updated_at=stamp, **plan))
+                    elif row.audio_upload:
+                        if (receipt.get("origin") != "upload"
+                                or _upload_key(receipt["rid"], receipt) != row.audio_upload):
+                            continue
+                    elif row.digest:
+                        if row.digest != receipt.get("sha256") and not _verified(root, path, info, row.digest):
+                            continue
+                    else:
+                        continue
+                    matches.append((row, edges))
+                stale |= bool(links.get(relative) and not matches)
+        except OSError:
+            failures.add(root)
+            continue
+        plan = _classify(area, path, info, receipt, tasks, matches, stale)
+        # Media preference keys are stable across v1 -> v12 and only apply to the life shelf.
+        if ratings and (area == "resources" and len(path.parts) >= 3 and path.parts[1] == "life"
+                        and path.parts[0] in storage_layout.MEDIA.values()
+                        or area in storage_layout.MEDIA.values() and path.parts[0] not in ("研究空间", "工作空间")):
+            score = ratings.get(home.source_key(root / path))
+            if score:
+                plan.update(stage="优先使用" if score > 0 else "仅手动选择",
+                            reason="沿用你对这个位置设置的资料偏好", references=1)
+        stamp = datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()
+        item = dict(id=key, area=area, path=relative, name=path.name, size=info.st_size,
+                    updated_at=stamp, **plan)
+        task = tasks.get(receipt.get("task_id"))
+        file_detail.describe(item, home, root, path, info, access, transfers.get(receipt.get("task_id")),
+                             task, matches, lookup)
+        rows.append(item)
     return rows, bool(failures)
 
 
-def catalog(service, *, zone=None, offset=0, limit=50, state_dir=None):
+def catalog(service, *, zone=None, view="all", offset=0, limit=50, state_dir=None):
+    if view not in ("all", "recent", "pending"):
+        from .service import fail
+        fail(422, "unknown_file_view")
     rows, partial = _scan(service, state_dir)
     counts = Counter(r["zone"] for r in rows)
     pending = sum(r["stage"] == "待确认" for r in rows)
     selected = [r for r in rows if not zone or r["zone"] == zone]
+    if view == "recent":
+        selected = [r for r in selected if r["zone"] not in ("backup", "tools", "system")]
+    elif view == "pending":
+        selected = [r for r in selected if r["stage"] == "待确认"]
     selected.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
-    return dict(zones=[dict(key=k, title=v, count=counts[k]) for k, v in ZONES.items()],
+    return dict(view=view, zones=[dict(key=k, title=v, count=counts[k]) for k, v in ZONES.items()],
                 total=len(selected), items=selected[offset:offset+limit], pending=pending, partial=partial)
 
 

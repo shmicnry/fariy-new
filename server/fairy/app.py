@@ -537,7 +537,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             "retrieval_mode": "ollama_semantic_rerank_with_local_character_fallback",
             "semantic_available": True,
         }
-    def chat_actions(owner):
+    def chat_actions(owner, *, verify=False):
         speech = voice.status()
         calling = bool(speech.get("local_asr") and speech.get("local_tts"))
         actions = chat_capabilities.available_actions(
@@ -549,7 +549,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         if not owner:
             return actions
         ready = worker_summary(app.state.worker_state_dir)["status"] == "running"
-        return service.read_tools.describe(capability_center.snapshot(db, actions, worker_ready=ready), active=not db.standby)
+        snapshot = capability_center.snapshot(db, actions, worker_ready=ready)
+        if verify and not db.standby:
+            capability_center.check_desktop(snapshot, mac_bridge.status)
+        snapshot.checks["speech"] = [
+            label + ("就绪" if speech.get(key) else "未就绪")
+            for key, label in (("local_asr", "语音识别"), ("local_tts", "语音合成"))
+        ]
+        return service.read_tools.describe(snapshot, active=not db.standby)
 
     async def run_turn(text, key, routing="auto", preview=None, *, owner_chat=False, timezone_name=None, device_location=None, camera_image=None, perception_channel=None, call_followup_id=None, language_hint=None, **metadata):
         location_body = device_location.model_dump(mode="json", exclude_none=True) if device_location else None
@@ -635,7 +642,10 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                         and awareness.is_challenge(text)):
                     if checked := await service.read_tools.review(service, r):
                         return checked
-                reviewed = awareness.followup(service, r, question or text, device_location, lambda: chat_actions(True))
+                reviewed = await asyncio.to_thread(
+                    awareness.followup, service, r, question or text, device_location,
+                    lambda: chat_actions(True, verify=True),
+                )
             except HTTPException:
                 raise
             except Exception as exc:
@@ -761,7 +771,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                                            metadata={"provider": "capabilities", "cloud_used": False,
                                                      "contact_status": True})
             if feature and owner_chat:
-                actions = chat_actions(owner_chat)
+                actions = await asyncio.to_thread(chat_actions, owner_chat, verify=feature == "desktop")
                 if feature in ("singing", "singing_study"):
                     reply = chat_capabilities.singing_answer(
                         "voice" in actions, study="learning" in actions, learning_question=feature == "singing_study",
@@ -771,7 +781,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return service.finish_turn(r["id"], text=reply,
                                            metadata={"provider": "capabilities"})
             if conversational and chat_capabilities.asking_for_overview(text):
-                actions = chat_actions(owner_chat)
+                actions = await asyncio.to_thread(chat_actions, owner_chat, verify=True)
                 reply = "你可以这样用我：\n\n" + "\n\n".join(actions.values())
                 return service.finish_turn(r["id"], text=reply, metadata={"provider": "capabilities",
                                                                          "contact_status": owner_chat})
@@ -1108,7 +1118,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 embodiment.require_active(s)
 
     api = FastAPI(dependencies=[Depends(auth), Depends(host_check)])
-    from . import language_profile, method_memory
+    from . import capability_review, language_profile, method_memory
+    capability_review.register(api, service, file_owner, key, lambda: chat_actions(True, verify=True), state_dir)
     method_memory.register(api, db, file_owner)
     language_profile.register(api, db, file_owner)
     embodiment.register(api, file_owner, service)
@@ -1960,7 +1971,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     default_files = storage_layout.area(home_root, "files") if home_root else state_dir / "files"
     file_root = Path(os.environ.get("FAIRY_FILES_ROOT") or default_files)
-    from . import file_plan, host_readings
+    from . import file_detail, file_plan, host_readings
     host_readings.register(service.read_tools, file_root)
 
     @contextmanager
@@ -2014,13 +2025,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     api.include_router(life_routes(home, file_owner))
     api.include_router(continuity_routes(home, file_owner, app.state.worker_state_dir))
     @api.get("/files/organization", dependencies=[Depends(file_owner)])
-    def organization(response: Response, zone: str | None = None, offset: int = Query(0, ge=0),
+    def organization(response: Response, zone: str | None = None, view: str = "all", offset: int = Query(0, ge=0),
                      limit: int = Query(50, ge=1, le=200)):
         response.headers["Cache-Control"] = "private, no-store"
         if zone is not None and zone not in file_plan.ZONES:
             fail(422, "unknown_file_zone")
-        return file_plan.catalog(service, zone=zone, offset=offset, limit=limit, state_dir=state_dir)
+        return file_plan.catalog(service, zone=zone, view=view, offset=offset, limit=limit, state_dir=state_dir)
 
+    file_detail.register(api, service, file_owner, state_dir)
     register_mobile_files(api, file_root, file_owner, audit_file_delete, db=db)
     resource_tools.register(app, api, db, file_owner, busy=lambda: bool(duplex.sessions))
 

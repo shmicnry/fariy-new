@@ -587,6 +587,11 @@ class Service:
                 from . import desktop_chat, desktop_control
 
                 metadata["cognition"] = initial_decision(ev.id, perception_channel or media_type, text)
+                if media_type == "audio" and media_ref and not call_only:
+                    from .file_plan import audio_receipt
+                    proof = prior.get("audio_upload") if original else audio_receipt(s, media_ref)
+                    if proof:
+                        metadata["audio_upload"] = proof
                 if (perception_channel is None and not call_only
                         and (media_type == "audio" or media_type == "text" and not media_ref)
                         and desktop_chat.parse(text)):
