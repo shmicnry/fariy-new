@@ -12,3 +12,24 @@ test('software evidence distinguishes transfer, recovery and stale claims', asyn
     assert.match(softwareLines({...record, level:'recheck',origin:'repair'}).join(' '), /需重新核实.*修复/);
     assert.match(softwareLines({...record, level:'verified',evidence:3}).join(' '), /已验证.*3/);
 });
+
+test('idle study shows eligibility, evidence and no private fields', async () => {
+    const {studyLines} = await import('../apps/web/home.js');
+    const output = studyLines({ready:2, verified:1, used:1, limit:2, reason:'等待空闲', plans:[
+        {application:'Sample', goal:'搜索', reason:'换样本复验', subject:'私人内容'}
+    ], recent:[{application:'Studio',goal:'进入栏目',result:'已核实',title:'私人内容'}]}).join(' ');
+    assert.match(output,/等待空闲/);
+    assert.match(output,/Sample.*换样本复验/);
+    assert.match(output,/Studio.*已核实/);
+    assert.doesNotMatch(output,/私人内容/);
+});
+
+test('application inventory filters names, separates occupied and unknown profiles, omits paths', async () => {
+    const {studyApps} = await import('../apps/web/home.js');
+    const inventory = [{application:'Demo',state:'unavailable',detail:'未核实',path:'私人目录'},
+        {application:'Studio',state:'busy',detail:'使用中'},
+        {application:'Test',state:'ready',detail:'可练习'}];
+    assert.deepEqual(studyApps(inventory, ''), ['Test · 可练习','Studio · 使用中','Demo · 未核实']);
+    assert.deepEqual(studyApps(inventory, ' deMO '), ['Demo · 未核实']);
+    assert.deepEqual(studyApps(undefined, ''), []);
+});

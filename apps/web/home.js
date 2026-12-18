@@ -77,17 +77,37 @@ export function resourceLines(data) {
     ];
 }
 
-const origin = {explore:'自主探索', reuse:'复用', transfer:'迁移', repair:'自主修复',
+const origin = {rehearsal:'练习迁移', explore:'自主探索', reuse:'复用', transfer:'迁移', repair:'自主修复',
     revalidate:'版本复核', correct:'已纠正', failed:'验证未通过'};
 const levels = {candidate:'待复验',verified:'已验证',recheck:'需重新核实'};
 
 export function softwareLines(item) {
     return [
-        item.application + ' · ' + item.goal,
+        item.application + ' · ' + item.goal + (item.training ? ' · 隔离练习' : ''),
         (levels[item.level] || levels.recheck) + ' · ' + (origin[item.origin] || '待复核') + ' · ' + item.evidence + ' 次证据',
         item.proof, item.steps.join(' → '),
         '上次观察 ' + item.observations + ' 次，操作 ' + item.attempts + ' 步，复用 ' + item.reused + ' 步，修复 ' + item.repairs + ' 步'
     ].filter(Boolean);
+}
+
+export function studyApps(inventory = [], query = '') {
+    const rank = {ready:0, busy:1, blocked:2};
+    const filter = query.trim().toLowerCase();
+    return inventory.filter(item => item.application.toLowerCase().includes(filter))
+        .sort((a, b) => (rank[a.state] ?? 3) - (rank[b.state] ?? 3))
+        .map(item => item.application + ' · ' + item.detail);
+}
+
+export function studyLines(study) {
+    const summary = '可隔离练习 ' + study.ready + ' 个应用 · 已验证 ' + study.verified + ' 项操作';
+    const plans = study.plans.map(p => p.application + ' · ' + p.goal + '｜' + p.reason);
+    const recent = study.recent.map(r => {
+        const date = new Date(r.at);
+        const time = Number.isFinite(+date) ?
+            date.toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) + ' · ' : '';
+        return time + r.application + ' · ' + r.goal + '｜' + r.result + (r.explanation ? ' · ' + r.explanation : '');
+    });
+    return [study.reason, summary, ...plans, ...recent];
 }
 
 function softwarePanel({section, note, select, input, bar, ui}) {
@@ -107,6 +127,52 @@ function softwarePanel({section, note, select, input, bar, ui}) {
             const data = await api('home/software');
             output.replaceChildren();
             message.textContent = result || '';
+            if (data.study) {
+                const study = data.study;
+                const box = el('article', undefined, 'software-method study-progress');
+                const progress = el('progress');
+                progress.max = Math.max(1, study.limit);
+                progress.value = study.used;
+                progress.setAttribute('aria-label', '今日空闲练习次数');
+                const [reason, summary, ...lines] = studyLines(study);
+                const toggle = button(study.enabled ? '暂停空闲学习' : '恢复空闲学习', () => run(async () => {
+                    const changed = await api('home/software/study', 'PUT', {
+                        revision:study.revision, enabled:!study.enabled
+                    });
+                    if (changed.enabled !== !study.enabled || changed.revision !== study.revision + 1)
+                        throw new Error('study_state_changed');
+                    return changed.enabled ? '已恢复，将在空闲时核对条件。' : '已暂停，不影响手动练习。';
+                }), 'secondary');
+                box.append(bar(el('strong', '技能成长'), toggle),
+                    note('今日练习 ' + study.used + ' / ' + study.limit + ' · ' + summary), progress, note(reason));
+                const addList = (title, items) => {
+                    if (!items.length) return;
+                    const details = el('details');
+                    details.append(el('summary', title + ' · ' + items.length));
+                    for (const line of items) details.append(note(line));
+                    box.append(details);
+                };
+                addList('下一步计划', lines.slice(0, study.plans.length));
+                addList('最近练习', lines.slice(study.plans.length));
+                if (study.inventory?.length) {
+                    const apps = el('details'), list = el('div', undefined, 'study-apps');
+                    const search = el('input');
+                    search.type = 'search';
+                    search.placeholder = '搜索应用名称';
+                    search.setAttribute('aria-label', search.placeholder);
+                    const render = () => {
+                        const items = studyApps(study.inventory, search.value);
+                        list.replaceChildren(...(items.length ? items : ['没有匹配的应用']).map(line => note(line)));
+                        list.scrollTop = 0;
+                    };
+                    search.addEventListener('input', render);
+                    apps.addEventListener('toggle', () => { if (apps.open) render(); });
+                    apps.append(el('summary', '应用练习条件 · ' + study.inventory.length), search, list);
+                    box.append(apps);
+                }
+                box.append(note('只用临时资料练习，换样本复验后才标为已验证。'));
+                output.append(box);
+            }
             if (data.desktop?.running || data.desktop?.paused || !data.latest) {
                 if (data.desktop) output.append(note(data.desktop.summary));
             } else output.append(note('上次练习 · ' + data.latest));

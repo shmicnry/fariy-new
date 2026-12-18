@@ -678,6 +678,7 @@ class HomeService(Service):
                 if not host_active(s) or task_busy(s, current):
                     return None
             prefs = check_enabled(s)
+            lesson = (practice or {}).get("lesson")
             if guard is not None:
                 task = guard(s)
                 if practice and (not isinstance(task, Record) or view(task).get("practice") != practice
@@ -741,7 +742,12 @@ class HomeService(Service):
                     decision["resource_plan"] = resource_plan.observation(
                         s, prefs, request.activity, request.activity, [])
             else:
-                reason = "主人本次指定"
+                if lesson:
+                    from .skill_growth import PHASES
+                    reason = PHASES[lesson["phase"]]
+                    decision.update(desktop_lesson=lesson["phase"], resource_plan=lesson["plan"])
+                else:
+                    reason = "主人本次指定"
             if (
                 request.activity not in prefs.activities
                 or request.requires_desktop()
@@ -760,13 +766,13 @@ class HomeService(Service):
                 dict(
                     activity=request.activity,
                     action=request.action,
-                    autonomous=auto,
+                    autonomous=auto or bool(lesson),
                     reason=reason,
                     **decision,
                 ),
                 "running",
             )
-            row.created_at = current.isoformat()
+            row.created_at = lesson["plan"]["observed_at"] if lesson else current.isoformat()
             rid = row.id
             if key:
                 self.remember_result(s, key, body, {"id": rid})
@@ -839,6 +845,9 @@ class HomeService(Service):
                     with self.db.sessions() as s:
                         directed = has_direction(s, "life")
                     if not directed:
+                        from . import skill_growth
+                        result = skill_growth.tick(self, current)
+                    if not directed and result is None:
                         from . import outlook
 
                         result = outlook.read_due(self.db, current) or explore_next(self, current=current)

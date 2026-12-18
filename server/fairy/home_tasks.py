@@ -315,6 +315,9 @@ def ensure_running(s, task):
     if _policy(s, current) != current["policy_revision"]:
         fail(409, "home_preferences_changed")
     home_consent.require_current(s, current)
+    if current.get("practice", {}).get("lesson"):
+        from .skill_growth import require_current
+        require_current(s, current)
     if not current.get("routine_apps") and (expected := current.get("installed_target")):
         from .mac_bridge import launch_identity
         if launch_identity(current["application"]) != expected:
@@ -396,7 +399,7 @@ def stop_tasks(db, s):
 
 def _recheck(db, s, row, op, *, require_same_policy=False):
     task = view(row)
-    if task.get("desktop_steps") and task["attempts"]:
+    if task.get("practice", {}).get("lesson") or task.get("desktop_steps") and task["attempts"]:
         fail(409, "task_transition_denied")
     policy = _policy(s, task)
     if require_same_policy and policy != task["policy_revision"]:
@@ -419,6 +422,8 @@ def requeue(db, s, row):
     ):
         fail(409, "task_transition_denied")
     task = view(row)
+    if task.get("practice", {}).get("lesson"):
+        fail(409, "task_transition_denied")
     if (task.get("routine_apps") and task.get("grant_id") and task.get("practice")
             and task["code"] in {"login_required", "verification_required", "registration_required",
                                  "accessibility_permission_required", "screen_recording_permission_required"}):
@@ -509,7 +514,7 @@ def _invalid(db, s, row, exc):
     return _transition(db, s, row, "blocked", "blocked", code=_code(exc.detail))
 
 
-def tick(home, current=None):
+def tick(home, current=None, *, idle_lesson=False):
     """Claim a single due step, release the writer lock during work, then fence its receipt."""
     clock = (current or datetime.now(UTC)).astimezone(UTC)
     db = home.db
@@ -534,6 +539,9 @@ def tick(home, current=None):
             )
             .limit(1)
         )
+        if idle_lesson and not row:
+            from .skill_growth import offer
+            row = offer(home, s, clock)
         if not row:
             return None
         task = view(row)

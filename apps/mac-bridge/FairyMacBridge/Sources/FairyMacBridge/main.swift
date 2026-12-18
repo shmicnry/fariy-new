@@ -31,6 +31,7 @@ func main() async throws {
             "desktop_vision": true,
             "desktop_prepare": true,
             "desktop_practice": true,
+            "practice_pid": true,
             "home_window_ocr": true,
             "read_only": false,
             "input_injection": true,

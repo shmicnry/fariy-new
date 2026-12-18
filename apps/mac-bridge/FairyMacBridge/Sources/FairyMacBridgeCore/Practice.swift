@@ -73,7 +73,12 @@ struct PracticeNode: Codable, Equatable {
     }
 }
 
+func practiceProcessMatches(expected: pid_t?, actual: pid_t) -> Bool {
+    actual > 0 && (expected == nil || expected == actual)
+}
+
 private struct PracticeRequest: Decodable {
+    let expectedPID: pid_t?
     let bundle, path, action: String
     let window, query: String?
     let target: PracticeNode?
@@ -130,6 +135,7 @@ public func practice(_ data: Data) throws -> [String:Any] {
           let app = NSWorkspace.shared.frontmostApplication, app.isActive, app.bundleIdentifier == op.bundle,
           app.bundleURL?.resolvingSymlinksInPath().path == op.path else { throw mismatch }
     let pid = app.processIdentifier
+    guard practiceProcessMatches(expected:op.expectedPID, actual:pid) else { throw mismatch }
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.35)
     let win = try focusedElement(root, kAXFocusedWindowAttribute)

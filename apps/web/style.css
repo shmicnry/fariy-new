@@ -2151,3 +2151,12 @@ blockquote p:last-child,
     border-radius: 12px;
     font-size: 12px;
 }
+
+.study-progress { background: var(--surface-muted); }
+.study-progress .button-row { justify-content: space-between; }
+.study-progress progress { display: block; width: 100%; height: 8px; accent-color: var(--accent); }
+.study-progress details { border-top: 1px solid var(--line); padding: 10px 0; }
+.study-progress summary { color: var(--accent); cursor: pointer; font-weight: 600; }
+.study-progress p { text-align: start; text-wrap: pretty; font-size: 13px; }
+.study-progress input[type="search"] { width: 100%; margin-block: 10px 4px; }
+.study-apps { max-height: 17rem; overflow-y: auto; overflow-wrap: anywhere; }

@@ -167,10 +167,7 @@ def run_bridge(
         capture_output=True, text=True, timeout=timeout, check=False, env={"PATH": os.defpath}
     )
     path = executable.resolve()
-    if path.parts[-4:] not in (
-        ("FairyMacBridge.app", "Contents", "MacOS", "FairyMacBridge"),
-        ("Fairy Desktop.app", "Contents", "MacOS", "FairyMacBridge"),
-    ):
+    if path.parts[-3:] != ("Contents", "MacOS", "FairyMacBridge") or path.parents[2].suffix != ".app":
         return subprocess.run(command, input=payload, **options)
 
     # Each action gets its own process and private streams. Never send user input

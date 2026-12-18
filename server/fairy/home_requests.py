@@ -91,6 +91,10 @@ def propose_task(db, s, row):
 
 def blocked_task(db, s, row):
     task = view(row)
+    if task.get("practice", {}).get("lesson"):
+        from .skill_growth import GATES
+        if task["code"] not in GATES:
+            return
     if task.get("routine_apps") and task["code"] in {
         "skill_unverified", "skill_ambiguous", "desktop_interrupted", "stale_control", "focus_mismatch"
     }:
@@ -221,6 +225,8 @@ def _context(s, row):
         data.update(operation=original["kind"], application=original.get("application", ""))
         if original.get("routine_apps") and original.get("grant_id"):
             data["routine_apps"] = True
+            if original.get("practice", {}).get("lesson"):
+                data["lesson"] = True
     return data
 
 
@@ -229,7 +235,7 @@ def _action(choice, label, confirm=False):
 
 
 def _account_gate(data):
-    return data.get("routine_apps") and data["code"] in (
+    return not data.get("lesson") and data.get("routine_apps") and data["code"] in (
         "login_required", "verification_required", "registration_required"
     )
 
@@ -311,6 +317,9 @@ def card(s, row, current, prefs):
         title = f"{data['application']} · {_TITLES[category]}"
         if _account_gate(data):
             detail = "请在应用的官方界面处理。不要在聊天里发送密码或验证码。完成后可继续原任务，授权已撤销时不会继续。"
+    if data.get("lesson"):
+        checkable = False
+        detail = "空闲练习已停止。无需提供私人账号、密码或付款，不会自动重试本次操作。"
     actions = _actions(s, row, state, data, persistent, checkable)
     if data.get("expires_at") and datetime.fromisoformat(data["expires_at"]) <= current + LATER:
         actions = [a for a in actions if a["choice"] != "snooze"]

@@ -69,7 +69,7 @@ def choices(s):
     ]
 
 
-def enqueue(db, s, request, *, topic=None, typed=True):
+def enqueue(db, s, request, *, topic=None, typed=True, lesson=None):
     prefs = home.check_enabled(s)
     if not prefs.desktop_enabled or "desktop" not in prefs.activities:
         fail(409, "home_activity_denied")
@@ -81,6 +81,8 @@ def enqueue(db, s, request, *, topic=None, typed=True):
         kind="activity", activity="desktop", action="observe", application=request.application
     )
     spec = dict(goal=request.goal, subject=request.subject, identity=identity)
+    if lesson:
+        spec["lesson"] = lesson
     return home_tasks._create(db, s, body, allow_grant=typed, desktop_topic=topic, practice=spec)
 
 
@@ -195,7 +197,7 @@ def learning(s, prefs):
     )
 
 
-def supported(s, skill, stamp):
+def supported(s, skill, stamp, *, lookup=None):
     """A withdrawn observation or expired parent is not a current world fact."""
     if (
         not skill["route"]
@@ -220,16 +222,25 @@ def supported(s, skill, stamp):
         if not row or row.kind != KIND or row.status != "active":
             return False
         source = view(row)
-        if source.get("donor") or not supported(s, source, stamp):
+        lookup = lookup or mac_bridge.launch_identity
+        if (source.get("donor") or not supported(s, source, stamp, lookup=lookup)
+                or lookup(source["application"]) != source["identity"]):
             return False
     return True
 
 
 def choose_memory(s, spec, stamp):
-    same, donors = [], []
+    same, donors, rehearsal = [], [], None
     for row in s.scalars(home._rows(KIND, "active")):
         skill = view(row)
         if skill["goal"] != spec["goal"]:
+            continue
+        if bool(skill.get("training")) != bool(spec.get("lesson")):
+            # A rehearsal may guide an expressly requested attempt, never select
+            # the app, authorize the task, or count toward real-world evidence.
+            if (skill.get("training") and skill["identity"] == spec["identity"]
+                    and not skill.get("donor") and skill["evidence"] >= 2 and supported(s, skill, stamp)):
+                rehearsal = skill
             continue
         local = skill["bundle"] == spec["identity"][0]
         if not supported(s, skill, stamp):
@@ -244,24 +255,29 @@ def choose_memory(s, spec, stamp):
             and mac_bridge.launch_identity(skill["application"]) == skill["identity"]
         ):
             donors.append(skill)
-    return next(iter(same), None) or max(donors, key=lambda v: v["updated"], default=None)
+    return next(iter(same), None) or max(donors, key=lambda v: v["updated"], default=rehearsal)
 
 
-def recommendations(s, prefs):
+def identities(apps):
+    """One read-only snapshot per planning pass. Never share it with execution."""
+    return {a["name"]: mac_bridge.bundle_identity(a) for a in apps}
+
+
+def recommendations(s, prefs, snapshot=None):
     """The resource planner may propose an app. Only the consent queue can authorize execution."""
     if not prefs.desktop_enabled or "desktop" not in prefs.activities or not learning(s, prefs):
         return {}
     stamp = resource_plan.context(s, prefs)
-    available = {a["name"] for a in choices(s)}
+    if snapshot is None:
+        snapshot = identities(choices(s))
     rated = {}
     for row in s.scalars(home._rows(KIND, "active")):
         v = view(row)
         app = v["application"]
         if (
-            v["evidence"] >= 2
-            and app in available
-            and supported(s, v, stamp)
-            and mac_bridge.launch_identity(app) == v["identity"]
+            not v.get("training") and v["evidence"] >= 2
+            and snapshot.get(app) == v["identity"]
+            and supported(s, v, stamp, lookup=snapshot.get)
         ):
             score = (v["evidence"], -v["attempts"], v["updated"], app)
             rated[v["goal"]] = max(score, rated.get(v["goal"], ()))
@@ -353,7 +369,7 @@ def perform(service, rid, prefs, guard, name, spec):
         stamp = resource_plan.context(s, prefs)
         learn = learning(s, prefs)
         saved = choose_memory(s, spec, stamp) if learn else None
-        rank = ranker(s, prefs, spec["goal"])
+        rank = None if spec.get("lesson") else ranker(s, prefs, spec["goal"])
         epoch = desktop_control.require_available(s)
     origin = "explore"
     if saved:
@@ -362,6 +378,8 @@ def perform(service, rid, prefs, guard, name, spec):
             if saved["bundle"] != target["bundle_id"]
             else ("revalidate" if saved["identity"] != spec["identity"] else "reuse")
         )
+    if saved and saved.get("training") and not spec.get("lesson"):
+        origin = "rehearsal"
     record = dict(
         goal=spec["goal"],
         identity=spec["identity"],
@@ -370,6 +388,9 @@ def perform(service, rid, prefs, guard, name, spec):
         origin=origin,
         source=[saved["id"], saved["revision"]] if saved else None,
     )
+
+    if spec.get("lesson"):
+        record["training"] = True
 
     def check():
         service._live(rid, prefs.revision, guard)
@@ -381,24 +402,23 @@ def perform(service, rid, prefs, guard, name, spec):
         desktop_control.progress(service.db, rid, "replanning" if mode == "adapt" else "acting", issued=True)
 
     check()
-    surface = native_surface(service, target, spec, check, epoch)
+    from contextlib import nullcontext
+    from . import practice_lab
+    manager = (practice_lab.workspace(service, target, spec, check, epoch) if spec.get("lesson")
+               else nullcontext(native_surface(service, target, spec, check, epoch)))
     try:
-        result = engine.solve(
-            surface,
-            spec["goal"],
-            spec["subject"],
-            check,
-            saved["route"] if saved else (),
-            rank=rank,
-            progress=progress,
-        )
+        with manager as surface:
+            result = engine.solve(surface, spec["goal"], spec["subject"], check,
+                                  saved["route"] if saved else (), rank=rank, progress=progress)
+            if spec.get("lesson") and not result["route"]:
+                fail(409, "skill_unverified")
     except HTTPException as exc:
         # A login wall, interruption or a failure in a new app says nothing about the source method.
         if origin == "reuse" and exc.detail in ("skill_unverified", "skill_ambiguous", "stale_control"):
             return {"_method": record, "_blocked": exc.detail}
         raise
     check()
-    if origin == "transfer" and not (result["reused"] or result["repairs"]):
+    if origin in ("transfer","rehearsal") and not (result["reused"] or result["repairs"]):
         record.update(origin="explore", source=None)
     if origin == "reuse" and result["repairs"]:
         record["origin"] = "repair"
@@ -417,7 +437,7 @@ def perform(service, rid, prefs, guard, name, spec):
 def remember(db, s, record, receipt):
     """Only called inside the transaction publishing the successful activity."""
     prior = s.get(Record, record["source"][0]) if record["source"] else None
-    transfer = record["origin"] == "transfer"
+    transfer = record["origin"] in ("transfer", "rehearsal")
     prev = view(prior) if prior and not transfer else {}
     consistent = prev.get("identity") == record["identity"] and prev.get("route") == record["route"]
     now = world.clock()
@@ -442,6 +462,7 @@ def remember(db, s, record, receipt):
         )
     }
     data.update(
+        training=bool(record.get("training")),
         bundle=record["identity"][0],
         updated=now.isoformat(),
         receipts=observations + [receipt],
@@ -453,7 +474,8 @@ def remember(db, s, record, receipt):
     )
     for row in s.scalars(home._rows(KIND, "active")):
         skill = view(row)
-        if (skill["goal"], skill["bundle"]) == (record["goal"], data["bundle"]):
+        if (skill["goal"], skill["bundle"], bool(skill.get("training"))) == (
+                record["goal"], data["bundle"], data["training"]):
             if row == prior:
                 home._change(row, "active", **data)
             else:
@@ -499,6 +521,11 @@ def manage(service, rid, op, revision):
         if row.revision != revision or row.status != "active":
             fail(409, "revision_conflict")
         if op == "forget":
+            if view(row).get("training"):
+                from . import skill_growth
+                config = skill_growth.settings(s)
+                skill_growth.configure(service.db, s, config["revision"], config["enabled"],
+                                        exclude=view(row)["application"] + "/" + view(row)["goal"])
             retire(service.db, s, row)
         elif op == "correct":
             demote(service.db, s, row, "correct")
@@ -511,11 +538,11 @@ def report(service):
     with service.db.sessions() as s:
         enabled = home.host_active(s)
         prefs = home.check_enabled(s) if enabled else None
-        items, apps = [], []
+        items = []
         active = bool(enabled and prefs.desktop_enabled and "desktop" in prefs.activities)
         learn = bool(active and learning(s, prefs))
-        if active:
-            apps = sorted(a["name"] for a in choices(s))
+        apps = choices(s) if active else []
+        snapshot = identities(apps)
         latest = None
         if enabled:
             last = s.scalar(
@@ -532,9 +559,8 @@ def report(service):
                 v = view(row)
                 valid_now = (
                     learn
-                    and v["application"] in apps
-                    and supported(s, v, stamp)
-                    and mac_bridge.launch_identity(v["application"]) == v["identity"]
+                    and snapshot.get(v["application"]) == v["identity"]
+                    and supported(s, v, stamp, lookup=snapshot.get)
                 )
                 level = (
                     "recheck"
@@ -559,6 +585,7 @@ def report(service):
                 items.append(
                     dict(
                         item,
+                        training=bool(v.get("training")),
                         goal=engine.GOALS[v["goal"]],
                         level=level,
                         proof=engine.PROOFS[v["proof"]] if v["evidence"] else "等待重新探索",
@@ -568,12 +595,14 @@ def report(service):
                         ],
                     )
                 )
+        from . import skill_growth
         return dict(
+            study=skill_growth.report(s, prefs, items, apps, snapshot),
             active=active,
             learning=learn,
-            applications=apps,
+            applications=sorted(snapshot),
             skills=sorted(items, key=lambda v: v["updated"], reverse=True),
-            recommended=recommendations(s, prefs) if learn and items else {},
+            recommended=recommendations(s, prefs, snapshot) if learn and items else {},
             latest=latest,
             goals=engine.GOALS,
             desktop=desktop_control.snapshot(s) if enabled else None,

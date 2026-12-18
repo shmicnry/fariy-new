@@ -78,6 +78,11 @@ def _import_revisions(s, space, source_key=None, *, expected=None, url=None):
     return household.revision, policy["revision"], source
 
 
+class StudyControl(Strict):
+    revision: int = Field(ge=0, strict=True)
+    enabled: bool = Field(strict=True)
+
+
 class RoutineApps(home_requests.Revision):
     scope: Literal["installed_low_risk"]
 
@@ -99,6 +104,12 @@ def home_routes(home: HomeService, owner, key):
     @router.get("/software")
     def software():
         return software_skills.report(home)
+
+    @router.put("/software/study")
+    def change_study(body: StudyControl):
+        from . import skill_growth
+        with db.tx() as s:
+            return skill_growth.configure(db, s, body.revision, body.enabled)
 
     @router.put("/software/routine")
     def allow_routine(body: RoutineApps):

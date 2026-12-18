@@ -75,16 +75,17 @@ def installed_apps():
     return [a for a in apps.values() if a]
 
 
+def bundle_identity(app):
+    try:
+        metadata = Path(app["bundle_path"]).stat()
+        return [app["bundle_id"], metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns]
+    except OSError:
+        return None
+
+
 def launch_identity(name):
-    """Pin an explicit single-app launch. A moved/replaced application requires a fresh choice."""
-    for app in installed_apps():
-        if name == app["name"]:
-            try:
-                metadata = Path(app["bundle_path"]).stat()
-                return [app["bundle_id"], metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns]
-            except OSError:
-                return None
-    return None
+    """Always rediscover the app before an action, even when planning had a snapshot."""
+    return next((bundle_identity(app) for app in installed_apps() if app["name"] == name), None)
 
 
 def application_grants(config):
@@ -198,6 +199,7 @@ class MacBridge:
             "desktop_guard": bool(helper and helper.get("desktop_guard") is True),
             "desktop_vision": bool(helper and helper.get("desktop_vision") is True),
             "desktop_prepare": bool(helper and helper.get("desktop_prepare") is True),
+            "practice_pid": bool(helper and helper.get("practice_pid") is True),
             "desktop_practice": bool(helper and helper.get("desktop_practice") is True),
             "home_window_ocr": bool(helper and helper.get("home_window_ocr") is True),
             "wechat_read": native_chat and helper.get("wechat_read") is True,

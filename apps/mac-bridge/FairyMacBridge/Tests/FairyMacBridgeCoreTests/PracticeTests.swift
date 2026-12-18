@@ -2,6 +2,13 @@ import XCTest
 @testable import FairyMacBridgeCore
 
 final class PracticeTests: XCTestCase {
+    func testIsolatedPracticeMustMatchItsProcess() {
+        XCTAssertTrue(practiceProcessMatches(expected:nil, actual:24))
+        XCTAssertTrue(practiceProcessMatches(expected:24, actual:24))
+        XCTAssertFalse(practiceProcessMatches(expected:24, actual:25))
+        XCTAssertFalse(practiceProcessMatches(expected:0, actual:0))
+    }
+
     func testWindowChangeAndAmbiguousElementsInvalidateTheAction() throws {
         let item = PracticeNode(role:"tab", name:"资源库", anchor:"0.3", frame:"5 10 50 30")
         XCTAssertTrue(try item.permits("press", query:"", source:"w", current:"w", live:[item]))
