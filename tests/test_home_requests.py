@@ -25,6 +25,21 @@ def issue(app, client, code="login_required", activity="douyin"):
     return inbox(client)["items"][0]
 
 
+def test_missing_video_offers_only_resource_actions_and_rechecks_revision(owner_app):
+    app, client = owner_app
+    setup(client, activities=["video"])
+    item = issue(app, client, "home_source_unavailable", "video")
+    assert item["category"] == "resource"
+    assert [a["choice"] for a in item["actions"]] == ["check", "snooze", "reject"]
+    assert "视频" in item["message"] and "书房" not in item["detail"]
+    assert respond(client, item, "allow_once").status_code == 409
+    later = respond(client, item, "snooze").raise_for_status().json()
+    assert [a["choice"] for a in later["actions"]] == ["reopen"]
+    assert respond(client, item, "check").status_code == 409
+    current = respond(client, later, "reopen").raise_for_status().json()
+    assert current["id"] == item["id"] and current["status"] == "pending"
+
+
 def test_account_never_collects_credentials(owner_app):
     app, client = owner_app
     setup(client, activities=["douyin"], desktop_enabled=True)
@@ -236,16 +251,49 @@ def test_real_initiative_delivery_is_scoped_and_stops_after_rejection(owner_app,
     assert not initiative.publish_due(db, now + timedelta(hours=1))
     later = respond(client, card, "snooze").raise_for_status().json()
     assert not initiative.feed(db)
+
+    def history_links():
+        timeline = client.get("/v2/conversation/messages").raise_for_status().json()["messages"]
+        history = client.get("/v2/sessions/legacy/messages").raise_for_status().json()
+        for rows in (timeline, history):
+            assert all(not m.get("help_id") for m in rows if m["turn_id"] == turn.id)
+            message, = (m for m in rows if m["turn_id"] == tid and m["role"] == "assistant")
+            assert message.get("help_id") == card["id"]
+            assert "actions" not in message and "model_route" not in message
+
+    history_links()
     assert not initiative.publish_due(db, now + timedelta(minutes=59))
     now += timedelta(hours=1, minutes=1)
     assert inbox(client)["items"][0]["status"] == "pending"
+    history_links()
     assert initiative.publish_due(db, now)
     fresh, = initiative.feed(db)
     assert fresh["turn_id"] != tid and fresh["source_id"] == card["id"]
     assert respond(client, later, "reject").is_success
     assert not client.get("/v2/initiative/messages").json()
+    history_links()
     with db.sessions() as s:
         assert not initiative.deliverable(s, tid, now=now)
+
+
+def test_history_help_only_links_an_owner_request_referenced_by_the_turn(owner_app):
+    app, client = owner_app
+    db = app.state.db
+    with db.tx() as s:
+        for scope, kind, status, referenced in (
+            ("push_private", "home_help", "active", True),
+            ("owner", "home_help", "deleted", True),
+            ("owner", "home_task", "active", True),
+            ("owner", "home_request", "active", False),
+        ):
+            target = db.add(s, scope, kind, {}, status)
+            db.add(s, "owner", "turn", {
+                "text": "", "hidden_roles": ["user"], "reply": "我想看视频",
+                "source_ids": [target.id] if referenced else [],
+                "model_route": {"provider": "initiative", "trigger": "home_help", "source_id": target.id},
+            }, "completed")
+    rows = client.get("/v2/conversation/messages").raise_for_status().json()["messages"]
+    assert len(rows) == 4 and all(m["help_id"] is None for m in rows)
 
 
 def test_local_conversation_can_explain_help_without_applying_it(owner_app):
@@ -272,7 +320,9 @@ def test_isolated_browser_gate_never_reuses_login_info(owner_app, monkeypatch):
     send(client, "你看这个 " + PAGE)
     card, = inbox(client)["items"]
     assert card["category"] == "account" and "隔离" in card["detail"]
-    assert "123" not in str(card) and "check" not in {a["choice"] for a in card["actions"]}
+    # The sample video number can also occur in a random UUID or timestamp.
+    content = {k: v for k, v in card.items() if k not in {"id", "created_at", "expires_at"}}
+    assert "123" not in str(content) and "check" not in {a["choice"] for a in card["actions"]}
     assert not card["options"]
     assert respond(client, card, "select", option="register").status_code == 409
     with app.state.db.sessions() as s:

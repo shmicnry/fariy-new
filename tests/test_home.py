@@ -392,6 +392,7 @@ def test_local_choice_has_no_tools_and_cannot_grant_an_application(owner_app, mo
     client.post(
         "/v2/home/knowledge", json={"title": "私密笔记", "text": "口令不发给模型"}
     ).raise_for_status()
+    app.state.home.storage.save_source("read", "choice.txt", "可选的本地读物".encode())
     requests = []
 
     def decide(url, payload):

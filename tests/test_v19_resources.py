@@ -353,3 +353,19 @@ def test_cancelled_while_copy_is_running_does_not_publish(owner_app, ffmpeg, tmp
     resource_video.SLOT.release()
     assert [item["name"] for item in client.get("/v2/files").json()] == ["original.mp4"]
     assert not client.get("/v2/resources").json()["pending"]
+
+
+@pytest.mark.skipif(not Path("/usr/bin/avconvert").exists(), reason="AVFoundation requires macOS")
+def test_encoder_failure_replans_before_publish_with_native_verification(owner_app, ffmpeg, tmp_path, monkeypatch):
+    app, client = owner_app
+    original = sample(ffmpeg, tmp_path / "test.mp4")
+    client.put("/v2/files/content", params={"path":"video.mp4"}, content=original).raise_for_status()
+    monkeypatch.setattr(resource_video, "ENCODERS", ())
+    result = await_result(client, say(client, "请把视频压到1MB以内", media_type="video", media_ref="video.mp4"))
+    assert "已核验" in result["reply"]
+    assert len(client.get("/v2/files").json()) == 2
+    assert client.get("/v2/files/content", params={"path":"video.mp4"}).content == original
+    with app.state.db.sessions() as s:
+        record, = s.query(Record).filter_by(kind="resource_copy").all()
+        assert record.status == "completed" and view(record)["encoder"].startswith("Preset")
+        assert view(record)["fallback"] is True

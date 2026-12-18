@@ -244,6 +244,7 @@ def test_worker_life_choice_revalidated_and_constrained(owner_app, clock, monkey
         ).raise_for_status()
         return {"activity": "game", "wish": "旧目标"}
 
+    app.state.home.storage.save_source("read", "alternative.txt", "候选读物。".encode())
     monkeypatch.setattr(home_intent, "prefer", cancel)
     result = app.state.home.tick(clock[0])
     assert result["activity"] == "read" and "旧目标" not in str(result)

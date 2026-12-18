@@ -283,7 +283,11 @@ def card(s, row, current, prefs):
     elif code in home_request_checks.WINDOW and checkable:
         detail += "复检只检查目标前台窗口是否可用，无法确认账号身份。"
     elif checkable and code in ("home_source_unavailable", "no_new_source"):
-        detail = "请放入生活空间对应的书房、视频或音乐目录。我会检查材料是否可用。"
+        from .home_storage import MEDIA
+
+        folders = "或".join(f"「{name}」" for name, kind in MEDIA.items() if kind == activity)
+        message = f"请在生活空间的{folders}目录补充可用的材料。"
+        detail = "这是素材请求，无需授予操作权限。补充后可以让我复检。"
     elif not checkable:
         detail += "手动处理只关闭求助，不自动重试原任务。"
     actions = _actions(s, row, state, data, persistent, checkable)

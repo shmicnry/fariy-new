@@ -113,6 +113,14 @@ def install_history(connection):
 
 TURN_DETAILS = """
     r.status AS turn_status, r.payload::jsonb->>'error' AS turn_error,
+    CASE WHEN page.role='assistant' AND r.status='completed'
+              AND r.payload::jsonb#>>'{model_route,provider}'='initiative'
+              AND r.payload::jsonb#>>'{model_route,trigger}'='home_help'
+         THEN (SELECT h.id FROM records h
+               WHERE h.id=r.payload::jsonb#>>'{model_route,source_id}'
+                 AND h.scope='owner' AND h.kind IN ('home_help','home_request')
+                 AND h.status NOT IN ('deleted','invalidated')
+                 AND (r.payload::jsonb->'source_ids') ? h.id) END AS help_id,
     CASE WHEN page.role='assistant' AND page.type='text' AND r.status='completed'
               AND (coalesce(r.payload::jsonb->'hidden_roles','[]'::jsonb)='[]'::jsonb
                    OR (r.payload::jsonb->'hidden_roles'='["user"]'::jsonb
@@ -486,6 +494,7 @@ def session_routes(service):
 class ConversationMessage(BaseModel):
     msg_id: str
     turn_id: str
+    help_id: str | None = Field(None, description="Linked owner request. Fetch current actions from the help inbox.")
     client_request_hash: str | None = Field(None, description="SHA-256 of the original request key on owner messages.")
     session_id: str
     role: Literal["assistant", "user"]

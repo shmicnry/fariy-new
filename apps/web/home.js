@@ -52,6 +52,27 @@ function contactFrequencyHint(mode, {daily_limit: daily, weekly_limit: weekly}) 
     return limits + '自主活动分享每天最多一次，计入联系上限。上条主动消息未回复时，先不分享。';
 }
 
+export function resourceLines(data) {
+    if (!data.active) return ['当前设备未启用居家活动'];
+    const outcomes = {text_extracted: '已读到正文', source_indexed: '已收录', book_extract_failed: '解析失败',
+        no_media_evidence: '缺少证据', media_extract_failed: '提取失败',
+        reader_only_format: '仅可阅读', home_source_too_large: '超出大小限制'};
+    return [
+        '执行中 ' + data.running + ' · 排队 ' + data.waiting + ' · 待处理求助 ' + data.pending,
+        ...data.resources.map(r => r.label + ' · ' + r.count + ' 份 · ' + r.state),
+        '已配对书目设备 ' + data.peers + ' 台', ...data.tools, ...data.skills,
+        ...data.experience.map(e => '近期经验 · ' + e.method + ' ' + e.score),
+        ...data.recent.map(p => [
+            new Date(p.at).toLocaleString('zh-CN'),
+            p.goal === p.selected ? p.goal : p.goal + ' → ' + p.selected,
+            p.verified ? p.selected + '已验证' : p.status === 'completed' ? '待核实' : states[p.status] || '待核实',
+            p.missing.length ? '缺少素材 · ' + p.missing.join('、') : '',
+            p.learned ? '参考了以往经验' : '',
+            ...p.attempts.map(a => a.method + ' ' + (outcomes[a.result] || '待核实'))
+        ].filter(Boolean).join(' · '))
+    ];
+}
+
 export async function homePanel(ui, config) {
     const {el, api, panel, button, confirmButton, controlLabel, validateFields} = ui;
     const home = panel('Fairy 的家');
@@ -120,6 +141,23 @@ export async function homePanel(ui, config) {
         note([env.system, env.architecture, env.cores + ' 核', '可用内存 ' + env.memory_mib + ' MiB',
             '可用空间 ' + env.free_mib + ' MiB', env.gui ? '有桌面会话' : '无桌面会话'].join(' · ')));
     if (state.desktop) desktopPanel({ui, home, note}, state.desktop);
+
+    if (active) {
+        const plans = section('资源规划与验证');
+        const output = el('div');
+        const refresh = button('核实当前资源', async () => {
+            refresh.disabled = true;
+            output.replaceChildren(note('正在核实…'));
+            try {
+                output.replaceChildren(...resourceLines(await api('home/resources')).map(note));
+            } catch {
+                output.replaceChildren(note('暂时无法核实，请稍后重试。'));
+            } finally {
+                refresh.disabled = false;
+            }
+        }, 'secondary');
+        plans.append(refresh, output);
+    }
 
     const update = async (path, method = 'POST', data) => {
         const result = await api('home/' + path, method, data);

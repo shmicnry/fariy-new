@@ -18,7 +18,9 @@ from tests.db import postgres_url
 
 @pytest.fixture
 def queue(monkeypatch):
+    from fairy import embodiment
     db = Store(postgres_url())
+    assert embodiment.bind(db)
     home = HomeService(db)
     home.configure_home(
         HomePreferences(enabled=True, desktop_enabled=True, activities=["read", "game", "douyin"])

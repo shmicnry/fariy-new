@@ -44,7 +44,9 @@ def media(tmp_path, monkeypatch):
     env = {"gui": True, "free_mib": 2048, "memory_mib": 4096}
     monkeypatch.setattr("fairy.home.resources", lambda _: env)
     monkeypatch.setattr("fairy.home_media.resources", lambda _: env)
+    from fairy import embodiment
     db = Store(postgres_url())
+    assert embodiment.bind(db)
     home = HomeService(db)
     home.configure_home(
         HomePreferences(

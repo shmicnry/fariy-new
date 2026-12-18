@@ -8406,6 +8406,54 @@
         }
       }
     },
+    "/home/resources": {
+      "get": {
+        "summary": "Resources",
+        "operationId": "resources_home_resources_get",
+        "parameters": [
+          {
+            "name": "counts_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Counts Only"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/home/desktop": {
       "get": {
         "summary": "Desktop",
@@ -15095,6 +15143,18 @@
           "turn_id": {
             "type": "string",
             "title": "Turn Id"
+          },
+          "help_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Help Id",
+            "description": "Linked owner request. Fetch current actions from the help inbox."
           },
           "client_request_hash": {
             "anyOf": [

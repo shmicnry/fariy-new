@@ -86,6 +86,12 @@ def home_routes(home: HomeService, owner, key):
     def status():
         return home.status()
 
+    @router.get("/resources")
+    def resources(counts_only: bool = False):
+        from .resource_plan import report
+
+        return report(home, counts_only)
+
     @router.get("/desktop")
     def desktop():
         with db.sessions() as s:

@@ -48,10 +48,15 @@ def probe(service, data):
 
                 sources = service._sources()
                 with service.db.sessions() as s:
-                    result = home_explore._select(s, [data["activity"]], sources)
+                    excluded, ratings = home_media._library_state(s, sources)
+                    allowed = {k: v for k, v in sources.items() if k not in excluded and ratings.get(k) != -1}
+                    result = home_explore._select(s, [data["activity"]], allowed)
                 return bool(result and not result[2])
             action = Action(activity=data["activity"], source=data.get("source", ""))
-            home_media._choose(service, action, [])
+            _, source = home_media._choose(service, action, [])
+            if action.activity == "read" and data.get("operation") != "open":
+                from .resource_plan import readable
+                return readable(source)
             return True
         if code in WINDOW:
             if not home.resources(service.storage.root)["gui"]:

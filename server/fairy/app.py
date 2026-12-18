@@ -500,6 +500,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     app.state.evolution = evolution
     app.state.voice = voice
     app.state.home = home
+    from . import resource_plan
+    resource_plan.register(service.read_tools, home)
     app.state.semantic = semantic
 
     async def recall_memories(q, *, lookup=False, timeout=None):

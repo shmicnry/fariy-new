@@ -89,7 +89,8 @@ def _source(s, turn):
 def _status(row):
     data = view(row)
     if row.status == "completed":
-        return (f"已生成「{data['filename']}」，共 {data['size']:,} 字节。"
+        return (("已改用本机视频转换器。" if data.get("fallback") else "")
+                + f"已生成「{data['filename']}」，共 {data['size']:,} 字节。"
                 "已核验大小、主音轨、完整解码、时长和原件校验值。副本在原视频同一目录。")
     if row.status == "cancelled":
         return "已取消，后续不会发布副本。"
@@ -121,13 +122,33 @@ def _copy(db, root, rid, reference, tool, limit, preferred, expected):
             output = folder / "verified.mp4"
             source = folder / ("input" + Path(reference).suffix.lower())
             guard()
-            proof = resource_video.prepare(root, reference, source, output, limit, tool,
-                                           lambda: _busy(db), guard, preferred, expected)
+            primary = tool
+            try:
+                proof = resource_video.prepare(root, reference, source, output, limit, tool,
+                                               lambda: _busy(db), guard, preferred, expected)
+            except ValueError as exc:
+                # Only a known encoder failure in private scratch space is safe to retry.
+                if str(exc) != "unverified_copy" or primary.path == resource_video.AVCONVERT:
+                    raise
+                guard()
+                candidate = resource_video.native()
+                if not candidate:
+                    raise
+                with db.sessions() as s:
+                    if _tool(s) != primary:
+                        fail(409, "tool_version_changed")
+                import hashlib
+                with source.open("rb") as original:
+                    digest = hashlib.file_digest(original, "sha256").hexdigest()
+                tool = candidate
+                proof = resource_video.prepare(root, reference, source.with_name("retry" + source.suffix),
+                                               output, limit, tool, lambda: _busy(db), guard, "", digest)
+                proof["fallback"] = True
 
             def commit(filename, release):
                 with db.tx() as s:
                     row = _copy_state(s, rid)
-                    if _tool(s) != tool:
+                    if _tool(s) != primary or (tool != primary and resource_video.native() != tool):
                         fail(409, "tool_version_changed")
                     task = view(row)
                     _record_skill(db, s, tool, proof, task)

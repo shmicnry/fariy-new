@@ -371,6 +371,10 @@ class HomeService(Service):
                 or row.status != "running"
             ):
                 fail(409, "home_stopped")
+            if plan := view(row).get("resource_plan"):
+                from . import resource_plan
+                if not resource_plan.current(s, cfg, plan):
+                    fail(409, "home_stopped")
             if (epoch := view(row).get("desktop_revision")) is not None:
                 desktop_control.require_available(s, epoch)
                 if view(row).get("desktop_stop"):
@@ -475,6 +479,13 @@ class HomeService(Service):
             activity = view(row)["activity"]
             reading = details.pop("_book", None)
             if reading:
+                if plan := details.get("resource_plan"):
+                    from . import resource_plan
+                    from .home_media import _library_state
+                    _, ratings = _library_state(s, [details["source"]])
+                    if (not prefs.enabled or not resource_plan.current(s, prefs, plan)
+                            or ratings.get(details["source"]) == -1):
+                        code = "home_stopped"
                 # A manual import can win even if the file bytes changed back.
                 book, result, initial, policy_revision = reading
                 if (
@@ -549,7 +560,7 @@ class HomeService(Service):
             self.db.emit(s, "owner", "home.activity_finished", {"id": rid, "status": row.status})
             return _activity(row)
 
-    def _options(self, s, prefs, current, busy):
+    def _options(self, s, prefs, current, busy, exclude=()):
         from .home_study import has_direction
 
         contact = {**initiative._prefs(s), "enabled": True}
@@ -561,7 +572,7 @@ class HomeService(Service):
             return []
         from .home_requests import blockers
 
-        blocked = blockers(s)
+        blocked = blockers(s).union(exclude)
         if "import" not in home_spaces.policy(s, "life")["tools"] or has_direction(s):
             blocked.add("read")
         if busy or desktop_control.state(s)[0] or initiative._quiet_window(contact, current):
@@ -570,7 +581,7 @@ class HomeService(Service):
 
         feedback = _feedback(s)
         options = choices(prefs, _automatic_history(s), blocked, feedback, current)
-        return prioritize(s, options, current, feedback, prefs)
+        return prioritize(s, options, current, feedback, prefs) or []
 
     def run(self, request=None, *, key=None, current=None, guard=None, desktop_steps=None):
         live_clock = current is None
@@ -603,7 +614,11 @@ class HomeService(Service):
             with self.db.sessions() as session:
                 options = self._options(session, cfg, current, busy)
                 recent = _history(session, 3)
+            from . import resource_plan
+
             preference = home_intent.prefer(self.db, cfg, options, recent)
+            inventory = (self._sources() if any(a.activity in resource_plan.SHELF for _, a, _ in options)
+                         else {})
             if live_clock:
                 current = datetime.now(UTC)
         with self.db.tx() as s:
@@ -653,6 +668,18 @@ class HomeService(Service):
                             request, reason = candidate, explanation
                             decision = {"decided_by": "local_model", "wish": preference["wish"]}
                             break
+                if request.activity in resource_plan.SHELF:
+                    if not any(a.activity == request.activity for _, a, _ in options):
+                        return None
+                    fallback = resource_plan.select_idle(
+                        s, prefs, request, inventory,
+                        lambda missing: self._options(s, prefs, current, busy or changed, missing))
+                    if fallback:
+                        request, reason, plan = fallback
+                        decision = {"decided_by": "resources", "resource_plan": plan}
+                    else:
+                        decision["resource_plan"] = resource_plan.observation(
+                            s, prefs, request.activity, request.activity, [])
             else:
                 reason = "主人本次指定"
             if (

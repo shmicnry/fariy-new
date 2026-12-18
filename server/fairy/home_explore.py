@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from . import home as lifecycle
-from . import home_library, initiative, link_fetch
+from . import home_library, initiative, link_fetch, resource_plan
 from .document_extract import join_segments
 from .home_policy import recent_activities, resources
 from .home_spaces import policy, require_tool
@@ -230,6 +230,7 @@ def _reserve(home, active, sources, current, activity, url, task):
         if not eligible or lifecycle._stale(s, home.db, current):
             return _denied(task, "home_busy")
         _, allowed = eligible
+        choices, plan = [], None
         if activity == "douyin":
             key, error = "", "public_https_url_required"
             if isinstance(url, str) and PUBLIC_POST.fullmatch(url):
@@ -239,10 +240,33 @@ def _reserve(home, active, sources, current, activity, url, task):
                     return _denied(task, "no_new_source")
                 error = None
         else:
-            chosen = _select(s, allowed, sources)
-            if not chosen:
+            from .home_media import _library_state
+
+            excluded, ratings = _library_state(s, sources)
+            pool = {k: v for k,v in sources.items() if k not in excluded and ratings.get(k) != -1}
+            if sources and not pool:
                 return _denied(task, "no_new_source")
-            activity, key, error = chosen
+            scores = resource_plan.experience(s, resource_plan.context(s, active), current)
+            pool = dict(sorted(pool.items(), key=lambda pair: (
+                ratings.get(pair[0], 0), scores.get(resource_plan.method(pair[1]), 0)), reverse=True))
+            while len(choices) < resource_plan.LIMIT:
+                chosen = _select(s, allowed, pool)
+                if not chosen or chosen[2]:
+                    if not choices and chosen:
+                        choices.append(chosen)
+                    break
+                choices.append(chosen)
+                del pool[chosen[1]]
+            if not choices:
+                return _denied(task, "no_new_source")
+            if (choices[0][2] == "home_source_unavailable" and not activity and task is None
+                    and any(a.activity == "game" for _, a, _ in
+                            home._options(s, active, current, True, resource_plan.SHELF))):
+                return None  # Let the ordinary idle planner spend the single activity slot.
+            activity, key, error = choices[0]
+            missing = set(allowed) - {x["kind"] for x in sources.values()}
+            plan = resource_plan.observation(s, active, allowed[0], activity, missing,
+                any(resource_plan.method(sources[k]) in scores for _, k, _ in choices if k))
         row = home.db.add(
             s,
             "owner",
@@ -253,14 +277,30 @@ def _reserve(home, active, sources, current, activity, url, task):
                 "autonomous": True,
                 "reason": "按允许的兴趣范围寻找尚未收录的资料。",
                 "source": key,
+                **({"resource_plan": plan} if plan else {}),
             },
             "running",
         )
         row.created_at = current.isoformat()
-        return row.id, activity, key, error
+        return row.id, activity, key, error, choices, plan
 
 
-def _commit(home, rid, revision, key, kind, title, result, url, task):
+def _fence(s, plan, task, kind, key):
+    from .home_media import _library_state
+    from .home_requests import blockers
+    from .home_study import has_direction
+
+    _check_task(s, task, kind, None)
+    prefs = lifecycle.check_enabled(s)
+    if (not resource_plan.current(s, prefs, plan) or kind in blockers(s)
+            or (task is None and has_direction(s)) or _known(s, [key])):
+        fail(409, "home_stopped")
+    excluded, ratings = _library_state(s, [key])
+    if key in excluded or ratings.get(key) == -1:
+        fail(409, "home_stopped")
+
+
+def _commit(home, rid, revision, key, kind, title, result, url, task, plan=None):
     from .home_tasks import complete_step, enqueue_learning
     from .home_study import has_direction
 
@@ -271,6 +311,8 @@ def _commit(home, rid, revision, key, kind, title, result, url, task):
         if not lifecycle.host_active(s) or lifecycle.check_enabled(s).revision != revision:
             fail(409, "home_stopped")
         _check_task(s, task, kind, url)
+        if plan:
+            _fence(s, plan, task, kind, key)
         if task is None and has_direction(s):
             fail(409, "home_stopped")
         require_tool(s, "life", "learn")
@@ -307,6 +349,7 @@ def _commit(home, rid, revision, key, kind, title, result, url, task):
             row,
             "completed",
             verification="source_indexed",
+            **({"activity": kind, "source": key, "resource_plan": plan} if plan else {}),
             source_ids=[info["id"]],
             summary=summary,
             finished_at=now(),
@@ -355,7 +398,7 @@ def explore_next(home, *, current=None, activity=None, url=None, task=None):
     reservation = _reserve(home, prefs, sources, current, activity, url, task)
     if not reservation:
         return None
-    rid, kind, key, code = reservation
+    rid, kind, key, code, choices, plan = reservation
     try:
         home._live(rid, prefs.revision)
         with home.db.sessions() as s:
@@ -370,11 +413,34 @@ def explore_next(home, *, current=None, activity=None, url=None, task=None):
                 KnowledgeService(home.db)._require_source_allowed(s, url)
             result = _public_text(home, url, prefs.revision, rid, task)
             title = "抖音公开内容 " + result["canonical"].rstrip("/").rsplit("/", 1)[-1]
-        else:
+            return _commit(home, rid, prefs.revision, key, kind, title, result, url, task)
+
+        for index, (kind, key, _) in enumerate(choices):
             source = sources[key]
-            title = source["title"][:160]
-            result = extract_local(home, source, lambda: home._live(rid, prefs.revision))
-        return _commit(home, rid, prefs.revision, key, kind, title, result, url, task)
+            home._live(rid, prefs.revision)
+            with home.db.sessions() as s:
+                _fence(s, plan, task, kind, key)
+            if index:
+                check_resources(home)
+            plan["selected"] = kind
+            method = resource_plan.method(source)
+            try:
+                result = extract_local(home, source, lambda: home._live(rid, prefs.revision))
+            except HTTPException as exc:
+                if exc.detail not in resource_plan.RETRY:
+                    raise
+                plan["attempts"].append({"method": method, "result": exc.detail})
+                with home.db.tx() as s:
+                    row = home.get(s, rid, "home_activity")
+                    if row.status != "running" or not lifecycle.host_active(s):
+                        fail(409, "home_stopped")
+                    _fence(s, plan, task, kind, key)
+                    lifecycle._change(row, "running", resource_plan=plan, activity=kind, source=key)
+                if index + 1 == len(choices):
+                    raise
+                continue
+            plan["attempts"].append({"method": method, "result": "source_indexed"})
+            return _commit(home, rid, prefs.revision, key, kind, source["title"][:160], result, None, task, plan)
     except HTTPException as exc:
         code = exc.detail
     except (ValueError, OSError) as exc:

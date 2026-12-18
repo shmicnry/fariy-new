@@ -61,7 +61,7 @@ def _library_state(s, keys):
     return excluded, {item["source"]: item["score"] for item in map(view, ratings)}
 
 
-def _choose(home, request, history):
+def _choose(home, request, history, skip=()):
     kind = request.activity
     sources = {key: item for key, item in home._sources().items() if item["kind"] == kind}
     with home.db.sessions() as s:
@@ -80,16 +80,12 @@ def _choose(home, request, history):
         and item.get("action") in ("start", "open")
     ]
     keys = [item.get("source") for item in recent]
-    eligible = [key for key in sources if key not in excluded and scores.get(key) != -1]
+    eligible = [key for key in sources if key not in skip and key not in excluded and scores.get(key) != -1]
     if not eligible:
         fail(409, "source_revoked" if excluded else "home_source_unavailable")
     if kind == "read" and request.action == "start":
-        readable = [
-            key
-            for key in eligible
-            if Path(sources[key]["path"]).suffix.lower() in (".txt", ".md", ".pdf", ".docx")
-            and sources[key]["size"] <= 8 * 1024 * 1024
-        ]
+        from . import resource_plan
+        readable = [key for key in eligible if resource_plan.readable(sources[key])]
         eligible = readable or eligible
         bookmark = next(
             (item for item in recent if item.get("media", {}).get("state") == "reading"), None
@@ -414,6 +410,44 @@ def _progress(receipt, before, after, elapsed, unverified):
     )
 
 
+def _idle_read(home, request, rid, prefs, history, key, source):
+    from . import resource_plan
+    from .home import _change
+    from .home_requests import blockers
+    from .home_study import has_direction
+
+    skipped = set()
+    while True:
+        home._live(rid, prefs.revision)
+        with home.db.sessions() as s:
+            if "read" in blockers(s) or has_direction(s):
+                fail(409, "home_stopped")
+            plan = view(home.get(s, rid, "home_activity"))["resource_plan"]
+        try:
+            result = _read(home, source, key)
+        except HTTPException as error:
+            if error.detail not in resource_plan.RETRY:
+                raise
+            plan["attempts"].append(dict(method=resource_plan.method(source), result=error.detail))
+            with home.db.tx() as s:
+                row = home.get(s, rid, "home_activity")
+                if row.status != "running" or not resource_plan.current(s, check_enabled(s), plan):
+                    fail(409, "home_stopped")
+                _change(row, "running", resource_plan=plan)
+            skipped.add(key)
+            if len(skipped) >= resource_plan.LIMIT:
+                raise
+            try:
+                key, source = _choose(home, request, history, skipped)
+            except HTTPException as no_more:
+                if no_more.detail in ("source_revoked", "home_source_unavailable"):
+                    raise error
+                raise
+            continue
+        plan["attempts"].append(dict(method=resource_plan.method(source), result=result["verification"]))
+        return dict(result, resource_plan=plan)
+
+
 def perform_media(home, request, rid, prefs, history, autonomous, guard=None):
     """Called after HomeService has reserved an activity and checked the resource budget."""
     if request.activity not in ("read", "music", "video") or request.action not in (
@@ -427,6 +461,8 @@ def perform_media(home, request, rid, prefs, history, autonomous, guard=None):
         fail(403, "home_activity_denied")
     key, source = _choose(home, request, history)
     if not request.requires_desktop():
+        if autonomous and not request.source and guard is None:
+            return _idle_read(home, request, rid, prefs, history, key, source)
         home._live(rid, prefs.revision)
         return _read(home, source, key)
     if not resources(home.storage.root)["gui"]:
