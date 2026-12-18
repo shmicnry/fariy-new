@@ -1,0 +1,32 @@
+{
+  "pearl": {
+    "look": {
+      "hair": "侧编发",
+      "outfit": "燕麦开衫",
+      "makeup": "蜜桃",
+      "accessory": "珍珠耳钉",
+      "expression": "轻松"
+    },
+    "sha256": "f3da6631185c34549975e92b8004a98849ee33e2d65de14de1074a8984b3b996"
+  },
+  "sage": {
+    "look": {
+      "hair": "低马尾",
+      "outfit": "鼠尾草衬衫",
+      "makeup": "自然",
+      "accessory": "金丝眼镜",
+      "expression": "专注"
+    },
+    "sha256": "c1dedb9489df3c7c66ff85d164840fd9483c9f85bb34f54a2e44bbcb25a8aa8f"
+  },
+  "lilac": {
+    "look": {
+      "hair": "丸子头",
+      "outfit": "丁香针织",
+      "makeup": "玫瑰",
+      "accessory": "月牙发夹",
+      "expression": "微笑"
+    },
+    "sha256": "1e61f7b2abb1fa62d54425fe392b1aff28ec0dc4296e6975b095031777b77895"
+  }
+}

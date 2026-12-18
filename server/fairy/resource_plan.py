@@ -74,6 +74,49 @@ def available(s, sources):
                    if k not in revoked and ratings.get(k) != -1 and (v["kind"] != "read" or readable(v)))
 
 
+def library_read(s, prefs, history):
+    """Continue a life-space book without copying it back to disk or importing it again."""
+    from . import home_media
+    from .initiative import DATA
+    space = home_spaces.policy(s, "life")
+    if "search" not in space["tools"]:
+        return None
+    query = select(Record.id, DATA["source_key"].astext).where(
+        Record.scope == "owner", Record.kind == "home_knowledge", Record.status == "active",
+        DATA["space"].astext.in_(["life"]), DATA["source_type"].astext.in_(["read", "article"])
+    ).order_by(Record.created_at.desc(), Record.id.desc()).limit(32)
+    candidates = list(s.execute(query))
+    if not candidates:
+        return None
+    keys = [k for _,k in candidates]
+    revoked, ratings = home_media._library_state(s, keys)
+    for rid, key in candidates:
+        if not key or key in revoked or ratings.get(key) == -1:
+            continue
+        item = view(s.get(Record, rid))
+        last = next((r["media"] for r in history if r.get("source_ids") == [rid] and
+                     r.get("media", {}).get("state") == "reading"), {})
+        if last.get("version") == item["sha256"] and last["end"] >= len(item["text"]):
+            continue
+        details = home_media._passage(item["text"], space, key, "识海藏书", last)
+        plan = observation(s, prefs, "read", "read", ["read"])
+        plan["attempts"].append(dict(method="识海阅读", result="text_extracted"))
+        return dict(details, source_ids=[rid], resource_plan=plan)
+
+
+def alternative(db, s, prefs, kind, current, sources):
+    """Only called for unpinned leisure. Prefer another tool for the same goal."""
+    if kind == "read":
+        from .home import _history
+        return library_read(s, prefs, _history(s))
+    if kind == "video":
+        from . import home_video
+        plan = home_video.offer(db, s, prefs, current, sources)
+        if plan:
+            return dict(resource_plan=plan)
+    return None
+
+
 def select_idle(s, prefs, request, sources, alternatives):
     """Only autonomous leisure can change activity. Never promote a local read into desktop input."""
     if request.activity not in SHELF:

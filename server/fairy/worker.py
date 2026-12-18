@@ -561,6 +561,8 @@ def background_cycle(db, state_dir, *, once=False, marker=None):
 
             file_plan.organize(db, state_dir)
             file_scratch.reap()
+            from . import wardrobe
+            wardrobe.cycle(db)
         except Exception as exc:
             logging.getLogger(__name__).warning("File organization incomplete: %s", type(exc).__name__)
     return result

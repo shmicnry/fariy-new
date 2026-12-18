@@ -46,6 +46,7 @@ def test_recent_contact_delivery_is_claimed_once_per_installation(monkeypatch, t
     turn = initiative.publish_due(db, NOW)
     queued = initiative_push._claim(db, NOW)
     assert queued and queued[4]["initiative_id"] == turn and queued[4]["session_id"] == sid
+    assert queued[4]["aps"]["mutable-content"] == 1
     assert source not in str(queued[4]) and "钢琴" not in str(queued[4])
     assert not initiative_push._claim(db, NOW)
     initiative.snooze_today(db, now=NOW)

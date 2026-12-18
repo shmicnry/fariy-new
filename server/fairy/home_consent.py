@@ -37,6 +37,12 @@ def _target(task):
     if (task.get("desktop_steps") or task["space"] != "life" or task["control"]
             or task["source"] or task.get("knowledge_id")):
         return None
+    if spec := task.get("practice"):
+        if spec["goal"] not in ("find", "navigate"):
+            return None
+        fields = ("kind","space","desktop","activity","action","application","url","control","source")
+        return {**{key:task[key] for key in fields},
+                "practice":{"identity":spec["identity"], "goal":spec["goal"]}}
     app = _APPS.get(task["application"])
     application = (
         task["kind"] == "activity" and task["desktop"] and task["action"] == "open"
@@ -62,6 +68,9 @@ def _persistent_target(task):
 
 def describe(task, s=None):
     """Use only validated task fields. No local paths, source hashes or model-provided text."""
+    if task.get("practice"):
+        from . import software_skills
+        return software_skills.describe(task, s)
     if task.get("desktop_steps"):
         from .desktop_plan import labels
 
@@ -96,6 +105,9 @@ def _allowed(s, target):
     data = view(config) if config else {}
     if target["url"]:
         return KnowledgeService.source_host_allowed(target["url"], data.get("source_allowed_hosts"))
+    if target.get("practice"):
+        from . import software_skills
+        return any(a["name"] == target["application"] for a in software_skills.choices(s))
     app = _APPS[target["application"]]
     return data.get("mac_execute") is True and any(
         _APPS.get(name) == app for name in data.get("mac_allowed_apps", [])

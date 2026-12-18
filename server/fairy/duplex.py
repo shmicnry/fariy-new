@@ -31,7 +31,7 @@ from fastapi import HTTPException, WebSocket
 from pydantic import ValidationError
 
 from . import expression as feedback_text
-from . import awareness, chat_capabilities, initiative, live_senses, live_priority
+from . import performance, awareness, chat_capabilities, initiative, live_senses, live_priority
 from . import language_dialogue as language, language_profile, read_tools
 from .understanding import spoken_city as _spoken_city, weather_request as _weather_request
 from .call_intents import call_fact, call_intent, call_phrase
@@ -702,10 +702,11 @@ class DuplexSession:
                         self.vad.in_speech or not initiative.call_followup_playable(self.runtime.db, item_id))):
                     pb["stopped"] = True
                     break
+                track = None
                 audio_b64 = None
                 if not self.client_speech:
                     try:
-                        audio = await asyncio.to_thread(self._synthesize, chunk)
+                        audio, track = await asyncio.to_thread(self._prepare_speech, chunk)
                         audio_b64 = base64.b64encode(audio).decode()
                     except Exception:
                         pass  # Legacy clients can still display the text.
@@ -722,6 +723,7 @@ class DuplexSession:
                     "type": "speech", "item_id": item_id, "playback_id": pb["playback_id"], "kind": kind,
                     "seq": seq, "total": len(chunks), "text": "" if self.call_only else chunk,
                     "audio_base64": None if fragment_count else audio_b64,
+                    **({"performance": track} if track and audio_b64 else {}),
                     "audio_parts": fragment_count, "sample_rate": 22050,
                     "final": seq == len(chunks) - 1,
                 })
@@ -780,13 +782,19 @@ class DuplexSession:
             return
 
     def _synthesize(self, text: str) -> bytes:
+        return self.runtime.voice.speak(text)
+
+    def _prepare_speech(self, text):
         started = time.monotonic()
-        audio = self.runtime.voice.speak(text)
-        if not self.call_only:
-            return audio
-        compact = compact_voice(audio)[1]
-        LOG.info("Mobile call audio generated in %.2fs (%d bytes)", time.monotonic() - started, len(compact))
-        return compact
+        audio = self._synthesize(text)
+        try:
+            track = performance.score(audio)
+        except Exception:
+            track = None  # Optional visuals must never drop a spoken reply.
+        if self.call_only and audio.startswith(b"RIFF"):
+            audio = compact_voice(audio)[1]
+            LOG.info("Mobile call audio generated in %.2fs (%d bytes)", time.monotonic() - started, len(audio))
+        return audio, track
 
     def ack(self, item_id: str, seq: int, played: bool, playback_id: str | None = None, outcome=None) -> None:
         pb = self.playback

@@ -8,6 +8,7 @@ from sqlalchemy import func, tuple_
 
 from . import desktop_control, home, home_tasks, initiative
 from .home_desktop import _APPLICATIONS, _LOCALIZED, _TARGETS, allowed_target
+from .mac_bridge import application_grants
 from .service import fail
 from .store import Record, view
 
@@ -20,6 +21,7 @@ class Command(NamedTuple):
     activity: str = "desktop"
     steps: tuple = ()
     condition: str = ""
+    practice: tuple = ()
 
 
 _APPS = {
@@ -36,6 +38,19 @@ _SETTINGS = "请在「Fairy 的家」确认这台 Mac，开启居家活动、桌
 
 def parse(text):
     if not text or len(text) > 180 or "\n" in text or "\r" in text:
+        return None
+    raw = unicodedata.normalize("NFKC", text).strip().rstrip("。!")
+    match = re.fullmatch(
+        r"(?:请)?(?:帮我|给我)?在\s*(?:后端)?Mac(?:\s*mini)?\s*上?\s*(?:用\s*(.{1,90}?)|自己选应用)\s*(搜索|查找|播放|阅读|进入栏目)\s*(.{1,80})",
+        raw, re.I)
+    if match:
+        name, verb, subject = match.groups()
+        from . import software_engine
+        goal = {"搜索":"find","查找":"find","播放":"play","阅读":"read","进入栏目":"navigate"}[verb]
+        subject = subject.removeprefix("《").removesuffix("》").strip()
+        if ((name is None or re.fullmatch(r"\w[\w -]*(?:\.[\w-]+)*", name)) and software_engine.subject_ok(subject)
+                and not re.search(r"然后|接着|再帮我|[，,;；?!？]", subject)):
+            return Command("enqueue", application=name or "", practice=(goal, subject))
         return None
     words = unicodedata.normalize("NFKC", text).strip().rstrip("。!").replace(" ", "").casefold()
     words = re.sub(r"^(?:fairy,?)?(?:请)?(?:帮我|给我)?", "", words)
@@ -103,6 +118,13 @@ def _step(op, clause):
         if visual and name not in ("Calculator", "Chess"):
             return None
         return Command(op, action, name, activity="game" if visual and name == "Chess" else "desktop")
+    if action in ("open", "observe") and re.fullmatch(r"[\w.+-]{1,90}",target):
+        from .mac_bridge import installed_apps
+        for app in installed_apps():
+            if (app["name"].replace(" ", "").casefold() == target and
+                    app["bundle_id"] not in ("com.tencent.xinWeChat", "com.apple.Terminal",
+                                             "com.apple.ScriptEditor2", "com.apple.Automator")):
+                return Command(op, action, app["name"])
 
 
 def _previous_task(s, turn, data):
@@ -165,9 +187,19 @@ def enqueue(db, s, command, topic, *, allow_grant):
     from . import desktop_plan
 
     prefs = home.check_enabled(s)
+    if command.practice:
+        from . import software_skills
+        goal, subject = command.practice
+        application = command.application or software_skills.recommendations(s, prefs).get(goal)
+        if not application:
+            return "暂时没有已复验且可用的方法。请在软件技能中选一个应用练习。", None
+        spec = software_skills.SoftwarePractice(application=application, goal=goal, subject=subject)
+        task = software_skills.enqueue(db, s, spec, topic=topic, typed=allow_grant and bool(command.application))
+        state = "已按现有授权排队" if task["status"] == "queued" else "待确认，请在求助卡核对操作范围"
+        return f"{application} 的软件练习{state}，还没有执行。", task
     config = s.scalar(home._rows("config", "active").limit(1))
     settings = view(config) if config else {}
-    allowed = settings.get("mac_allowed_apps", [])
+    allowed = application_grants(settings)
     steps = []
     for step in command.steps or (command,):
         if not prefs.desktop_enabled or step.activity not in prefs.activities:
@@ -181,7 +213,13 @@ def enqueue(db, s, command, topic, *, allow_grant):
             name = next((app for app in _TARGETS["douyin"] if allowed_target(app, app, allowed)), None)
             if not name:
                 return "请先检查 Safari 或 Google Chrome 的 Mac 应用授权。本次没有改动任务。", None
-        if not settings.get("mac_execute") or not allowed_target(name, name, allowed):
+        if name in _APPLICATIONS:
+            permitted = allowed_target(name, name, allowed)
+        else:
+            from pathlib import Path
+            permitted = step.action in ("open","observe") and any(
+                grant == name or (grant.startswith("/") and Path(grant).stem == name) for grant in allowed)
+        if not settings.get("mac_execute") or not permitted:
             return f"请先检查 Mac 执行开关和「{_LOCALIZED.get(name, name)}」的应用授权。本次没有改动任务。", None
         steps.append(dict(activity=step.activity, application=name, action=step.action, control=step.control))
         if step.condition:
@@ -190,8 +228,14 @@ def enqueue(db, s, command, topic, *, allow_grant):
     if first["action"] in ("prepare", "visual", "watch", "point"):
         first.update(action="observe", control="")
     body = home_tasks.HomeTaskInput(kind="activity", **first)
+    installed = None
+    if (allow_grant and settings.get("mac_installed_apps") and not command.steps
+            and command.activity == "desktop" and command.action == "open"):
+        from .mac_bridge import launch_identity
+        installed = launch_identity(command.application)
     task = home_tasks._create(db, s, body, allow_grant=allow_grant and not command.steps,
-                              desktop_steps=steps if command.steps else None, desktop_topic=topic)
+                              desktop_steps=steps if command.steps else None, desktop_topic=topic,
+                              installed_target=installed)
     title = " → ".join(desktop_plan.labels(steps))
     if task["status"] == "queued":
         return f"「{title}」已按现有授权排队，尚未执行。", task

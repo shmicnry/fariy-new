@@ -91,7 +91,7 @@ def reset_permissions(db, s):
             if row.kind == "skill_package":
                 data["grant_ids"] = []
         elif row.kind == "config":
-            data.update(mac_execute=False, mac_file_write=False, mac_allowed_paths=[],mac_allowed_apps=[])
+            data.update(mac_execute=False, mac_installed_apps=False, mac_file_write=False, mac_allowed_paths=[],mac_allowed_apps=[])
         elif row.kind == "model_config":
             data.pop("credential_ref", None)
             data.update(cloud_enabled=False, cloud_model="", cloud_base_url="", cloud_profiles=[])

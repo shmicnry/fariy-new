@@ -135,7 +135,11 @@ def test_no_speculative_measurements_in_descriptions_or_history(owner_app):
                                           ("这是一瓶550毫升的矿泉水，瓶盖是红色。", "红色")]:
                 result = await call.scene.read("你看到什么？")
                 assert expected in result and "净含量" not in result
-                assert all(term not in result + str(call.scene.latest())
+                # Numeric timestamps may contain the same digits as a guessed volume.
+                history = call.scene.latest()
+                assert history and isinstance(history["at"], (float, int))
+                content = {k:v for k,v in history.items() if k != "at"}
+                assert all(term not in result + str(content)
                            for term in ("1.5", "１．５", "550", "五百五十", "净含量"))
             description = "这是一瓶水。"
             assert await call.scene.read("这是什么？") == description

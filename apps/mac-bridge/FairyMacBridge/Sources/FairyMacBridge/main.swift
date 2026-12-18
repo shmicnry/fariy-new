@@ -30,6 +30,7 @@ func main() async throws {
             "desktop_live": chat,
             "desktop_vision": true,
             "desktop_prepare": true,
+            "desktop_practice": true,
             "home_window_ocr": true,
             "read_only": false,
             "input_injection": true,
@@ -59,6 +60,8 @@ func main() async throws {
         try writeJSON(try await homeAction(FileHandle.standardInput.readDataToEndOfFile()))
     case "applications":
         try writeJSON(["applications": runningApplications()])
+    case "practice":
+        try writeJSON(try practice(FileHandle.standardInput.readDataToEndOfFile()))
     case "ax-tree":
         guard AXIsProcessTrusted() else {
             throw BridgeError(

@@ -236,6 +236,8 @@ def snapshot(s):
     try:
         from .embodiment import require_active
         epoch = require_active(s)
+        from .software_skills import repertoire
+        skills.extend(repertoire(s))
         local = media_extract._ffmpeg()
         if local:
             tool = resource_video.Tool.from_path(local)

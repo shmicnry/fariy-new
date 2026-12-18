@@ -323,6 +323,11 @@ export async function renderMac(ui) {
     const execute = el('input');
     execute.type = 'checkbox';
     execute.checked = Boolean(config.mac_execute);
+    const installed = el('input');
+    installed.type = 'checkbox';
+    installed.checked = Boolean(config.mac_installed_apps);
+    const installedLabel = el('label', undefined, 'check');
+    installedLabel.append(installed, el('span', '允许使用本机已安装的应用（启动与已支持的常规操作）'));
     execute.setAttribute('aria-label', '允许启动允许列表应用');
     const fileWrite = el('input');
     fileWrite.type = 'checkbox';
@@ -340,7 +345,7 @@ export async function renderMac(ui) {
     executeLabel.append(execute, el('span', '允许技能启动允许列表中的应用'));
     const fileWriteLabel = el('label', undefined, 'check');
     fileWriteLabel.append(fileWrite, el('span', '允许技能在允许目录中创建新文件'));
-    applications.append(executeLabel, button('填入常用居家应用', async () => {
+    applications.append(executeLabel, installedLabel, button('填入常用居家应用', async () => {
         appInput.value = [...new Set([...lines(appInput), 'Safari', 'Music', 'QuickTime Player',
             'Preview', 'Books', 'TextEdit', 'Chess', 'Calculator'])].join('\n');
         appInput.dispatchEvent(new Event('input'));
@@ -355,12 +360,13 @@ export async function renderMac(ui) {
     }, 'secondary'));
     directories.append(fileWriteLabel);
     scope.append(
-        el('p', '文件操作只能创建新文件，不覆盖已有文件；写入后回读字节与 SHA-256。居家活动只可操作下方允许的应用，窗口识别与按键另需系统许可。', 'muted'),
+        el('p', '文件操作只能创建新文件，不覆盖已有文件；写入后回读字节与 SHA-256。默认仅限列表。启用已安装应用后，账号、系统权限、消息和文件写入仍需各自授权。', 'muted'),
         button('保存设备范围', async () => {
             await saveConfig(api, config, {
                 mac_allowed_apps: lines(appInput),
                 mac_allowed_paths: lines(pathConfig),
                 mac_execute: execute.checked,
+                mac_installed_apps: execute.checked && installed.checked,
                 mac_file_write: fileWrite.checked,
             });
             await ui.refresh();

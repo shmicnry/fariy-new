@@ -2115,3 +2115,39 @@ blockquote p:last-child,
     display: block;
     overflow-wrap: anywhere;
 }
+
+.software-center fieldset, .software-method {
+    min-inline-size: 0;
+    padding: 16px;
+    margin: 14px 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+}
+.software-center fieldset {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(min(225px,100%), 1fr));
+    background: var(--surface-muted);
+    align-items: end;
+}
+.software-center legend {
+    font-weight: 600;
+    color: var(--accent);
+    padding: 0 5px;
+}
+.software-center fieldset .field { margin: 0; min-width: 0; }
+.software-center fieldset :is(select,input) { width: 100%; max-width: none; }
+.software-center fieldset p { grid-column: 1 / -1; margin: 0; font-size: 13px; }
+.software-center p:empty { display: none; }
+.software-center fieldset button { justify-self: start; }
+.software-method p { margin: 8px 0; overflow-wrap: anywhere; text-wrap: balance; }
+.software-method strong { color: var(--ink); overflow-wrap: anywhere; }
+.software-method .button-row { margin: 0; align-items: center; }
+.software-method .button-row > span.software-evidence {
+    flex: 0 1 auto;
+    padding: 4px 10px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-radius: 12px;
+    font-size: 12px;
+}

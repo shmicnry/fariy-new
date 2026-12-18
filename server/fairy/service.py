@@ -1240,7 +1240,9 @@ class Service:
     def configure(self, revision, data):
         if data.get("autonomous_paid"):
             fail(422, "capability_not_implemented_cannot_enable")
-        if data.get("mac_execute") and not data.get("mac_allowed_apps"):
+        if data.get("mac_installed_apps") and not data.get("mac_execute"):
+            fail(422, "mac_execute_not_enabled")
+        if data.get("mac_execute") and not (data.get("mac_allowed_apps") or data.get("mac_installed_apps")):
             fail(422, "mac_execute_requires_allowed_apps")
         if data.get("mac_file_write") and not data.get("mac_allowed_paths"):
             fail(422, "mac_file_write_requires_allowed_paths")

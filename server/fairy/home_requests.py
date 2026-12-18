@@ -268,6 +268,9 @@ def card(s, row, current, prefs):
     title = f"{LABELS[activity]} · {_TITLES[category]}"
     detail = _DETAILS[category]
     message = HELP.get(code, "操作未能核实，请到「Fairy 的家」查看原因。")
+    if code == "application_outside_allowlist" and activity == "video" and data.get("operation") == "discover":
+        message = "没有本地视频。要搜索公开视频，需要允许 Fairy 使用 Google Chrome。"
+        detail = "请在设备授权范围中核对应用启动权限和 Chrome。无需提供视频文件。"
     if code == "login_required":
         message = "我遇到了登录提示，已经停下来等你。"
     persistent = False
@@ -297,6 +300,12 @@ def card(s, row, current, prefs):
     if category == "account" and (data.get("operation") in ("public", "explore") or code.startswith("public_")):
         title = "抖音公开页访问受限"
         detail = "公开读取与个人登录状态隔离。请勿发送密码或验证码，处理后请重新发起任务。"
+        options = {}
+    if home_request_checks.video_account(data):
+        title = "浏览抖音 · 需要登录" if code == "public_login" else "浏览抖音 · 需要本人验证"
+        message = "搜索或播放时，网站要求登录。" if code == "public_login" else "搜索或播放时，网站要求本人验证。"
+        detail = ("请用 Mac 上的 Chrome 打开抖音官网，处理后把作品页留在前台。密码和验证码只在官网填写。"
+                  "复检只核对作品页，24 小时内空闲时可用该浏览器浏览一次，不复制登录信息。")
         options = {}
     if options:
         actions.append(_action("select", "选择处理方式"))
@@ -350,6 +359,19 @@ def _record(db, s, row, choice):
 
 
 def _checked(service, s, row, ok):
+    from . import home_request_checks
+    if ok and home_request_checks.video_account(view(row)):
+        from . import desktop_control, home_video
+        if rid := home_video.account_receipt(service.db, s, view(row)):
+            home._change(row, "resolved", browser_for=rid, browser_epoch=desktop_control.require_available(s),
+                         browser_until=(_now() + TTL).isoformat(),
+                         outcome="已核对 Chrome 作品页。下次空闲再检查权限和桌面状态。")
+            return
+        ok = False
+    if ok and view(row).get("operation") == "discover" and view(row)["code"] in (
+            "application_outside_allowlist", "source_host_not_allowed"):
+        from . import home_video
+        ok = home_video.eligible(service.db, s, home.check_enabled(s), _now(), replacing=row.id)
     if not ok:
         home._change(row, "active", outcome="暂未通过复检，请检查上面的条件后再试。")
         return
@@ -370,7 +392,7 @@ def respond(service, rid, body, *, automatic=False):
         with db.sessions() as s:
             row, snapshot = _validate(s, service, rid, body)
             data = _context(s, row)
-            if data["code"] in home_request_checks.WINDOW:
+            if data["code"] in home_request_checks.WINDOW or home_request_checks.video_account(data):
                 data["desktop_revision"] = desktop_control.require_available(s)
             if automatic and (not snapshot.autonomous or data["code"] not in home_request_checks.AUTOMATIC):
                 return None
@@ -415,10 +437,42 @@ def respond(service, rid, body, *, automatic=False):
         return card(s, row, current, prefs)
 
 
+def _retire_idle_video_request(service):
+    """Only a matching autonomous receipt can supersede a legacy empty-shelf prompt."""
+    from . import home_video
+    with service.db.tx() as s:
+        if not home.host_active(s):
+            return
+        current = _now()
+        for row in s.scalars(home._rows("home_help", "active")):
+            data = view(row)
+            if (data["activity"] != "video" or data["code"] != "home_source_unavailable"
+                    or any(data.get(k) for k in ("task_id", "source", "application", "operation", "decision", "option"))
+                    or _state(s, row, current) not in ("pending", "expired")):
+                continue
+            previous = s.scalar(home._rows("home_activity").where(
+                Record.created_at <= row.created_at, initiative.DATA["activity"].astext == "video").limit(1))
+            if not previous:
+                continue
+            receipt = view(previous)
+            if (not receipt.get("autonomous") or receipt.get("source") or previous.status != "blocked"
+                    or receipt.get("action") not in ("explore", "start")
+                    or receipt.get("verification") != data["code"]
+                    or receipt.get("resource_plan")
+                    or abs((datetime.fromisoformat(receipt.get("finished_at") or previous.created_at)
+                            - datetime.fromisoformat(row.created_at)).total_seconds()) > 3):
+                continue
+            if home_video.eligible(service.db, s, home.check_enabled(s), current, replacing=row.id):
+                home._change(row, "resolved", outcome="旧的本地素材请求已撤下。下次自主选片会先检查可用的公开来源。")
+                _record(service.db, s, row, "auto_check")
+            return
+
+
 def check_due(service):
     """At most one local precondition per worker cycle. No foreground access."""
     from . import home_request_checks
 
+    _retire_idle_video_request(service)
     with service.db.sessions() as s:
         current = _now()
         candidates = [

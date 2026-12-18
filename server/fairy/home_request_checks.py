@@ -15,11 +15,21 @@ BRIDGE = {
     "accessibility_permission_required": "accessibility_permission",
     "screen_recording_permission_required": "screen_recording_permission",
 }
-AUTOMATIC = {*BRIDGE, "home_source_unavailable", "no_new_source", "gui_unavailable", "resource_low"}
+DISCOVERY = {"application_outside_allowlist", "source_host_not_allowed"}
+AUTOMATIC = {*BRIDGE, *DISCOVERY, "home_source_unavailable", "no_new_source", "gui_unavailable", "resource_low"}
 WINDOW = {"login_required", "application_not_running", "focus_mismatch", "application_not_found"}
 
 
+def video_account(data):
+    return (data.get("activity") == "video" and data.get("operation") == "discover"
+            and data.get("code") in ("public_login", "public_verification") and not data.get("task_id"))
+
+
 def supported(data, prefs):
+    if video_account(data):
+        return prefs.desktop_enabled and {"douyin", "video"}.issubset(prefs.activities)
+    if data.get("code") in DISCOVERY:
+        return data.get("operation") == "discover" and data.get("activity") == "video"
     if data.get("code") in ("home_source_unavailable", "no_new_source"):
         return data["activity"] in ("read", "music", "video")
     if not data.get("code"):
@@ -35,6 +45,17 @@ def probe(service, data):
     """Check only the missing prerequisite. A positive result never certifies task success."""
     code = data["code"]
     try:
+        account = video_account(data)
+        if account:
+            from . import home_video
+            with service.db.sessions() as s:
+                if not home_video.account_receipt(service.db, s, data):
+                    return False
+            data = dict(data, activity="douyin", application="Google Chrome")
+        if code in DISCOVERY and data.get("operation") == "discover":
+            from . import home_requests, home_video
+            with service.db.sessions() as s:
+                return home_video.eligible(service.db, s, home.check_enabled(s), home_requests._now(), replacing=data["id"])
         if code in BRIDGE:
             return home.MacBridge(service).status().get(BRIDGE[code]) is True
         if code in ("gui_unavailable", "resource_low"):
@@ -58,7 +79,7 @@ def probe(service, data):
                 from .resource_plan import readable
                 return readable(source)
             return True
-        if code in WINDOW:
+        if code in WINDOW or account:
             if not home.resources(service.storage.root)["gui"]:
                 return False
             # The bridge checks the foreground bundle, the login prompt and the
@@ -72,6 +93,7 @@ def probe(service, data):
             )
             return (proof.get("verification") == "foreground_observed"
                     and proof.get("focus_verified") is True
+                    and (not account or proof.get("application") == "Google Chrome")
                     and (data["activity"] != "douyin" or bool(proof.get("post_id"))))
     except (HTTPException, OSError, ValueError, RuntimeError):
         return False

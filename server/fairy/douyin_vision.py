@@ -6,6 +6,8 @@ import re
 import signal
 import subprocess
 import threading
+import time
+from urllib.parse import quote
 from contextlib import suppress
 from pathlib import Path
 
@@ -21,13 +23,23 @@ _UNGROUNDED = re.compile(
 )
 
 
-def _unpack(data):
+TOPICS = ("自然科普", "趣味实验", "山林风光", "海洋生物", "星空延时", "手工创意")
+SEARCHES = tuple("https://www.douyin.com/search/" + quote(t) + "?type=video" for t in TOPICS)
+
+
+def _unpack(data, mode="frame"):
     result = json.loads(data)
     if not isinstance(result, dict):
         raise ValueError("invalid_frame")
     status = result.get("status")
-    if status not in ("frame", "cover"):
-        if status not in ("login", "verification", "no_visual", "mismatch"):
+    if mode == "search" and status == "results":
+        ids = result.get("ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 3 or not all(
+                isinstance(v, str) and re.fullmatch("[0-9]{1,32}", v) for v in ids):
+            raise ValueError("invalid_search")
+        return status, list(dict.fromkeys(ids))
+    if status not in {"frame": ("frame", "cover"), "watch": ("playing",), "search": ()}[mode]:
+        if status not in ("login", "verification", "payment", "no_visual", "mismatch"):
             status = "unavailable"
         return status, None
     image = result["image"]
@@ -40,27 +52,44 @@ def _unpack(data):
 
 
 def capture(target):
-    if not _TARGET.fullmatch(target):
+    return browse(target, "frame", None)
+
+
+def browse(target, mode, check):
+    if (mode not in ("search", "frame", "watch") or
+            (target not in SEARCHES if mode == "search" else not _TARGET.fullmatch(target))):
         return "mismatch", None
     if not (_RUNTIME / "node_modules/playwright-core").is_dir():
         return "unconfigured", None
     if not _BROWSER.acquire(blocking=False):
         return "busy", None
     try:
+        if check:
+            check()
         env = {"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/bin:/bin"}
         with subprocess.Popen(
-            ["/opt/homebrew/bin/node", str(_ENTRY), target, str(_RUNTIME)],
+            ["/opt/homebrew/bin/node", str(_ENTRY), target, str(_RUNTIME), mode],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=env, start_new_session=True,
         ) as process:
+            deadline = time.monotonic() + 23
             try:
-                output, _ = process.communicate(timeout=23)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                return "timeout", None
-            if not process.returncode and len(output) <= 1_001_000:
-                return _unpack(output)
+                while True:
+                    try:
+                        output, _ = process.communicate(timeout=0.75 if check else 23)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            return "timeout", None
+                        if check:
+                            check()
+                if not process.returncode and len(output) <= 1_001_000:
+                    return _unpack(output, mode)
+            finally:
+                if process.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         pass
     finally:

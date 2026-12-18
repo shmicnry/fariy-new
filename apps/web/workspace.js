@@ -20,6 +20,7 @@ export function saveConfig(api, config, changes) {
         pet_skin: config.pet_skin ?? 'builtin',
         pet_model_url: config.pet_model_url ?? '',
         mac_execute: config.mac_execute ?? false,
+        mac_installed_apps: config.mac_installed_apps ?? false,
         mac_file_write: config.mac_file_write ?? false,
         mac_allowed_apps: config.mac_allowed_apps || [],
         mac_allowed_paths: config.mac_allowed_paths || [],
@@ -218,7 +219,7 @@ export function recordTitle(ui, title) {
     return heading;
 }
 
-export function character(ui, mood, preferPortrait = false) {
+export function character(ui, mood, preferPortrait = false, animate = false) {
     const stage = ui.el('div', undefined, 'character-stage');
     const figure = ui.el('button', undefined, 'character-figure');
     figure.type = 'button';
@@ -253,10 +254,39 @@ export function character(ui, mood, preferPortrait = false) {
     profile.append(ui.el('strong', 'Fairy'), ui.el('span', mood?.label || '状态暂不可用', 'workspace-badge'));
     const feedback = ui.el('p', '', 'character-greeting');
     feedback.setAttribute('role', 'status');
+    let closePortrait;
+    let retired = false;
+    let brightness = 0;
     if (ui.capabilities?.identity_portrait) {
         const photo = ui.el('img', undefined, 'identity-photo');
-        photo.src = '/v2/identity/portrait';
-        photo.alt = 'Fairy 原肖像';
+        const url = '/v2/identity/portrait';
+        if (animate && globalThis.FairyPortrait && globalThis.crypto?.subtle) {
+            // Validate the exact bytes displayed. Never attach a calibrated mesh to a custom photo.
+            (async () => {
+                const res = await fetch(url, {cache:'no-store'});
+                if (!res.ok) throw Error('portrait unavailable');
+                const blob = await res.blob();
+                if (retired) return;
+                if (blob.size > 4194304) { photo.src = url; return; }
+                photo.src = await new Promise((resolve,reject)=>{
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(reader.result);
+                    reader.onerror = reject;
+                    reader.readAsDataURL(blob);
+                });
+                const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+                const digest = Array.from(new Uint8Array(hash), n=>n.toString(16).padStart(2,'0')).join('');
+                await photo.decode();
+                if (retired || !FairyPortrait.known(digest)) return;
+                const canvas = ui.el('canvas',undefined,'living-portrait');
+                canvas.width = canvas.height = 448;
+                canvas.setAttribute('aria-hidden','true');
+                closePortrait = FairyPortrait.mount(canvas,photo,digest,
+                    ()=>[lastMouth,brightness,state], ()=>visible && showPhoto);
+                if (closePortrait) body.append(canvas);
+            })().catch(()=>{ if (!retired && !photo.src) photo.src = url; });
+        } else photo.src = url;
+        photo.alt = "Fairy 当前形象";
         photo.draggable = false;
         body.append(photo);
         const toggle = ui.el('button', undefined, 'button button-secondary');
@@ -264,7 +294,7 @@ export function character(ui, mood, preferPortrait = false) {
         let showPhoto = preferPortrait;
         const draw = () => {
             stage.classList.toggle('portrait-view', showPhoto);
-            toggle.textContent = showPhoto ? (body.classList.contains('character-sprite') ? '切换精灵形象' : '切换全身形象') : '查看原肖像';
+            toggle.textContent = showPhoto ? (body.classList.contains('character-sprite') ? '切换精灵形象' : '切换全身形象') : '查看当前肖像';
         };
         toggle.onclick = () => { showPhoto = !showPhoto; draw(); };
         photo.addEventListener('error', () => { showPhoto = false; draw(); toggle.remove(); });
@@ -302,7 +332,8 @@ export function character(ui, mood, preferPortrait = false) {
     document.addEventListener('visibilitychange', scheduleBlink);
     reduced.addEventListener('change', scheduleBlink);
 
-    const updateMouth = value => {
+    const updateMouth = (value, color = 0) => {
+        brightness = color;
         const level = reduced.matches || state !== 'speaking' ? 0 : Math.min(1, Math.max(0, value));
         if (Math.abs(level - lastMouth) < .025 && level !== 0) return;
         lastMouth = level;
@@ -318,6 +349,8 @@ export function character(ui, mood, preferPortrait = false) {
     };
     stage.updateMouth = updateMouth;
     stage.dispose = () => {
+        retired = true;
+        closePortrait?.();
         clearTimeout(greeting);
         stopBlink();
         observer.disconnect();
@@ -399,8 +432,9 @@ export function character(ui, mood, preferPortrait = false) {
     return stage;
 }
 
-export function trackMouth(actor, buffer, playbackTime) {
+export function trackMouth(actor, buffer, playbackTime, track) {
     if (!actor || matchMedia('(prefers-reduced-motion: reduce)').matches) return () => {};
+    const pose = globalThis.FairyPortrait?.decode(track,buffer.duration);
     const samples = buffer.getChannelData(0);
     const windowSize = Math.max(1, Math.round(buffer.sampleRate * .035));
     let value = 0;
@@ -412,6 +446,11 @@ export function trackMouth(actor, buffer, playbackTime) {
     const update = () => {
         const position = playbackTime();
         if (!Number.isFinite(position) || !actor.isConnected) return stop();
+        if (pose) {
+            actor.updateMouth(...pose(position));
+            frame = requestAnimationFrame(update);
+            return;
+        }
         const start = Math.max(0, Math.floor(position * buffer.sampleRate));
         const end = Math.min(start + windowSize, samples.length);
         let energy = 0;
@@ -476,6 +515,7 @@ export async function renderOverview(ui) {
     apiDetail.classList.add('overview-endpoint');
     const left = el('div', undefined, 'overview-character-column');
     left.append(actor, summary);
+    if (ui.capabilities?.wardrobe_rendering) left.append(wardrobePanel(ui, actor));
     layout.classList.add('overview-brief');
     layout.append(left, connection);
     p.append(layout, apiDetail);
@@ -765,4 +805,74 @@ export async function renderFlows(ui) {
         }
     }
     setMode(mode);
+}
+
+export function appearancePreview(id) {
+    return typeof id === 'string' && /^[a-z0-9]{1,32}$/.test(id)
+        ? '/v2/identity/style/preview/' + id : null;
+}
+
+function wardrobePanel(ui, actor) {
+    const {el, api} = ui;
+    const panel = el('details', undefined, 'record-disclosure');
+    const result = el('div', undefined, 'appearance-options');
+    const hint = el('p', '', 'character-greeting');
+    panel.append(el('summary','Fairy 的衣橱'),result,hint);
+    let busy = false;
+    let value;
+    const update = async (action, layers) => {
+        if (busy) return;
+        busy = true;
+        result.inert = true;
+        try {
+            const path = 'identity/style';
+            value = action ? await api(path,'POST',{action, revision:value.revision, layers}) : await api(path);
+            if (!panel.isConnected) return;
+            result.replaceChildren();
+            hint.textContent = value.reason || '正在使用原肖像。由 Fairy 自主搭配后，每天选择一次。';
+            for (const [name, look] of Object.entries(value.catalog)) {
+                const url = appearancePreview(name);
+                if (!url) continue;
+                const button = ui.button(look.outfit, () => update('wear',look),'secondary');
+                const img = el('img');
+                img.src = url;
+                img.alt = [look.hair,look.accessory,look.expression].join(' · ');
+                img.width = img.height = 72;
+                button.prepend(img);
+                button.title = '固定这套造型';
+                result.append(button);
+            }
+            const controls = !Object.keys(value.catalog).length ? [] : value.mode === 'auto' ? [['hold','固定当前造型']] : [['auto','由 Fairy 自主搭配']];
+            if (value.look) {
+                if (Object.keys(value.catalog).length > 1) controls.push(['next','换一套']);
+                controls.push(['exclude','不像 Fairy，排除这套']);
+                if (value.learning) {
+                    controls.push(['like',value.liked ? '已喜欢':'喜欢'],['forget','忘记反馈']);
+                    if (Object.keys(value.catalog).length > 1) controls.push(['dislike','不喜欢，换一套']);
+                }
+            }
+            if (value.history.length) controls.push(['reset','恢复原肖像并重置衣橱']);
+            for (const [key,label] of controls) {
+                result.append(ui.button(label, () => {
+                    if (key === 'reset' && !confirm('恢复原肖像并清除全部穿搭记录、排除项和反馈？')) return;
+                    if (key === 'exclude' && !confirm('不再使用这套造型？重置衣橱可恢复。')) return;
+                    update(key);
+                },'secondary'));
+            }
+            const photo = actor.querySelector('.identity-photo');
+            if (photo && action) {
+                photo.src = '/v2/identity/portrait?revision=' + value.revision;
+                actor.classList.add('portrait-view');
+            } else if (action && !photo) {
+                location.reload();
+            }
+        } catch {
+            hint.textContent = '未能同步形象。请重新展开衣橱核实。';
+        } finally {
+            result.inert = false;
+            busy = false;
+        }
+    };
+    panel.ontoggle = () => { if (panel.open) update(); };
+    return panel;
 }

@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
+import re
 import secrets
 import subprocess
 from datetime import datetime, timezone
@@ -17,6 +19,62 @@ from .mac_file_shares import walk
 from .service import fail
 
 PLANNED_EXTENSIONS = (".txt", ".md", ".csv", ".json")
+
+
+APP_ROOTS = (Path("/Applications"), Path("/System/Applications"), Path("/System/Applications/Utilities"),
+             Path.home() / "Applications")
+
+
+def installed_apps():
+    """Only immediate, unambiguous GUI bundles. Never interpret input as a path or command."""
+    apps = {}
+    for root in APP_ROOTS:
+        try:
+            if root.resolve(strict=True) != root:
+                continue
+            entries = sorted(root.iterdir(), key=lambda item: item.name.casefold())
+        except (OSError, RuntimeError):
+            continue
+        for app in entries[:500]:
+            if app.suffix != ".app" or not app.stem.isprintable() or not 1 <= len(app.stem) <= 90:
+                continue
+            try:
+                info = app/"Contents"/"Info.plist"
+                if info.resolve(strict=True) != info or not info.is_file() or info.stat().st_size > 2**20:
+                    continue
+                with info.open("rb") as file:
+                    data = plistlib.load(file)
+                bundle = data.get("CFBundleIdentifier") if isinstance(data, dict) else None
+                if (not isinstance(bundle,str) or not re.fullmatch(r"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)+",bundle)
+                        or data.get("CFBundlePackageType") != "APPL" or data.get("LSBackgroundOnly")):
+                    continue
+            except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException):
+                continue
+            key = app.stem.replace(" ", "").casefold()
+            apps[key] = None if key in apps else dict(name=app.stem, bundle_path=str(app), bundle_id=bundle)
+    return [a for a in apps.values() if a]
+
+
+def launch_identity(name):
+    """Pin an explicit single-app launch. A moved/replaced application requires a fresh choice."""
+    for app in installed_apps():
+        if name == app["name"]:
+            try:
+                metadata = Path(app["bundle_path"]).stat()
+                return [app["bundle_id"], metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns]
+            except OSError:
+                return None
+    return None
+
+
+def application_grants(config):
+    grants = list(config.get("mac_allowed_apps", []))
+    if config.get("mac_execute") and config.get("mac_installed_apps"):
+        from .home_desktop import _APPLICATIONS
+        for app in installed_apps():
+            if app["bundle_id"] == _APPLICATIONS.get(app["name"],app["bundle_id"]):
+                grants.append(app["bundle_path"])
+    return grants
 
 
 class MacBridge:
@@ -119,6 +177,7 @@ class MacBridge:
             "desktop_guard": bool(helper and helper.get("desktop_guard") is True),
             "desktop_vision": bool(helper and helper.get("desktop_vision") is True),
             "desktop_prepare": bool(helper and helper.get("desktop_prepare") is True),
+            "desktop_practice": bool(helper and helper.get("desktop_practice") is True),
             "home_window_ocr": bool(helper and helper.get("home_window_ocr") is True),
             "wechat_read": native_chat and helper.get("wechat_read") is True,
             "wechat_send": native_chat and helper.get("wechat_send") is True,
@@ -128,7 +187,7 @@ class MacBridge:
             "input_injection": False,
             "screen_capture": False,
             "execute_action_available": bool(
-                config.get("mac_execute") and config.get("mac_allowed_apps")
+                config.get("mac_execute") and (config.get("mac_allowed_apps") or config.get("mac_installed_apps"))
             ),
             "file_create_action_available": bool(
                 config.get("mac_file_write") and config.get("mac_allowed_paths")
@@ -136,32 +195,14 @@ class MacBridge:
         }
 
     def applications(self):
-        allowed = set(self._config().get("mac_allowed_apps", []))
-        discovered = {}
-        roots = (Path("/Applications"), Path("/System/Applications"))
-        for root in roots:
-            if not root.is_dir():
-                continue
-            try:
-                entries = sorted(root.iterdir(), key=lambda path: path.name.casefold())
-            except OSError:
-                continue
-            for item in entries[:500]:
-                if item.suffix != ".app":
-                    continue
-                bundle = item.stem
-                discovered[bundle] = {
-                    "name": bundle,
-                    "bundle_path": str(item),
-                    "allowed": bundle in allowed or str(item) in allowed,
-                }
-                if len(discovered) >= 200:
-                    break
-        return {
-            "applications": list(discovered.values()),
-            "allowlist_count": len(allowed),
-            "launch_available": bool(self._config().get("mac_execute") and allowed),
-        }
+        config = self._config()
+        allowed = set(config.get("mac_allowed_apps", []))
+        all_installed = bool(config.get("mac_execute") and config.get("mac_installed_apps"))
+        apps = installed_apps()
+        for app in apps:
+            app["allowed"] = all_installed or bool(allowed.intersection(app.values()))
+        return {"applications": apps, "allowlist_count": len(allowed),
+                "launch_available": bool(config.get("mac_execute") and (allowed or all_installed))}
 
     def open_app(self, name, *, desktop_revision=None):
         revision = self.require_desktop(desktop_revision)
@@ -178,11 +219,13 @@ class MacBridge:
                 flag, target = "-a", applications[name]
             else:
                 flag, target = "-b", name
-        elif applications.get(name) in allowed:
+        elif name in applications and (config.get("mac_installed_apps") or applications[name] in allowed):
             flag, target = "-a", applications[name]
         else:
             fail(403, "application_outside_allowlist")
         self.require_desktop(revision)
+        if self._config() != config:
+            fail(409, "home_preferences_changed")
         try:
             process = subprocess.run(
                 ["/usr/bin/open", flag, target],

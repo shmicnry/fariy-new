@@ -54,7 +54,10 @@ function contactFrequencyHint(mode, {daily_limit: daily, weekly_limit: weekly}) 
 
 export function resourceLines(data) {
     if (!data.active) return ['当前设备未启用居家活动'];
-    const outcomes = {text_extracted: '已读到正文', source_indexed: '已收录', book_extract_failed: '解析失败',
+    const outcomes = {video_candidates: '找到候选', playback_progress_verified: '已核实播放进度',
+        public_login: '需登录，已停止', public_verification: '需验证，已停止', video_timeout: '加载超时',
+        browser_unavailable: '浏览器组件不可用', feed_verified: '已核实作品页面', game_finished:'已完成一局',
+        no_new_source:'没有新内容', payment_required:'遇到付费内容，已停止', text_extracted: '已读到正文', source_indexed: '已收录', book_extract_failed: '解析失败',
         no_media_evidence: '缺少证据', media_extract_failed: '提取失败',
         reader_only_format: '仅可阅读', home_source_too_large: '超出大小限制'};
     return [
@@ -65,12 +68,106 @@ export function resourceLines(data) {
         ...data.recent.map(p => [
             new Date(p.at).toLocaleString('zh-CN'),
             p.goal === p.selected ? p.goal : p.goal + ' → ' + p.selected,
-            p.verified ? p.selected + '已验证' : p.status === 'completed' ? '待核实' : states[p.status] || '待核实',
+            p.status === 'blocked' && p.attempts.some(a => ['站内搜索','隔离播放','公开检索'].includes(a.method)) ?
+                '已停止' : p.verified ? p.selected + '已验证' : p.status === 'completed' ? '待核实' : states[p.status] || '待核实',
             p.missing.length ? '缺少素材 · ' + p.missing.join('、') : '',
             p.learned ? '参考了以往经验' : '',
             ...p.attempts.map(a => a.method + ' ' + (outcomes[a.result] || '待核实'))
         ].filter(Boolean).join(' · '))
     ];
+}
+
+const origin = {explore:'自主探索', reuse:'复用', transfer:'迁移', repair:'自主修复',
+    revalidate:'版本复核', correct:'已纠正', failed:'验证未通过'};
+const levels = {candidate:'待复验',verified:'已验证',recheck:'需重新核实'};
+
+export function softwareLines(item) {
+    return [
+        item.application + ' · ' + item.goal,
+        (levels[item.level] || levels.recheck) + ' · ' + (origin[item.origin] || '待复核') + ' · ' + item.evidence + ' 次证据',
+        item.proof, item.steps.join(' → '),
+        '上次观察 ' + item.observations + ' 次，操作 ' + item.attempts + ' 步，复用 ' + item.reused + ' 步，修复 ' + item.repairs + ' 步'
+    ].filter(Boolean);
+}
+
+function softwarePanel({section, note, select, input, bar, ui}) {
+    const {el, api, button, confirmButton} = ui;
+    const group = section('软件技能');
+    group.classList.add('software-center');
+    const output = el('div'), message = note('');
+    message.setAttribute('role', 'status');
+    let busy = false;
+    const run = async change => {
+        if (busy) return false;
+        busy = true;
+        refresh.disabled = true;
+        message.textContent = change ? '正在核对…' : '正在读取技能…';
+        try {
+            const result = change ? await change() : '';
+            const data = await api('home/software');
+            output.replaceChildren();
+            message.textContent = result || '';
+            if (data.desktop?.running || data.desktop?.paused || !data.latest) {
+                if (data.desktop) output.append(note(data.desktop.summary));
+            } else output.append(note('上次练习 · ' + data.latest));
+            if (data.active && data.applications.length && !data.desktop?.paused) {
+                const fields = el('fieldset');
+                fields.append(el('legend', '新练习'));
+                if (!data.learning) fields.append(note('学习已关闭。本次操作不会产生新技能。'));
+                const app = select(fields, '应用', Object.fromEntries([['', '请选择应用'], ...data.applications.map(a => [a,a])]));
+                const goal = select(fields, '目标', data.goals);
+                const suggestion = note('');
+                const suggest = () => {
+                    const name = data.recommended?.[goal.value];
+                    suggestion.textContent = name ? '根据已验证的方法，建议使用 ' + name + '。' : '';
+                };
+                goal.addEventListener('change', suggest);
+                suggest();
+                fields.append(suggestion);
+                const term = input(fields, '公开关键词、标题或栏目');
+                term.maxLength = 80;
+                term.autocomplete = 'off';
+                term.spellcheck = false;
+                const submit = button('提交练习', () => {
+                    if (!app.value || !term.value.trim()) {
+                        message.textContent = '请选择应用并填写目标。';
+                        return false;
+                    }
+                    const request = {application: app.value, goal: goal.value, subject: term.value.trim()};
+                    return run(async () => {
+                        const task = await api('home/software/practice', 'POST', request);
+                        if (task.status === 'awaiting_approval' && ui.requests) await ui.requests.open();
+                        return task.status === 'queued' ? '已排队，等待空闲。' : '请在求助中核对本次操作。';
+                    });
+                });
+                fields.append(note('搜索词可能发送给目标应用，请勿输入账号、口令或私人资料。'), submit);
+                output.append(fields);
+            } else output.append(note(data.desktop?.paused ? '已接管 Mac。可在桌面操作区解除接管。' :
+                '请核实居家活动、桌面操作和 Mac 应用授权范围。'));
+            if (!data.skills.length) output.append(note('还没有通过验证的操作记录。'));
+            for (const item of data.skills) {
+                const [title, state, ...lines] = softwareLines(item);
+                const row = el('article', undefined, 'software-method');
+                const edit = (op, success) => run(async () => {
+                    await api('home/software/' + encodeURIComponent(item.id) + '/' + op, 'POST', {revision:item.revision});
+                    return success;
+                });
+                row.append(bar(el('strong', title), el('span', state, 'software-evidence')), ...lines.map(note), bar(
+                    confirmButton('纠正', '停用这个方法', '丢弃旧步骤及迁移副本。下次练习将重新探索。', () => edit('correct','下次将重新探索。'), 'secondary'),
+                    confirmButton('遗忘', '遗忘该技能', '同时清除依赖它的迁移副本。保留任务历史。', () => edit('forget','已遗忘该方法。'))));
+                output.append(row);
+            }
+        } catch {
+            output.replaceChildren();
+            message.textContent = '未能核实，请检查后端版本和任务记录后再试。';
+            return false;
+        } finally {
+            refresh.disabled = false;
+            busy = false;
+        }
+    };
+    const refresh = button('查看与刷新技能', () => run(), 'secondary');
+    group.append(refresh, message, output);
 }
 
 export async function homePanel(ui, config) {
@@ -157,6 +254,7 @@ export async function homePanel(ui, config) {
             }
         }, 'secondary');
         plans.append(refresh, output);
+        softwarePanel({section, note, select, input, bar, ui});
     }
 
     const update = async (path, method = 'POST', data) => {

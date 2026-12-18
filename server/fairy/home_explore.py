@@ -259,6 +259,22 @@ def _reserve(home, active, sources, current, activity, url, task):
                 del pool[chosen[1]]
             if not choices:
                 return _denied(task, "no_new_source")
+            if task is None and not activity and choices[0][2] == "home_source_unavailable":
+                from . import desktop_control, home_video
+                kind = choices[0][0]
+                alternative = resource_plan.alternative(home.db, s, active, kind, current, sources)
+                if alternative:
+                    plan = alternative["resource_plan"]
+                    desktop = {}
+                    if plan.get("public_video"):
+                        desktop.update(desktop_revision=desktop_control.require_available(s), desktop_started_at=now())
+                    row = home.db.add(s, "owner", "home_activity", dict(
+                        activity=kind, action="explore", autonomous=True, decided_by="resources",
+                        reason="用已授权的其他工具继续当前活动。", resource_plan=plan, **desktop), "running")
+                    row.created_at = current.isoformat()
+                    return row.id, kind, "", None, [], plan, alternative
+                if kind == "video" and (gap := home_video.permission_gap(home.db, s, active, current)):
+                    choices[0] = (kind, "", gap)
             if (choices[0][2] == "home_source_unavailable" and not activity and task is None
                     and any(a.activity == "game" for _, a, _ in
                             home._options(s, active, current, True, resource_plan.SHELF))):
@@ -282,7 +298,7 @@ def _reserve(home, active, sources, current, activity, url, task):
             "running",
         )
         row.created_at = current.isoformat()
-        return row.id, activity, key, error, choices, plan
+        return row.id, activity, key, error, choices, plan, None
 
 
 def _fence(s, plan, task, kind, key):
@@ -398,13 +414,16 @@ def explore_next(home, *, current=None, activity=None, url=None, task=None):
     reservation = _reserve(home, prefs, sources, current, activity, url, task)
     if not reservation:
         return None
-    rid, kind, key, code, choices, plan = reservation
+    rid, kind, key, code, choices, plan, alternative = reservation
     try:
         home._live(rid, prefs.revision)
         with home.db.sessions() as s:
             _check_task(s, task, kind, url)
             require_tool(s, "life", "learn")
             require_tool(s, "life", "import")
+        if alternative:
+            details = home._alternative(rid, prefs, alternative)
+            return home._finish(rid, prefs.revision, details, None)
         if code:
             fail(422, code)
         check_resources(home)

@@ -309,6 +309,7 @@ class Config(Strict):
     pet_skin: Literal["builtin", "live2d", "vrm"] = "builtin"
     pet_model_url: str = Field(default="", max_length=2000)
     mac_execute: bool = False
+    mac_installed_apps: bool = Field(False, strict=True)
     mac_file_write: bool = False
     autonomous_paid: bool = False
     mac_allowed_apps: list[str] = Field(default_factory=list, max_length=16)
@@ -888,6 +889,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             capabilities = chat_actions(True) if dialogue and attachment is None else {}
             if capabilities:
                 context["ability_facts"] = capability_center.compact(capabilities)
+                if look := await asyncio.to_thread(wardrobe.active, db):
+                    context["current_appearance"] = look
                 if not in_call or language_hint:
                     # A queued call may outlive a pause or a forget request.
                     profile = await asyncio.to_thread(language_dialogue.read, db)
@@ -1131,6 +1134,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         return embodiment.project(service, duplex, file_root, mac_bridge)
 
     register_mobile_status(api, db, app.state.worker_state_dir, file_owner)
+    from . import wardrobe
+    wardrobe.register(api, db, file_owner, router)
     growth_api.register(api, db, file_owner, app.state.worker_state_dir, lambda: chat_actions(True))
     api.add_exception_handler(RequestValidationError, validation_error)
 
@@ -1159,7 +1164,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 part: (root / f"fairy-{part}.png").is_file()
                 for part in ("character", "blink", "speak")
             },
-            "identity_portrait": bool(os.getenv("FAIRY_DATA_ROOT") and (Path(os.environ["FAIRY_DATA_ROOT"]) / "identity/avatar/portrait.png").is_file()),
+            "identity_portrait": bool(wardrobe.active(db)) or bool(os.getenv("FAIRY_DATA_ROOT") and (Path(os.environ["FAIRY_DATA_ROOT"]) / "identity/avatar/portrait.png").is_file()),
             "text_model": bool(model_settings.runtime()["ollama_model"]),
             "primary_provider": "ollama",
             "cloud_fallback_configured": model_settings.public()["cloud_ready"],
@@ -1221,7 +1226,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 else "local_character_vector_hybrid"
             ),
             "semantic_model": semantic.configuration()["model"],
-            "wardrobe_rendering": False,
+            "wardrobe_rendering": True,
         }
 
     @api.get("/models/config")
@@ -1809,6 +1814,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     @api.get("/identity/portrait")
     def identity_portrait():
+        if result := wardrobe.portrait(db):
+            return result
         root = os.getenv("FAIRY_DATA_ROOT")
         path = Path(root) / "identity/avatar/portrait.png" if root else None
         if not path or not path.is_file():

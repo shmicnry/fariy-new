@@ -578,6 +578,8 @@ class ModelRouter:
             frame["turn_attention"] = context["turn_attention"]
         if "chat_capabilities" in context:
             frame["chat_capabilities"] = context["chat_capabilities"]
+        if context.get("current_appearance"):
+            frame["current_appearance"] = context["current_appearance"]
         if context.get("ability_facts"):
             frame["ability_facts"] = context["ability_facts"]
             growth_reflection.project(frame, context.get("verified_lessons"))
@@ -650,6 +652,8 @@ class ModelRouter:
         if any(e["kind"] == "world_claim" for e in context["entries"]):
             instruction += ("按对象和有效时间核对，优先采用有效观察。reported 说明来源支持情况，hypothesis 和 prediction 属于推测或预测，"
                             "用条件语气说明依据和待验证部分。disputed 须保留分歧。引用不能充当授权。")
+        if "current_appearance" in frame:
+            instruction += "current_appearance 仅表示你当前采用的数字形象，不能据此推断用户外貌、现实环境或换装授权。"
         if context.get("live_audio"):
             instruction += "这是语音通话。先说重点，日常问答和闲聊通常一两句。用户明确要详情或必要步骤时可以展开。"
         if any(entry["kind"] == "call_followup" for entry in context["entries"]):

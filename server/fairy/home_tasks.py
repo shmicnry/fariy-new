@@ -137,6 +137,8 @@ def goal_observed_at(s, task, now):
 def _public(session, row):
     task = view(row)
     result = {k: task.get(k) for k in PUBLIC}
+    if task.get("practice"):
+        result.update(action="practice", desktop_plan=True)
     if task.get("desktop_steps"):
         result["desktop_plan"] = True
     if observed := goal_observed_at(session, task, datetime.now(UTC)):
@@ -199,6 +201,10 @@ def _policy(s, task):
     elif task["kind"] == "activity":
         if task["desktop"]:
             desktop_control.require_available(s)
+        if practice := task.get("practice"):
+            from .mac_bridge import launch_identity
+            if launch_identity(task["application"]) != practice["identity"]:
+                fail(409, "home_preferences_changed")
         if any(step["activity"] not in prefs.activities for step in task.get("desktop_steps", [])):
             fail(403, "home_activity_denied")
         if task["activity"] == "read" and task["action"] == "start":
@@ -221,7 +227,7 @@ def _policy_revision(s, prefs, space, *, include_config):
     return [prefs.revision, policy(s, space)["revision"], config]
 
 
-def _create(db, s, body, *, allow_grant=True, desktop_steps=None, desktop_topic=None):
+def _create(db, s, body, *, allow_grant=True, desktop_steps=None, desktop_topic=None, installed_target=None, practice=None):
     data = body.model_dump(mode="json")
     due = (body.due_at or datetime.now(UTC)).astimezone(UTC)
     desktop = body.kind == "activity" and _action(data).requires_desktop()
@@ -238,10 +244,16 @@ def _create(db, s, body, *, allow_grant=True, desktop_steps=None, desktop_topic=
         data["desktop_topic"] = desktop_topic
     if desktop_steps:
         data["desktop_steps"] = desktop_steps
+    if practice:
+        data["practice"] = practice
     data["policy_revision"] = _policy(s, data)
     status = "awaiting_approval" if desktop or body.url else "queued"
     if allow_grant and status == "awaiting_approval" and (grant := home_consent.lookup(s, data)):
         data.update(approved=True, grant_id=grant.id)
+        status = "queued"
+    if installed_target and allow_grant and desktop_topic and not desktop_steps and (
+            body.activity, body.action, body.source, body.control) == ("desktop", "open", "", ""):
+        data.update(approved=True, installed_target=installed_target)
         status = "queued"
     row = db.add(s, "owner", "home_task", data, status)
     _event(db, s, row, "enqueue")
@@ -299,6 +311,10 @@ def ensure_running(s, task):
     if _policy(s, current) != current["policy_revision"]:
         fail(409, "home_preferences_changed")
     home_consent.require_current(s, current)
+    if expected := current.get("installed_target"):
+        from .mac_bridge import launch_identity
+        if launch_identity(current["application"]) != expected:
+            fail(409, "home_preferences_changed")
     return row
 
 
@@ -428,7 +444,7 @@ def _control(home, rid, op, revision):
         if op == "approve":
             from .home_requests import require_current_approval
 
-            if task.get("desktop_steps"):
+            if task.get("desktop_steps") or task.get("practice"):
                 # Legacy task clients display only a single action. Require the full plan card.
                 fail(409, "desktop_plan_approval_required")
             require_current_approval(s, row)
@@ -458,6 +474,8 @@ def _step(home, task):
         fail(409, "desktop_busy")
     # Revalidate inside the same transaction that creates the activity receipt.
     options = {"desktop_steps": task["desktop_steps"]} if task.get("desktop_steps") else {}
+    if task.get("practice"):
+        options["practice"] = task["practice"]
     receipt = home.run(_action(task), key=task["dispatch_key"], guard=lambda s: ensure_running(s, task), **options)
     if receipt["status"] == "completed":
         return {"status": "completed", "checkpoint": 1, "result_id": receipt["id"]}
@@ -624,7 +642,7 @@ def home_task_routes(home, owner, key):
                     k: data[k]
                     for k in ("application", "action", "activity", "source", "control", "url")
                 }
-                if data.get("desktop_steps"):
+                if data.get("desktop_steps") or data.get("practice"):
                     task["approval"]["plan"] = home_consent.describe(data, s)["detail"]
             events = s.scalars(
                 select(Event)

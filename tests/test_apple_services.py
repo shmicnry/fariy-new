@@ -142,6 +142,7 @@ def test_notification_fallback_and_authority(owner_app, apple, monkeypatch):
     monkeypatch.setattr(push.initiative, "_pause_reason", lambda *a,**kw:None)
     push.deliver_pending(db)
     assert sent[-1]["route"]=="tasks"
+    assert all(p["aps"]["mutable-content"] == 1 for p in sent)
     assert client.delete("/v2/initiative/devices/"+device["device_id"]).is_success
     with db.tx() as s:
         assert not s.get(Record,push._id(device["device_id"]))

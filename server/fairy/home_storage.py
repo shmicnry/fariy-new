@@ -46,7 +46,7 @@ VIEWS = {
         "通用",
         (
             "daily_minutes pet_enabled pet_skin mac_execute mac_file_write "
-            "mac_allowed_apps autonomy_enabled autonomy_daily_minutes autonomy_daily_items "
+            "mac_installed_apps mac_allowed_apps autonomy_enabled autonomy_daily_minutes autonomy_daily_items "
             "autonomy_topic_enabled autonomy_topics source_refresh_enabled source_refresh_interval_hours"
         ),
     ),

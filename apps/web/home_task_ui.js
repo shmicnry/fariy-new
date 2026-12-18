@@ -42,6 +42,7 @@ export async function taskPanel({ui, space, state, bar, note, section, select, i
     const prefs = state.preferences;
     const knowledge = state.knowledge.filter(item => (item.space || 'life') === space);
     const title = task => {
+        if (task.action === 'practice') return '软件技能练习';
         if (desktopPlan(task)) return 'Mac 桌面操作计划';
         if (task.kind === 'learn') {
             const source = knowledge.find(item => item.id === task.knowledge_id);

@@ -467,8 +467,15 @@ class HomeService(Service):
             summary=f"{result['application']} {message}",
         )
 
+    def _alternative(self, rid, prefs, alternative):
+        from . import home_video
+        plan = alternative["resource_plan"]
+        if plan.get("public_video"):
+            return home_video.perform(self, rid, prefs, plan)
+        return alternative
+
     def _finish(self, rid, revision, details, code, *, playback_stage=None, source="",
-                application="", task_owned=False):
+                application="", task_owned=False, practice_guard=None):
         from .home_study import has_direction
 
         with self.db.tx() as s:
@@ -477,6 +484,29 @@ class HomeService(Service):
                 return _activity(row)
             prefs, host = preferences(s)
             activity = view(row)["activity"]
+            method = details.pop("_method", None)
+            if practice_guard:
+                from . import software_skills
+                try:
+                    practice_guard(s)
+                    if method and not software_skills.valid(s, prefs, method):
+                        code = "home_stopped"
+                except HTTPException:
+                    code = "home_stopped"
+            public = details.get("resource_plan", {}).get("public_video")
+            if public:
+                from . import home_video
+                if not prefs.enabled or not home_video.valid(self.db, s, prefs, details["resource_plan"]):
+                    code = "home_stopped"
+            if details.get("source_ids") and details.get("verification") == "text_extracted":
+                from . import resource_plan, home_requests
+                from .home_media import _library_state
+                source = s.get(Record, details["source_ids"][0])
+                _, ratings = _library_state(s, [details["source"]])
+                if (not source or source.status != "active" or ratings.get(details["source"]) == -1
+                        or has_direction(s) or "read" in home_requests.blockers(s)
+                        or not resource_plan.current(s, prefs, details["resource_plan"])):
+                    code = "home_stopped"
             reading = details.pop("_book", None)
             if reading:
                 if plan := details.get("resource_plan"):
@@ -517,7 +547,15 @@ class HomeService(Service):
                     verification="desktop_interrupted" if code == "desktop_interrupted" else "interrupted",
                     finished_at=now(),
                 )
+            elif public and not code:
+                status = "completed" if details["verification"] in ("playback_progress_verified", "feed_verified") else "blocked"
+                if details["verification"] in ("public_login", "public_verification", "payment_required",
+                                              "browser_unavailable"):
+                    ask(self.db, s, activity, details["verification"], operation="discover")
+                _change(row, status, **details, finished_at=now())
             elif code:
+                if practice_guard and method and method.get("source"):
+                    software_skills.demote(self.db, s, s.get(Record, method["source"][0]), "failed")
                 # The queue creates its own card with the final task revision.
                 # Never attach a new task to a previous, possibly refused request.
                 if task_owned and not uncertain:
@@ -526,7 +564,10 @@ class HomeService(Service):
                     message = ask(
                         self.db, s, activity, "outcome_unknown" if uncertain else code,
                         source=source if code == "home_source_unavailable" else "",
-                        operation=view(row).get("action", ""), application=application,
+                        operation=("discover" if activity == "video" and view(row).get("autonomous")
+                                   and code in ("application_outside_allowlist", "source_host_not_allowed") and not source
+                                   and view(row).get("action") == "explore" else view(row).get("action", "")),
+                        application=application,
                     )
                 diagnostic = {}
                 if (
@@ -555,7 +596,11 @@ class HomeService(Service):
                         kind="read",
                     )
                     details["source_ids"] = [info["id"]]
-                _resolve(s, activity, operation=view(row).get("action", ""), application=application)
+                if practice_guard:
+                    if method:
+                        software_skills.remember(self.db, s, method, row.id)
+                else:
+                    _resolve(s, activity, operation=view(row).get("action", ""), application=application)
                 _change(row, "completed", **details, finished_at=now())
             self.db.emit(s, "owner", "home.activity_finished", {"id": rid, "status": row.status})
             return _activity(row)
@@ -583,11 +628,16 @@ class HomeService(Service):
         options = choices(prefs, _automatic_history(s), blocked, feedback, current)
         return prioritize(s, options, current, feedback, prefs) or []
 
-    def run(self, request=None, *, key=None, current=None, guard=None, desktop_steps=None):
+    def run(self, request=None, *, key=None, current=None, guard=None, desktop_steps=None, practice=None):
         live_clock = current is None
         current = current or datetime.now(UTC)
         auto = request is None
         decision = {}
+        alternative = None
+        if practice:
+            if auto or not guard or desktop_steps or request.activity != "desktop" or request.action != "observe":
+                fail(409, "desktop_plan_approval_required")
+            decision["practice_goal"] = practice["goal"]
         if desktop_steps:
             from .desktop_plan import labels
 
@@ -630,6 +680,9 @@ class HomeService(Service):
             prefs = check_enabled(s)
             if guard is not None:
                 task = guard(s)
+                if practice and (not isinstance(task, Record) or view(task).get("practice") != practice
+                                 or view(task)["application"] != request.application):
+                    fail(409, "desktop_plan_approval_required")
                 if request.action == "observe" and isinstance(task, Record) and task.kind == "home_task":
                     decision["desktop_topic"] = view(task).get("desktop_topic")
             if key:
@@ -671,15 +724,22 @@ class HomeService(Service):
                 if request.activity in resource_plan.SHELF:
                     if not any(a.activity == request.activity for _, a, _ in options):
                         return None
-                    fallback = resource_plan.select_idle(
+                    if request.activity not in resource_plan.available(s, inventory):
+                        alternative = resource_plan.alternative(self.db, s, prefs, request.activity, current, inventory)
+                    fallback = None if alternative else resource_plan.select_idle(
                         s, prefs, request, inventory,
                         lambda missing: self._options(s, prefs, current, busy or changed, missing))
-                    if fallback:
+                    if alternative:
+                        decision = {"decided_by": "resources", "resource_plan": alternative["resource_plan"]}
+                    elif fallback:
                         request, reason, plan = fallback
                         decision = {"decided_by": "resources", "resource_plan": plan}
                     else:
                         decision["resource_plan"] = resource_plan.observation(
                             s, prefs, request.activity, request.activity, [])
+                if request.activity in ("game", "douyin") and "resource_plan" not in decision:
+                    decision["resource_plan"] = resource_plan.observation(
+                        s, prefs, request.activity, request.activity, [])
             else:
                 reason = "主人本次指定"
             if (
@@ -714,7 +774,20 @@ class HomeService(Service):
         try:
             self._live(rid, prefs.revision)
             options = {"desktop_steps": desktop_steps} if desktop_steps else {}
-            details = self._perform(request, rid, prefs, history, auto, guard, **options)
+            if practice:
+                from . import software_skills
+                details = software_skills.perform(self, rid, prefs, guard, request.application, practice)
+                return self._finish(rid, prefs.revision, details, details.pop("_blocked", None),
+                                    application=request.application, task_owned=True, practice_guard=guard)
+            if alternative:
+                details = self._alternative(rid, prefs, alternative)
+            else:
+                details = self._perform(request, rid, prefs, history, auto, guard, **options)
+                if auto and request.activity in ("game", "douyin"):
+                    plan = decision["resource_plan"]
+                    plan["attempts"].append(dict(method="内置游戏" if request.activity == "game" else "浏览器",
+                                                 result=details.get("verification", "unverified")))
+                    details["resource_plan"] = plan
             return self._finish(rid, prefs.revision, details, None, application=request.application)
         except HTTPException as error:
             code = error.detail

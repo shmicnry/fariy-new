@@ -14,11 +14,14 @@ _STAGES = {
     "waiting": "正在等待页面稳定",
     "advancing": "正在切换作品",
     "verifying": "正在回读操作结果",
+    "replanning": "原步骤已变化，正在重新核实可用操作",
     "recovering": "前台短暂切换，正在核对原窗口",
     "acting": "正在执行已授权的操作",
     "scanning": "正在观察已授权窗口",
 }
 _RESULTS = {
+    "skill_found":"已找到匹配的结果。", "skill_selected":"已核对目标栏目。",
+    "skill_playing":"已核实目标的播放进度。", "skill_opened":"已核实正文页。",
     "feed_verified": "已核对作品页面，未核实观看时长或内容。",
     "feed_unverified": "未能核对全部作品页面，已停止切换。",
     "playback_unverified": "未能核实播放进度。",

@@ -193,6 +193,10 @@ def choices(prefs, history, blocked, feedback, current):
 
 
 HELP = {
+    "skill_unverified": "尝试了可用的操作，尚未取得目标已完成的证据。可以在软件技能中查看或重新学习。",
+    "skill_ambiguous": "当前界面的目标不唯一或显示不完整，已停止操作。",
+    "stale_control": "窗口内容持续变化，已停止，未使用旧控件。",
+    "control_unsupported": "这个控件没有提供可核实的操作方式。",
     "media_extract_failed": "未能提取可核对的文字，请检查格式和本地转写组件。",
     "public_article_unavailable": "页面没有可读取的公开正文，请提供有权使用的视频原件或字幕。",
     "public_https_url_required": "请提供公开的 HTTPS 链接。",
@@ -206,8 +210,8 @@ HELP = {
     "payment_required": "这一步需要付费，我已暂停。",
     "subscription_required": "这份内容需要订阅，我已暂停。",
     "verification_required": "页面要求本人完成验证，我已暂停。",
-    "public_login": "抖音公开页限制了访问，请提供有权分享的原视频或字幕。",
-    "public_verification": "抖音要求本人验证，我不会绕过。可以提供有权分享的原视频或字幕。",
+    "public_login": "抖音要求登录，我已停止。请只在官方页面登录。",
+    "public_verification": "抖音要求本人验证，我已停止。请只在官方页面处理。",
     "browser_unavailable": "请检查后端 Mac 的隔离浏览器组件。",
     "task_approval": "请在求助卡片中核对这次操作的范围。",
     "mac_execute_not_enabled": "请在 Mac 授权范围中开启应用启动。",

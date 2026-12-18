@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import desktop_control, home_consent, home_library, home_requests, home_spaces, link_fetch
+from . import software_skills, desktop_control, home_consent, home_library, home_requests, home_spaces, link_fetch
 from .home import HomeService, _change, check_enabled
 from .home_policy import Action, HomePreferences
 from .home_spaces import Space, require_tool
@@ -91,6 +91,18 @@ def home_routes(home: HomeService, owner, key):
         from .resource_plan import report
 
         return report(home, counts_only)
+
+    @router.get("/software")
+    def software():
+        return software_skills.report(home)
+
+    @router.post("/software/practice")
+    def train(body: software_skills.SoftwarePractice, k=Depends(key)):
+        return software_skills.submit(home, body, k)
+
+    @router.post("/software/{rid}/{operation}")
+    def manage_skill(rid: str, operation: Literal["forget", "correct"], body: home_requests.Revision):
+        return software_skills.manage(home, rid, operation, body.revision)
 
     @router.get("/desktop")
     def desktop():

@@ -1,3 +1,4 @@
+import './portrait.js';
 import {panelPair, character, trackMouth} from './workspace.js';
 import {explain} from './p1.js';
 
@@ -21,6 +22,29 @@ const orbLabels = {
     speaking: '回应中 · 可随时打断'
 };
 
+// Decode concurrently, drain in arrival order. A disconnected socket owns no future audio.
+export function decodeQueue() {
+    let pending = [];
+    return {
+        add(promise, consume) {
+            const slot = {consume};
+            const batch = pending;
+            batch.push(slot);
+            const settle = buffer => {
+                if (batch !== pending) return;
+                slot.ready = true;
+                slot.buffer = buffer;
+                while (batch === pending && batch[0]?.ready) {
+                    const next = batch.shift();
+                    next.consume(next.buffer);
+                }
+            };
+            promise.then(settle, () => settle(null));
+        },
+        reset() { pending = []; }
+    };
+}
+
 export async function renderDuplex(ui) {
     const {el, api, panel, button, controlLabel, validateFields, openDialog, closeDialog, showToast} = ui;
     let disposed = false;
@@ -37,6 +61,7 @@ export async function renderDuplex(ui) {
     let playing = null;
     let worksSnapshot = '';
     const queue = [];
+    const decoding = decodeQueue();
     const items = new Map();
     const works = new Map();
     const stale = () => disposed || (location.hash.slice(1) || 'overview') !== 'duplex';
@@ -46,7 +71,7 @@ export async function renderDuplex(ui) {
     stagePanel.append(statusRow);
     const stage = el('div', undefined, 'duplex-stage');
     stage.dataset.state = 'disconnected';
-    const actor = character(ui, {label:'全双工对话'});
+    const actor = character(ui, {label:'全双工对话'}, true, true);
     const orbWrap = el('div', undefined, 'duplex-orb-wrap');
     const orb = el('div', undefined, 'duplex-orb');
     orbWrap.append(
@@ -394,14 +419,14 @@ export async function renderDuplex(ui) {
             ack(item, msg.seq, false, 'failed');
             return
         }
-        audioCtx.decodeAudioData(bytes.buffer.slice(0)).then((buffer) => {
-            if (disposed || item.cancelled) {
+        decoding.add(audioCtx.decodeAudioData(bytes.buffer), buffer => {
+            if (!buffer || disposed || item.cancelled) {
                 ack(item, msg.seq, false);
                 return
             }
-            queue.push({playbackKey, seq: msg.seq, buffer, item});
+            queue.push({playbackKey, seq: msg.seq, buffer, item, track:msg.performance});
             pump();
-        }).catch(() => ack(item, msg.seq, false, 'failed'));
+        });
     }
     function pump() {
         if (playing || !queue.length || disposed) return;
@@ -418,7 +443,7 @@ export async function renderDuplex(ui) {
         const started = audioCtx.currentTime;
         actor.updateInteraction('speaking');
         stopMouth?.();
-        stopMouth = trackMouth(actor, next.buffer, () => playing?.src === src ? audioCtx.currentTime - started : null);
+        stopMouth = trackMouth(actor, next.buffer, () => playing?.src === src ? audioCtx.currentTime - started : null, next.track);
         src.onended = () => {
             if (playing?.src !== src) return;
             playing = null;
@@ -433,6 +458,7 @@ export async function renderDuplex(ui) {
         const item = itemFor(playbackKey);
         item.cancelled = true;
         if (playing && playing.playbackKey === playbackKey) {
+            stopMouth?.();
             try {
                 playing.src.stop();
             } catch { /* 已停止 */ }
@@ -478,6 +504,8 @@ export async function renderDuplex(ui) {
                 socket.close();
             } catch { /* 已关闭 */ }
         }
+        decoding.reset();
+        items.clear();
         queue.length = 0;
         stopMouth?.();
         if (playing) {
@@ -493,6 +521,7 @@ export async function renderDuplex(ui) {
     function dispose() {
         if (disposed) return;
         disposed = true;
+        actor.dispose();
         teardown();
         clearTimeout(flashTimer);
         if (audioCtx) {

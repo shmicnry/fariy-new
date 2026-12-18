@@ -53,6 +53,14 @@ def request(text, *, passive=False):
     return None
 
 
+def chrome_allowed(service, session, prefs):
+    config = next((view(r) for r in service.rows(session, "config") if r.status == "active"), {})
+    from .mac_bridge import application_grants
+    return bool(prefs.desktop_enabled and config.get("mac_execute") and
+                {"Google Chrome", "com.google.Chrome", "谷歌浏览器", "/Applications/Google Chrome.app"}.intersection(
+                    application_grants(config)))
+
+
 def _authorize(db, url, target):
     with db.sessions() as session:
         prefs = home.check_enabled(session)
@@ -64,9 +72,7 @@ def _authorize(db, url, target):
         service._require_source_allowed(session, url)
         if target != url:
             service._require_source_allowed(session, target)
-        config = next((view(r) for r in service.rows(session, "config") if r.status == "active"), {})
-        return bool(prefs.desktop_enabled and config.get("mac_execute") and
-                    {"Google Chrome", "com.google.Chrome", "谷歌浏览器"}.intersection(config.get("mac_allowed_apps", [])))
+        return chrome_allowed(service, session, prefs)
 
 
 def _read(db, url, deadline, visual):

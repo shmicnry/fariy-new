@@ -138,7 +138,7 @@ def _claim(db, now, *, configured=True):
                 attempts = previous.get("count", 0) + 1
                 receipts[device.id] = {"count": attempts, "after": (now + timedelta(seconds=min(900, 30 * 2 ** min(5, attempts)))).isoformat()}
                 row.payload = json.dumps(data)
-                packet = {"aps":{"alert":{"title":"Fairy", "body":"Fairy 给你发来一条消息。"}, "sound":"default"},
+                packet = {"aps":{"alert":{"title":"Fairy", "body":"Fairy 给你发来一条消息。"}, "sound":"default", "mutable-content":1},
                           "session_id":data["session_id"], "initiative_id":data["turn_id"]}
                 return row.id, device.id, device.revision, json.loads(device.payload), packet, attempts
 
@@ -206,7 +206,7 @@ def _event_packet(s, event, destination, now):
             return
         fields = dict(route="tasks", id=row.id)
         body = "你安排的任务已完成。" if row.status == "completed" else "有任务需要你确认。"
-    return dict(aps=dict(alert=dict(title="Fairy", body=body), sound="default"), **fields)
+    return dict(aps={"alert": {"title":"Fairy", "body":body}, "sound":"default", "mutable-content":1}, **fields)
 
 
 def _next_event(db, now):

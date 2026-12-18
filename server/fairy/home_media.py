@@ -135,7 +135,11 @@ def _read(home, source, key):
         != result["file_sha256"]
     ):
         fail(409, "home_source_unavailable")
-    content = result["text"]
+    details = _passage(result["text"], space, key, source["title"], last)
+    return dict(details, _book=(source, result, initial, space["revision"]))
+
+
+def _passage(content, space, key, title, last):
     fingerprint = hashlib.sha256(content.encode()).hexdigest()
     start = last["end"] if last.get("version") == fingerprint and last["end"] < len(content) else 0
     end = min(len(content), start + _READING_SIZE)
@@ -149,7 +153,6 @@ def _read(home, source, key):
     return {
         "source": key,
         "verification": "text_extracted",
-        "_book": (source, result, initial, space["revision"]),
         "media": {
             "state": "reading",
             "version": fingerprint,
@@ -159,7 +162,7 @@ def _read(home, source, key):
             "offset": offset,
             "length": len(sentence),
         },
-        "summary": f"读到《{source['title']}》第 {start + 1} 至 {end} 字，共 {len(content)} 字。"
+        "summary": f"读到《{title}》第 {start + 1} 至 {end} 字，共 {len(content)} 字。"
         + ("已读到末尾。" if end == len(content) else "下次从这里接着读。"),
     }
 
@@ -282,10 +285,12 @@ def _players(desktop):
     config = desktop.bridge._config()
     selected = {"music": [], "video": []}
     if config.get("mac_execute"):
+        from .mac_bridge import application_grants
+        grants = application_grants(config)
         for kind, players in _PLAYERS.items():
             for name in players:
                 try:
-                    desktop._target(kind, name, "", config.get("mac_allowed_apps", []))
+                    desktop._target(kind, name, "", grants)
                 except HTTPException as exc:
                     if exc.detail != "application_outside_allowlist":
                         raise
@@ -499,6 +504,18 @@ def perform_media(home, request, rid, prefs, history, autonomous, guard=None):
         return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
     initial = identity()
+    if autonomous and not request.source and not request.application and guard is None:
+        # Select before opening anything. Never try a second player after an uncertain input.
+        installed = desktop.bridge.applications()["applications"]
+        names = {item["name"] for item in installed}
+        players = [name for name in _players(desktop)[request.activity] if name in names]
+        if players:
+            from .home_desktop import _target_names
+            order = list(_target_names(request.activity, path))
+            if path.suffix.lower() in _NATIVE:
+                order.insert(0, "QuickTime Player")
+            selected = next(name for name in order if name in players)
+            request = request.model_copy(update={"application":selected})
 
     def live(*, before_input=False):
         if before_input:
@@ -519,7 +536,14 @@ def perform_media(home, request, rid, prefs, history, autonomous, guard=None):
         desktop_control.progress(home.db, rid, stage)
 
     progress("opening")
-    return _play(desktop, request, key, source, live, title_unique, status.get("quicktime_control"), progress)
+    result = _play(desktop, request, key, source, live, title_unique, status.get("quicktime_control"), progress)
+    if autonomous and request.application and guard is None:
+        with home.db.sessions() as s:
+            plan = view(home.get(s, rid, "home_activity")).get("resource_plan")
+        if plan:
+            plan["attempts"].append(dict(method=request.application, result=result["verification"]))
+            result["resource_plan"] = plan
+    return result
 
 
 class Rating(BaseModel):

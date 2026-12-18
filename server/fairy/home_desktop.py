@@ -12,7 +12,7 @@ from pathlib import Path
 from .bridge_process import run_bridge
 from .document_extract import mac_bridge_helper
 from .home_storage import EXTENSIONS, FairyHome, _media_kind
-from .mac_bridge import MacBridge
+from .mac_bridge import MacBridge, application_grants
 from .service import fail
 
 # The helper independently checks activity, target, document origin and key mapping.
@@ -287,7 +287,9 @@ class HomeDesktop:
             home = getattr(self.bridge.service, "storage", None) or FairyHome()
             media = _media_file(activity, path, config.get("mac_allowed_paths", []), home)
         name, bundle, app_path = self._target(
-            activity, application, media.get("path"), config.get("mac_allowed_apps", [])
+            activity, application, media.get("path"),
+            application_grants(config) if action in ("open", "observe") or activity in ("music", "video", "douyin", "read")
+            else config.get("mac_allowed_apps", [])
         )
         if player and app_path:
             # V7 only accepts bundle-pinned play_file. Do not silently widen

@@ -55,7 +55,9 @@ def test_pointed_label_requires_a_matching_region_in_this_frame(owner_app):
             await call._turn_body("这瓶水的品牌和容量是什么", "audio", 1)
             assert seen[-1]["point"] == [.8, .4] and requests[-1]["describe"]
             assert "1500" in spoken[-1] and "清泉牌" in spoken[-1] and "550" not in spoken[-1]
-            assert "1500" not in str(call.scene.latest())
+            history = call.scene.latest()
+            assert history and isinstance(history["at"], (float, int))
+            assert "1500" not in str({k:v for k,v in history.items() if k != "at"})
             frame.update(point_x=.2, volume_labels=["550ml"], label_regions=[RIGHT])
             await call._turn_body("这是什么牌子，多少毫升", "audio", 1)
             assert "清泉牌" in spoken[-1] and "550" not in spoken[-1] and "看清" in spoken[-1]
