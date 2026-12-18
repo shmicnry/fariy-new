@@ -97,7 +97,8 @@ def _research(reply):
 
 def _weather(reply):
     body, _, source = reply.partition("\n\n")
-    if not source.startswith("[预报来源：Open-Meteo]"):
+    from .weatherkit import MARK
+    if source != MARK and not source.startswith("[预报来源：Open-Meteo]"):
         return
     title, *days = body.splitlines()
     if days:
@@ -107,7 +108,7 @@ def _weather(reply):
         blocks = [dict(kind="metrics", rows=[["预计", condition], ["最低", low], ["最高", high]])]
     else:
         return
-    blocks.append(dict(kind="text", text="预报来源：Open-Meteo"))
+    blocks.append(dict(kind="text", text=MARK if source == MARK else "预报来源：Open-Meteo"))
     return checked("weather", title.rstrip("："), blocks)
 
 
@@ -233,6 +234,6 @@ def build(words: str, reply: str, route: dict, *, force: bool = False) -> dict |
                 ])
         if words.strip().lower().startswith(("分析k线", "分析日线")):
             return _history(words, reply)
-    if provider == "open-meteo":
+    if provider in ("open-meteo", "weatherkit"):
         return _weather(reply)
     return _generic(reply, force)

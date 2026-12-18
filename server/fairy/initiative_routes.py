@@ -2,7 +2,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from . import initiative, initiative_push
 
@@ -22,6 +22,7 @@ class Preferences(BaseModel):
 
 class Installation(BaseModel):
     device_id: UUID
+    scheduled: dict[UUID, AwareDatetime] | None = Field(None, max_length=512)
     token: str = Field(pattern=r"^(?:[a-fA-F0-9]{2}){16,100}$")
     environment: Literal["production", "sandbox"]
 
@@ -53,7 +54,8 @@ def contact_routes(db, owner):
 
     @router.put("/devices")
     def register(body: Installation):
-        initiative_push.register(db, str(body.device_id), body.environment, body.token.lower())
+        initiative_push.register(db, str(body.device_id), body.environment, body.token.lower(),
+                                 body.model_dump(mode="json")["scheduled"])
         return {"registered": True}
 
     @router.delete("/devices/{device_id}")

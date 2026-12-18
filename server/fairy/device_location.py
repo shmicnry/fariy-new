@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import re
 from typing import Literal
 
+from . import weatherkit
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
@@ -191,11 +192,11 @@ async def location_answer(location, question, forecasts, *, prefer_current=False
         if prefer_current and day == "今天" and count == 1:
             answer = await forecasts.current_temperature(city)
             if answer:
-                return answer, {**route, "provider": "open-meteo", "weather_city": city, "current": True}
+                return answer, {**route, "provider": weatherkit.provider(answer), "weather_city": city, "current": True}
             return f"手机返回的城市是{city}，但暂时没查到最新气温。", {**route, "forecast_missing": True}
         reply = await forecasts.reply(city, day, count)
         if reply:
-            return reply, {**route, "provider": "open-meteo", "weather_city": city, "weather_day": day, "forecast_days": count}
+            return reply, {**route, "provider": weatherkit.provider(reply), "weather_city": city, "weather_day": day, "forecast_days": count}
         return f"手机定位到{city}，但暂时没取到当地预报。", {**route, "forecast_missing": True}
     else:
         approximate = location.status == "approximate"

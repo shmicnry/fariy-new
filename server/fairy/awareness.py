@@ -381,7 +381,7 @@ def _method(route, reminder):
     # installed rules or going past the observation window recomputes this projection.
     if route.get("location_result") in ("precise", "approximate") and route.get("provider") == "iphone_location":
         return "手机按需定位成功，后续仍需按当次用途核实权限。"
-    if route.get("location_result") == "city" and route.get("provider") == "open-meteo":
+    if route.get("location_result") == "city" and route.get("provider") in ("open-meteo", "weatherkit"):
         return "查询本地天气只需要城市。"
     if route.get("daily_brief") and route.get("brief_schedule", {}).get("weather"):
         return "确认保存城市后，可以组合新闻和气温。"

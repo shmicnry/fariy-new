@@ -74,6 +74,7 @@ def _draft(turn, source, refs, route, data, minute, period, start, city, notice,
     if start:
         description = f"从 {start} 起，" + description
     reply = (f"本次城市为「{city}」。" if city else "") + notice + description
+    apple = False
     if block:
         task(route, "blocked", "开启所需权限后回复「继续设置简报」")
         reply += block + "开启后请在本话题回复「继续设置简报」。"
@@ -89,13 +90,18 @@ def _draft(turn, source, refs, route, data, minute, period, start, city, notice,
         task(route, "waiting_confirmation", "确认保存城市用于订阅，或取消")
         if data.get("brief_turn"):
             reply += "确认后会替换原订阅。"
-        reply += ("我会保存这个城市名，每天按它向 Open-Meteo 查询预报，不会在后台定位。"
+        from . import apple_services
+        apple = bool(apple_services.settings("weather"))
+        sources = "Apple 天气（按城市中心查询）和备用服务 Open-Meteo" if apple else " Open-Meteo "
+        reply += (f"我会保存这个城市名，每天按它向{sources}查询预报，不会在后台定位。"
                   "同意请回复「确认保存城市用于订阅」，也可以更改时间或取消。")
     reply += "本次未设置，原订阅不变。" if data.get("brief_turn") else "本次未设置。"
     # The city appears only in the visible owner conversation until approved.
     # Bind the next answer to this exact prompt, time, permission and lineage.
     draft = dict(minute=minute, period=period, start=start, revision=data.get("revision", 0),
                  replacing=data.get("brief_turn"), blocked=bool(block))
+    if apple:
+        draft["apple_weather"] = True
     route["weather_draft"] = draft
     route["draft_receipt"] = briefings._receipt(turn.id, source, refs, [draft, reply])
     return reply
@@ -120,7 +126,7 @@ def _resume(s, turn, old, meta, refs, action, data):
 
 def _inherited_time(s, turn, sid, old, meta, refs, data):
     # A correction may reuse a recent time, never consent or a city.
-    if old and meta.get("provider") in ("iphone_location", "open-meteo"):
+    if old and meta.get("provider") in ("iphone_location", "open-meteo", "weatherkit"):
         if prior := _recent(s, old, turn, refs):
             plan, _, _ = intent.weather_command(intent.normalize(prior["text"]))
             if plan.minute is not None:
@@ -187,6 +193,7 @@ def resolve(s, turn, source, words, route, refs, data):
         elif (action == "save" and minute is not None and city and not status and not block
               and not pending["blocked"] and meta["v18_task"]["state"] == "waiting_confirmation"):
             if value is None or value == city:
+                route["_apple_weather"] = pending.get("apple_weather") is True
                 return intent.Plan("新闻", minute), start, city
             notice = "城市名与上条核对结果不一致。"
     elif action == "change_city" and data.get("brief_city") and (

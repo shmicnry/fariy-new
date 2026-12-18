@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import apple_services, weatherkit
+
 
 CONDITIONS = {
     0: "晴", 1: "大部晴朗", 2: "多云", 3: "阴", 45: "有雾", 48: "有雾凇",
@@ -19,7 +21,8 @@ CONDITIONS = {
 
 
 class CityForecasts:
-    def __init__(self, transport=None):
+    def __init__(self, transport=None, *, apple=True):
+        self.apple = apple
         self.transport = transport
         self.cache = {}
         self._temperatures = {}
@@ -28,7 +31,9 @@ class CityForecasts:
     def _recent(cache, city):
         row = cache.get(city)
         if row and time.monotonic() - row[0] < 600:
-            return row[1:]
+            expires = row[1].get("expires")
+            if not expires or datetime.fromisoformat(expires) > datetime.now(UTC):
+                return row[1:]
 
     @staticmethod
     def _remember(cache, city, forecast):
@@ -104,14 +109,19 @@ class CityForecasts:
             return None
         if not timedelta() <= datetime.now(UTC) - stamp <= timedelta(minutes=30):
             return None
-        return f"{city}当地{wall.month}月{wall.day}日 {wall:%H:%M}，气温{value:g}°C。"
+        return f"{city}当地{wall.month}月{wall.day}日 {wall:%H:%M}，气温{value:g}°C。" + (weatherkit.MARK if data.get("source") == weatherkit.SOURCE else "")
 
     def _request(self, city, *, current):
         # Reuse public city coordinates across lookups, never weather values.
         other = self._recent(self.cache if current else self._temperatures, city)
         with httpx.Client(transport=self.transport, trust_env=False, timeout=4) as client:
+            use_apple = self.apple and apple_services.settings("weather")
+            local = weatherkit.centre(city) if use_apple and not other else None
             if other:
-                _, lat, lon = other
+                prior, lat, lon = other
+                timezone = prior.get("timezone")
+            elif local:
+                lat, lon, timezone = local
             else:
                 found = client.get("https://geocoding-api.open-meteo.com/v1/search",
                                    params={"name": city, "language": "zh", "count": 5})
@@ -121,9 +131,14 @@ class CityForecasts:
                               and p.get("feature_code", "").startswith(("PPL", "ADM"))), None)
                 if not place:
                     return None
+                timezone = place.get("timezone")
                 lat, lon = float(place["latitude"]), float(place["longitude"])
             if not -90 <= lat <= 90 or not -180 <= lon <= 180:
                 return None
+            if use_apple and timezone:
+                apple = weatherkit.fetch(client, lat, lon, timezone, current)
+                if apple:
+                    return apple, lat, lon
             fields = ({"current": "temperature_2m,weather_code"} if current else
                       {"forecast_days": 7, "daily": "weather_code,temperature_2m_min,temperature_2m_max"})
             response = client.get("https://api.open-meteo.com/v1/forecast", params={
@@ -145,7 +160,8 @@ class CityForecasts:
                 return None
             i = daily["time"].index(date.isoformat())
             low, high = daily["temperature_2m_min"][i], daily["temperature_2m_max"][i]
-            condition = CONDITIONS.get(daily["weather_code"][i])
+            codes = weatherkit.CONDITIONS if data.get("source") == weatherkit.SOURCE else CONDITIONS
+            condition = codes.get(daily["weather_code"][i])
             if not condition or not (math.isfinite(low) and math.isfinite(high) and low <= high):
                 return None
             label = f"{date.month}月{date.day}日"
@@ -155,6 +171,8 @@ class CityForecasts:
                 lines.append(f"{label}：{condition}，{low:g}°C 至 {high:g}°C")
         if count > 1:
             lines.insert(0, f"{city}未来{count}天预报（从今天起）：")
+        if data.get("source") == weatherkit.SOURCE:
+            return "\n".join(lines) + "\n\n" + weatherkit.MARK
         source = (f"[预报来源：Open-Meteo](https://api.open-meteo.com/v1/forecast?latitude={lat:g}"
                   f"&longitude={lon:g}&timezone=auto&forecast_days=7&daily=weather_code,temperature_2m_min,temperature_2m_max)")
         return "\n".join(lines) + "\n\n" + source

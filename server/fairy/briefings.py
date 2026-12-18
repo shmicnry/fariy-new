@@ -202,7 +202,7 @@ def _prior(s, sid, created_at, turn_id, *, through_location=False, through_revie
         from .device_location import asks_current_position, asks_location_status
 
         words = payload.get("text", "")
-        if route.get("provider") in ("iphone_location", "open-meteo") and intent.weather_command(intent.normalize(words)):
+        if route.get("provider") in ("iphone_location", "open-meteo", "weatherkit") and intent.weather_command(intent.normalize(words)):
             # V17 could route an entire request to an ordinary weather lookup.
             return previous, route
         if (route.get("provider") not in ("iphone_location", "capabilities")
@@ -379,6 +379,8 @@ def handle(db, s, turn, words, route, *, references=None):
     confirmed = dict(topic=plan.topic, minute=plan.minute, start=start)
     if city:
         confirmed["weather"] = True
+        if route.pop("_apple_weather", False):
+            confirmed["apple_weather"] = True
     replacing = bool(data.get("brief_turn"))
     receipt = _receipt(turn.id, source, refs, _accepted(confirmed, city))
     if not _save(db, s, row, data, turn.id, receipt, city):
@@ -409,11 +411,12 @@ class ForecastRequest:
     origin: str
     key: str
     city: str
+    apple: bool = False
 
     def fetch(self):
         # Called by the worker between transactions. Do not retain a stale cache.
         try:
-            return CityForecasts().fetch(self.city)
+            return CityForecasts(apple=self.apple).fetch(self.city)
         except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return None
 
@@ -423,7 +426,8 @@ class ForecastRequest:
                 answer = CityForecasts.format(self.city, "今天", *result, current=current)
                 if answer:
                     # The ordinary chat source link contains geocoder coordinates.
-                    return answer.splitlines()[0] + "（预报来源为 Open-Meteo）"
+                    from .weatherkit import MARK
+                    return answer.splitlines()[0] + (MARK if MARK in answer else "（预报来源为 Open-Meteo）")
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
                 pass
 
@@ -555,7 +559,8 @@ def due(s, current, *, weather=None, db=None, pause=None, prefs=None):
     if capability_center.news_block(s, data):
         return blocked("permission")
     if city := data.get("brief_city"):
-        request = ForecastRequest(origin.id, key, city)
+        schedule = json.loads(origin.payload)["model_route"]["brief_schedule"]
+        request = ForecastRequest(origin.id, key, city, schedule.get("apple_weather") is True)
         if weather is None:
             return request
         if weather[0] != request:

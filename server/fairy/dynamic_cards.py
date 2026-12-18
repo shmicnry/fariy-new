@@ -112,7 +112,7 @@ def _arrange(card, pref):
 def attach(s, data, hint=None):
     route = data.get("model_route") or {}
     provider = route.get("provider")
-    if provider not in ("home", "initiative", "open-meteo", "ollama", "cloud", "card_layout"):
+    if provider not in ("home", "initiative", "open-meteo", "weatherkit", "ollama", "cloud", "card_layout"):
         return
     words, reply = data["text"], data.get("reply")
     if (not reply or data.get("media_type", "text") != "text" or data.get("media_ref")

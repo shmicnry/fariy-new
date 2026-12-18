@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from sqlalchemy import select, text as sql, tuple_
 
-from . import web_search
+from . import web_search, weatherkit
 from .brief_intent import city_name
 from .store import Record
 
@@ -80,7 +80,7 @@ async def lookup(text, session_id, turn_id, db, router, forecasts, *, owner_text
             if current or learned or name not in CITIES:
                 if current:
                     reply = await read_tools.observe(forecasts, name, period)
-                    route = {"provider": "open-meteo", "weather_day": day,
+                    route = {"provider": weatherkit.provider(reply), "weather_day": day,
                              "weather_city": name, "forecast_days": count}
                 else:
                     reply, route = await weather_reply(name, day, forecasts, router, count)
@@ -162,7 +162,7 @@ async def weather_reply(city, day, forecasts, router, count):
         return CITY_ONLY, {}
     answer = await forecasts.reply(city, day, count)
     if answer:
-        return answer, {"provider": "open-meteo", "weather_city": city, "weather_day": day, "forecast_days": count}
+        return answer, {"provider": weatherkit.provider(answer), "weather_city": city, "weather_day": day, "forecast_days": count}
     if not web_search.search_url():
         return f"暂时没有取得{city}的天气预报。", {
             "provider": "open-meteo", "weather_city": city, "weather_day": day,

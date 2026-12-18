@@ -305,7 +305,7 @@ def attend(service, turn, query, context, snapshot, *, conversational):
 
 _FAST_FOCUS = {"capabilities": "说明可用能力", "reminders": "核对提醒安排", "cards": "查询卡片",
                "iphone_location": "回应当前位置", "verified_tools": "核对只读结果",
-               "local_file": "核对附件原文", "searxng": "核对公开搜索结果", "open-meteo": "核对天气预报",
+               "local_file": "核对附件原文", "searxng": "核对公开搜索结果", "open-meteo": "核对天气预报", "weatherkit": "核对 Apple 天气",
                "local_tts": "生成语音答复", "learning": "处理学习请求"}
 
 

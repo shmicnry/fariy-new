@@ -1170,6 +1170,13 @@ export async function renderConversation(ui) {
             } else {
                 article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
             }
+            if (t.reply?.includes('（来源：Apple Weather）')) {
+                const source = ui.el('a', ' Weather · 数据来源');
+                source.href = 'https://developer.apple.com/weatherkit/data-source-attribution/';
+                source.target = '_blank';
+                source.rel = 'noopener noreferrer';
+                article.append(source);
+            }
             const r = t.model_route;
             if (isReminderDelivery(t) || t.reminder?.card_id || t.reminder?.approval_id || t.reminder?.items || t.card_reminder) {
                 output.append(article);
