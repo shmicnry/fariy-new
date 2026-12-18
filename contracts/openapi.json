@@ -8671,6 +8671,54 @@
         }
       }
     },
+    "/home/software/routine": {
+      "put": {
+        "summary": "Allow Routine",
+        "operationId": "allow_routine_home_software_routine_put",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutineApps"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/home/software/practice": {
       "post": {
         "summary": "Train",
@@ -18764,6 +18812,27 @@
           "revision"
         ],
         "title": "Revision"
+      },
+      "RoutineApps": {
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "scope": {
+            "type": "string",
+            "const": "installed_low_risk",
+            "title": "Scope"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision",
+          "scope"
+        ],
+        "title": "RoutineApps"
       },
       "RunInput": {
         "properties": {

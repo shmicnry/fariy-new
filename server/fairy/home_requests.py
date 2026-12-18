@@ -91,6 +91,10 @@ def propose_task(db, s, row):
 
 def blocked_task(db, s, row):
     task = view(row)
+    if task.get("routine_apps") and task["code"] in {
+        "skill_unverified", "skill_ambiguous", "desktop_interrupted", "stale_control", "focus_mismatch"
+    }:
+        return  # Preserve the failed receipt without asking for an unrelated permission.
     if task.get("desktop_steps"):
         return  # Never restore an already attempted plan from a single-step help card.
     code = task["code"]
@@ -215,11 +219,19 @@ def _context(s, row):
     if task:
         original = view(task)
         data.update(operation=original["kind"], application=original.get("application", ""))
+        if original.get("routine_apps") and original.get("grant_id"):
+            data["routine_apps"] = True
     return data
 
 
 def _action(choice, label, confirm=False):
     return dict(choice=choice, label=label, confirm=confirm)
+
+
+def _account_gate(data):
+    return data.get("routine_apps") and data["code"] in (
+        "login_required", "verification_required", "registration_required"
+    )
 
 
 def _actions(s, row, state, data, persistent, checkable):
@@ -233,6 +245,8 @@ def _actions(s, row, state, data, persistent, checkable):
         actions = [_action("allow_once", "仅此一次", True)]
         if persistent:
             actions.append(_action("allow_always", "始终允许此项", True))
+    elif _account_gate(data):
+        actions = [_action("handled", "已处理，继续原任务", True)]
     elif checkable:
         actions = [_action("check", "已处理，请复检")]
     else:
@@ -293,6 +307,10 @@ def card(s, row, current, prefs):
         detail = "这是素材请求，无需授予操作权限。补充后可以让我复检。"
     elif not checkable:
         detail += "手动处理只关闭求助，不自动重试原任务。"
+    if data.get("routine_apps"):
+        title = f"{data['application']} · {_TITLES[category]}"
+        if _account_gate(data):
+            detail = "请在应用的官方界面处理。不要在聊天里发送密码或验证码。完成后可继续原任务，授权已撤销时不会继续。"
     actions = _actions(s, row, state, data, persistent, checkable)
     if data.get("expires_at") and datetime.fromisoformat(data["expires_at"]) <= current + LATER:
         actions = [a for a in actions if a["choice"] != "snooze"]
@@ -426,7 +444,12 @@ def respond(service, rid, body, *, automatic=False):
         elif choice == "select":
             home._change(row, "active", option=body.option, outcome=_SELECTED[body.option])
         elif choice == "handled":
-            home._change(row, "resolved", outcome="你已手动核对，未自动复检或重做原任务。")
+            task = _task(s, view(row))
+            if task and _account_gate(_context(s, row)):
+                home._change(row, "resolved", outcome="你已处理，按原授权继续。", tracking=True)
+                home_tasks.requeue(db, s, task)
+            else:
+                home._change(row, "resolved", outcome="你已手动核对，未自动复检或重做原任务。")
         elif choice == "check":
             if snapshot.revision != prefs.revision:
                 fail(409, "home_preferences_changed")

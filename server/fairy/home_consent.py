@@ -118,6 +118,68 @@ def _active():
     return home._rows("home_consent", "active")
 
 
+_ROUTINE = {"scope": "installed_low_risk"}
+
+
+def _routine(s):
+    return s.scalar(_active().where(
+        text("payload::jsonb->'target' = CAST(:routine AS jsonb) AND payload::jsonb->>'host' = :host")
+        .bindparams(routine=json.dumps(_ROUTINE), host=home.machine_id())
+    ).limit(1))
+
+
+def _enabled(s):
+    row = s.scalar(home._rows("config", "active").limit(1))
+    config = view(row) if row else {}
+    return row.revision if config.get("mac_execute") and config.get("mac_installed_apps") else None
+
+
+def enable_routine(db, s, revision):
+    prefs = home.check_enabled(s)
+    if _enabled(s) != revision:
+        fail(409, "revision_conflict")
+    if not prefs.desktop_enabled or not prefs.autonomous or "desktop" not in prefs.activities:
+        fail(403, "home_activity_denied")
+    grant = _routine(s)
+    if not grant:
+        grant = db.add(s, "owner", "home_consent", {
+            "target": _ROUTINE, "host": home.machine_id(), "policy_revision": None,
+        })
+        db.emit(s, "owner", "home.consent_changed", {"id":grant.id, "status":grant.status})
+    return {"id":grant.id, "revision":grant.revision}
+
+
+def routine(s, task):
+    """Only a new single application activity, with a live, unambiguous app identity."""
+    if (task["kind"] != "activity" or task["space"] != "life" or not task["desktop"]
+            or task["activity"] != "desktop" or task["action"] not in ("open", "observe")
+            or not task["application"] or task["control"] or task["url"] or task["source"]
+            or task.get("knowledge_id") or task.get("desktop_steps")):
+        return None
+    grant = _routine(s)
+    if not grant or not _enabled(s) or not home.check_enabled(s).autonomous:
+        return None
+    from . import mac_bridge, software_engine, software_skills
+    identity = mac_bridge.launch_identity(task["application"])
+    if (not identity or identity[0].casefold() in software_skills.DENIED
+            or identity[0] != _APPLICATIONS.get(task["application"], identity[0])):
+        return None
+    if spec := task.get("practice"):
+        subject = spec["subject"]
+        if (task["action"] != "observe" or spec["identity"] != identity
+                or spec["goal"] not in ("find", "navigate", "read", "play")
+                or not software_engine.subject_ok(subject)
+                or software_engine.RISK.search(software_engine.norm(subject))
+                or re.search(r"隐私|身份证|银行卡|病历|住址|手机号|私信|聊天记录|密钥|验证码|账户|账号", subject)):
+            return None
+    return grant, identity
+
+
+def disable_routine(db, s):
+    if grant := _routine(s):
+        _retire(db, s, grant)
+
+
 def lookup(s, task):
     """Called only after _policy has checked this host, activity and current revisions."""
     target = _target(task)
@@ -135,6 +197,11 @@ def lookup(s, task):
 def require_current(s, task):
     """Re-check before claiming, dispatching and publishing. A new grant cannot revive an old one."""
     if task.get("grant_id"):
+        if task.get("routine_apps"):
+            match = routine(s, task)
+            if not match or match[0].id != task["grant_id"] or match[1] != task["installed_target"]:
+                fail(409, "consent_revoked")
+            return
         grant = lookup(s, task)
         if not grant or grant.id != task["grant_id"]:
             fail(409, "consent_revoked")
@@ -181,6 +248,11 @@ def grants(s):
     result = []
     for row in s.scalars(_active()):
         data = view(row)
+        if data["target"] == _ROUTINE:
+            if data["host"] == host and _enabled(s):
+                result.append(dict(id=row.id, revision=row.revision, created_at=row.created_at,
+                    title="Mac 日常应用操作", detail="现有和以后安装的应用可打开、核对窗口、搜索、进入栏目、阅读和播放。登录、特殊权限及高风险操作需另行处理。"))
+            continue
         if data["host"] != host or data["policy_revision"] != revision:
             continue
         card = describe(data["target"])
@@ -193,12 +265,13 @@ def grants(s):
 
 
 def _retire(db, s, row):
+    states = ("queued", "blocked") if view(row)["target"] == _ROUTINE else ("queued",)
     home._change(row, "revoked", target=None)
     db.emit(s, "owner", "home.consent_changed", {"id": row.id, "status": row.status})
-    queued = home_tasks._tasks().where(
-        Record.status == "queued", text("payload::jsonb->>'grant_id' = :rid").bindparams(rid=row.id)
+    affected = home_tasks._tasks().where(
+        Record.status.in_(states), text("payload::jsonb->>'grant_id' = :rid").bindparams(rid=row.id)
     )
-    for job in s.scalars(queued):
+    for job in s.scalars(affected):
         home_tasks._transition(
             db, s, job, "pause", "paused", approved=False, grant_id=None, code="consent_revoked"
         )
@@ -214,6 +287,9 @@ def revoke(db, s, rid, revision):
 
 
 def suspend_if_unsafe(db, s, task):
+    # A gate in one application blocks that task, not unrelated software.
+    if task.get("routine_apps"):
+        return
     if task.get("grant_id") and (task["status"] == "unknown" or task["code"] in _SUSPEND):
         grant = s.scalar(_active().where(Record.id == task["grant_id"]))
         if grant:

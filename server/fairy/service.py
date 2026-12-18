@@ -1260,6 +1260,9 @@ class Service:
                 if revision != 0:
                     fail(409, "revision_conflict")
                 r = self.db.add(s, "owner", "config", data)
+            if not data.get("mac_installed_apps"):
+                from .home_consent import disable_routine
+                disable_routine(self.db, s)
             self.db.emit(s, "owner", "config.updated", {"revision": r.revision})
             return view(r)
 

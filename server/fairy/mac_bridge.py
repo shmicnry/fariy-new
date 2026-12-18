@@ -25,18 +25,36 @@ APP_ROOTS = (Path("/Applications"), Path("/System/Applications"), Path("/System/
              Path.home() / "Applications")
 
 
+# Current and legacy bridge bundles are implementation details, never desktop targets.
+_BRIDGES = {"io.fairy.life.desktop", "io.fairy.host.desktop", "io.fairy.desktopbridge"}
+
+
+def _catalog(root):
+    """Include vendor folders, never follow links or enter another app bundle."""
+    for entry in sorted(root.iterdir(), key=lambda path: path.name.casefold()):
+        if entry.name.startswith(".") or entry.is_symlink():
+            continue
+        if entry.suffix == ".app":
+            yield entry
+        elif entry.suffix.lower() not in {".bundle", ".framework", ".plugin", ".app"} and entry not in APP_ROOTS and entry.is_dir():
+            try:
+                yield from sorted(entry.glob("*.app"), key=lambda path: path.name.casefold())
+            except OSError:
+                continue
+
+
 def installed_apps():
-    """Only immediate, unambiguous GUI bundles. Never interpret input as a path or command."""
+    """Unambiguous GUI bundles only. Never interpret input as a path or command."""
     apps = {}
     for root in APP_ROOTS:
         try:
             if root.resolve(strict=True) != root:
                 continue
-            entries = sorted(root.iterdir(), key=lambda item: item.name.casefold())
+            entries = list(_catalog(root))
         except (OSError, RuntimeError):
             continue
-        for app in entries[:500]:
-            if app.suffix != ".app" or not app.stem.isprintable() or not 1 <= len(app.stem) <= 90:
+        for app in entries:
+            if app.name.startswith(".") or app.is_symlink() or app.suffix != ".app" or not app.stem.isprintable() or not 1 <= len(app.stem) <= 90:
                 continue
             try:
                 info = app/"Contents"/"Info.plist"
@@ -46,7 +64,9 @@ def installed_apps():
                     data = plistlib.load(file)
                 bundle = data.get("CFBundleIdentifier") if isinstance(data, dict) else None
                 if (not isinstance(bundle,str) or not re.fullmatch(r"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)+",bundle)
-                        or data.get("CFBundlePackageType") != "APPL" or data.get("LSBackgroundOnly")):
+                        or data.get("CFBundlePackageType") != "APPL" or data.get("LSBackgroundOnly")
+                        or bundle.casefold() in _BRIDGES
+                        or data.get("CFBundleExecutable") == "FairyMacBridge"):
                     continue
             except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException):
                 continue
@@ -157,7 +177,8 @@ class MacBridge:
                 if config.get("mac_execute") or config.get("mac_file_write")
                 else "observe_only"
             ),
-            "configured_app_count": len(config.get("mac_allowed_apps", [])),
+            "configured_app_count": (len(installed_apps()) if config.get("mac_execute") and config.get("mac_installed_apps")
+                                     else len(config.get("mac_allowed_apps", []))),
             "configured_path_count": len(config.get("mac_allowed_paths", [])),
             "accessibility_permission": (
                 tcc.get("accessibility", "unknown_not_probed")

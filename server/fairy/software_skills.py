@@ -23,6 +23,7 @@ from .store import Record, view
 
 KIND = "software_skill"
 DENIED = {
+    "io.fairy.owner",  # The assistant cannot operate its own authorization UI.
     "com.tencent.xinwechat",
     "com.apple.terminal",
     "com.apple.scripteditor2",

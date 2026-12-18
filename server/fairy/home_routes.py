@@ -78,6 +78,10 @@ def _import_revisions(s, space, source_key=None, *, expected=None, url=None):
     return household.revision, policy["revision"], source
 
 
+class RoutineApps(home_requests.Revision):
+    scope: Literal["installed_low_risk"]
+
+
 def home_routes(home: HomeService, owner, key):
     db = home.db
     router = APIRouter(prefix="/home", dependencies=[Depends(owner), Depends(private)])
@@ -95,6 +99,11 @@ def home_routes(home: HomeService, owner, key):
     @router.get("/software")
     def software():
         return software_skills.report(home)
+
+    @router.put("/software/routine")
+    def allow_routine(body: RoutineApps):
+        with db.tx() as s:
+            return home_consent.enable_routine(db, s, body.revision)
 
     @router.post("/software/practice")
     def train(body: software_skills.SoftwarePractice, k=Depends(key)):

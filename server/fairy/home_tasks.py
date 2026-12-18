@@ -248,7 +248,11 @@ def _create(db, s, body, *, allow_grant=True, desktop_steps=None, desktop_topic=
         data["practice"] = practice
     data["policy_revision"] = _policy(s, data)
     status = "awaiting_approval" if desktop or body.url else "queued"
-    if allow_grant and status == "awaiting_approval" and (grant := home_consent.lookup(s, data)):
+    if status == "awaiting_approval" and (scope := home_consent.routine(s, data)):
+        grant, identity = scope
+        data.update(approved=True, routine_apps=True, grant_id=grant.id, installed_target=identity)
+        status = "queued"
+    elif allow_grant and status == "awaiting_approval" and (grant := home_consent.lookup(s, data)):
         data.update(approved=True, grant_id=grant.id)
         status = "queued"
     if installed_target and allow_grant and desktop_topic and not desktop_steps and (
@@ -311,7 +315,7 @@ def ensure_running(s, task):
     if _policy(s, current) != current["policy_revision"]:
         fail(409, "home_preferences_changed")
     home_consent.require_current(s, current)
-    if expected := current.get("installed_target"):
+    if not current.get("routine_apps") and (expected := current.get("installed_target")):
         from .mac_bridge import launch_identity
         if launch_identity(current["application"]) != expected:
             fail(409, "home_preferences_changed")
@@ -399,12 +403,12 @@ def _recheck(db, s, row, op, *, require_same_policy=False):
         fail(409, "home_preferences_changed")
     status = "awaiting_approval" if task["desktop"] or task["url"] else "queued"
     return _transition(
-        db, s, row, op, status, approved=False, grant_id=None, policy_revision=policy, interruptions=0
+        db, s, row, op, status, approved=False, grant_id=None, routine_apps=False, policy_revision=policy, interruptions=0
     )
 
 
 def requeue(db, s, row):
-    """A help response cannot renew a desktop approval or retry an uncertain effect."""
+    """No new authority or retries of uncertain effects. Preserve only a live routine grant."""
     if (
         row is None
         or row not in s
@@ -414,6 +418,14 @@ def requeue(db, s, row):
         or view(row)["code"] == "outcome_unknown"
     ):
         fail(409, "task_transition_denied")
+    task = view(row)
+    if (task.get("routine_apps") and task.get("grant_id") and task.get("practice")
+            and task["code"] in {"login_required", "verification_required", "registration_required",
+                                 "accessibility_permission_required", "screen_recording_permission_required"}):
+        if _policy(s, task) != task["policy_revision"]:
+            fail(409, "home_preferences_changed")
+        home_consent.require_current(s, task)
+        return _transition(db, s, row, "recheck", "queued", approved=True, interruptions=0)
     return _recheck(db, s, row, "recheck", require_same_policy=True)
 
 
