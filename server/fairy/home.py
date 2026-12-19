@@ -110,12 +110,13 @@ def _history(s, limit=96, *, audit=False):
     return [_activity(row) for row in s.scalars(query.limit(limit))]
 
 
-def _automatic_history(s):
-    # All spaces share the daily budget and minimum interval, even after
-    # withdrawal. Keep only the fields needed for accounting and repetition.
+def _automatic_history(s, *, practice=False):
+    # Filter before limiting: an exercise must never hide or spend a regular activity.
     query = (
         _rows("home_activity")
-        .where(initiative.DATA["autonomous"].astext == "true")
+        .where(initiative.DATA["autonomous"].astext == "true",
+               initiative.DATA["desktop_lesson"].astext.is_not(None) if practice
+               else initiative.DATA["desktop_lesson"].astext.is_(None))
         .with_only_columns(
             Record.created_at, Record.status,
             func.coalesce(initiative.DATA["space"].astext, "life").label("space"),

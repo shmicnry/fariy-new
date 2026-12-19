@@ -95,6 +95,15 @@ def test_owner_control_does_not_issue_new_permissions(software):
     assert not report(c)["study"]["enabled"] and not inbox(c)["grants"]
 
 
+def test_software_lesson_does_not_break_resource_history(idle):
+    _, c, _, cycle, _, history = idle
+    assert cycle()["status"] == "completed"
+    assert history and report(c)["study"]["recent"]
+    resources = c.get("/v2/home/resources").raise_for_status().json()
+    assert resources["active"] and not resources["recent"]
+    assert history[0][1].target not in str(resources)
+
+
 def test_no_command_review_transfer_and_expiry(idle):
     _svc, c, root, cycle, _opts, history = idle
     assert not c.get("/v2/home/tasks").json()["tasks"]

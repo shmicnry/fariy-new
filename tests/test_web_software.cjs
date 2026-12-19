@@ -33,3 +33,16 @@ test('application inventory filters names, separates occupied and unknown profil
     assert.deepEqual(studyApps(inventory, ' deMO '), ['Demo · 未核实']);
     assert.deepEqual(studyApps(undefined, ''), []);
 });
+
+test('lab budget, independent evidence and privacy', async () => {
+    const {labLines} = await import('../apps/web/home.js');
+    assert.deepEqual(labLines(undefined), []);
+    const lines = labLines({minutes:30,seconds:63,ready:4,verified:1,reason:'就绪',
+        applications:['Paper'], plans:[{application:'Paper',goal:'验证',reason:'复验',sample:'指纹'}],
+        recent:[],skills:[{application:'Paper',goal:'验证',level:'verified',evidence:2,steps:['选中'],repaired:true,
+            sample:'指纹',method:'未知',path:'私人目录'}]}).join(' ');
+    assert.match(lines,/1 分 3 秒.*30 分钟/);
+    assert.match(lines,/仅.*虚拟/);
+    assert.match(lines,/已修复/);
+    assert.doesNotMatch(lines,/指纹|未知|私人目录/);
+});

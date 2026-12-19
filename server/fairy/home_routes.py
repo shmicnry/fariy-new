@@ -79,6 +79,7 @@ def _import_revisions(s, space, source_key=None, *, expected=None, url=None):
 
 
 class StudyControl(Strict):
+    minutes: int | None = Field(default=None,ge=0,le=120,strict=True)
     revision: int = Field(ge=0, strict=True)
     enabled: bool = Field(strict=True)
 
@@ -109,7 +110,13 @@ def home_routes(home: HomeService, owner, key):
     def change_study(body: StudyControl):
         from . import skill_growth
         with db.tx() as s:
-            return skill_growth.configure(db, s, body.revision, body.enabled)
+            return skill_growth.configure(db, s, body.revision, body.enabled, minutes=body.minutes)
+
+    @router.post("/software/lab/{rid}/{operation}")
+    def update_exercise(rid: str, operation: Literal["forget", "correct"], body: home_requests.Revision):
+        from . import lab_study
+        with db.tx() as s:
+            return lab_study.manage(db, s, rid, operation, body.revision)
 
     @router.put("/software/routine")
     def allow_routine(body: RoutineApps):

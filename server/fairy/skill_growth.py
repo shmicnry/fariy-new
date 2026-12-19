@@ -1,4 +1,4 @@
-"""Idle lessons share the owner's desktop lease, application grant and activity budget."""
+"""Idle lessons share the owner's desktop lease, application grant and local safeguards."""
 
 from datetime import datetime, timedelta
 
@@ -47,7 +47,7 @@ def settings(s):
     return view(row) if row else {"revision": 0, "enabled": True, "excluded": []}
 
 
-def configure(db, s, revision, enabled, *, exclude=None):
+def configure(db, s, revision, enabled, *, exclude=None, minutes=None):
     home.check_enabled(s)
     previous = settings(s)
     if previous["revision"] != revision:
@@ -56,13 +56,19 @@ def configure(db, s, revision, enabled, *, exclude=None):
     if exclude:
         excluded.add(exclude)
     values = {"enabled": enabled, "excluded": sorted(excluded)}
+    if minutes is not None:
+        values["minutes"] = minutes
     if revision:
         row = s.get(Record, previous["id"])
         home._change(row, "active", **values)
     else:
         row = db.add(s, "owner", KIND, values)
     db.emit(s, "owner", "home.study_changed", {"revision": row.revision})
-    return {"revision": row.revision, "enabled": enabled}
+    return {
+        "revision": row.revision,
+        "enabled": enabled,
+        **({"minutes": minutes} if minutes is not None else {}),
+    }
 
 
 def policy(s, prefs, state):
@@ -103,17 +109,21 @@ def occupied(s, now):
 
 def account(s, prefs, now):
     day = now.astimezone(initiative.ZONE).date()
-    history = home._automatic_history(s)
+    history = home._automatic_history(s, practice=True)
     today = [
         x
         for x in history
         if datetime.fromisoformat(x["created_at"]).astimezone(initiative.ZONE).date() == day
     ]
     used = sum(x["activity"] == "desktop" for x in today)
-    limit = min(DAILY, prefs.daily_limit)
+    limit = DAILY if prefs.daily_limit else 0
     wait = None
-    if used >= limit or len(today) >= prefs.daily_limit:
-        wait = "已达到今日练习或自主活动上限"
+    from . import lab_study
+
+    if lab_study.running(s, now):
+        wait = "等待隔离练习释放资源"
+    elif used >= limit:
+        wait = "已达到今日本机练习上限"
     elif history and now - datetime.fromisoformat(history[0]["created_at"]) < timedelta(
         minutes=prefs.interval_minutes
     ):
@@ -293,7 +303,11 @@ def report(s, prefs, items, apps, snapshot):
     used, limit, wait = account(s, prefs, now) if prefs else (0, 0, None)
     inventory, plans = ([], []) if reason else _rank(s, prefs, now, state, lessons, apps, snapshot)
     ready = sum(a["state"] == "ready" for a in inventory)
+    from . import lab_study
+
+    lab = lab_study.report(s, prefs, apps, state, now, reason, inventory)
     return {
+        "lab": lab,
         "inventory": inventory,
         "revision": state["revision"],
         "enabled": state["enabled"],
@@ -370,7 +384,14 @@ def tick(service, current):
     now = current or world.clock()
     with service.db.sessions() as s:
         prefs = home.check_enabled(s)
-        if policy(s, prefs, settings(s)) or account(s, prefs, now)[2]:
+        if policy(s, prefs, settings(s)):
+            return None
+    from . import lab_study
+
+    if result := lab_study.tick(service, now):
+        return result
+    with service.db.sessions() as s:
+        if account(s, prefs, now)[2]:
             return None
     if live_priority.busy(service.db, include_load=True) or not home.desktop_idle():
         return None

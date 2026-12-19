@@ -95,7 +95,7 @@ export function studyApps(inventory = [], query = '') {
     const filter = query.trim().toLowerCase();
     return inventory.filter(item => item.application.toLowerCase().includes(filter))
         .sort((a, b) => (rank[a.state] ?? 3) - (rank[b.state] ?? 3))
-        .map(item => item.application + ' · ' + item.detail);
+        .map(item => item.application + ' · ' + item.detail + (item.lab ? '｜' + item.lab : ''));
 }
 
 export function studyLines(study) {
@@ -108,6 +108,72 @@ export function studyLines(study) {
         return time + r.application + ' · ' + r.goal + '｜' + r.result + (r.explanation ? ' · ' + r.explanation : '');
     });
     return [study.reason, summary, ...plans, ...recent];
+}
+
+export function labLines(lab) {
+    if (!lab) return [];
+    return [
+        Math.floor(lab.seconds/60) + ' 分 ' + lab.seconds%60 + ' 秒 / ' + lab.minutes + ' 分钟',
+        '复验结果仅适用于虚拟 Mac，正式任务仍需单独核实。',
+        ...lab.skills.map(item => [
+            item.application, item.goal, levels[item.level] || levels.recheck,
+            item.evidence + ' 次证据', item.repaired ? '已修复' : null
+        ].filter(Boolean).join(' · '))
+    ];
+}
+
+function virtualLab(study, ui, run, bar, note) {
+    const {el, button, confirmButton, api} = ui;
+    const lab = study.lab;
+    const card = el('article', undefined, 'software-method study-progress learning-lab');
+    const [time, explanation, ...skillLines] = labLines(lab);
+    const progress = el('progress');
+    progress.setAttribute('aria-label','今日虚拟机练习时间');
+    progress.max = Math.max(1,lab.minutes * 60);
+    progress.value = lab.seconds;
+    card.append(bar(el('strong','独立练习 · 虚拟 Mac'), el('span',time,'software-evidence')), progress,
+        note(lab.reason), note(lab.ready + ' 个应用具备条件 · ' + lab.verified + ' 项通过隔离复验'));
+    const settings = el('details');
+    settings.append(el('summary','时间与资源'),note('仅在空闲时练习。通话和正式任务优先，不占日常自主活动额度。'));
+    const select = el('select');
+    select.setAttribute('aria-label','虚拟机每日练习时长');
+    for (const value of new Set([0,15,30,60,90,120, lab.minutes])) {
+        const opt=el('option',value ? '每天 ' + value + ' 分钟' : '关闭虚拟机练习');
+        opt.value=String(value);
+        select.append(opt);
+    }
+    select.value=String(lab.minutes);
+    settings.append(bar(select,button('保存时长',()=>run(async()=>{
+        const minutes = Number(select.value);
+        const receipt = await api('home/software/study','PUT',{revision:study.revision,enabled:study.enabled,minutes});
+        if (receipt.revision !== study.revision+1 || receipt.minutes !== minutes) throw new Error('study_state_changed');
+        return minutes ? '已更新虚拟机练习时长。' : '已关闭虚拟机练习。';
+    }),'secondary')));
+    card.append(settings);
+    const section=(title,items)=>{
+        if (!items.length) return;
+        const group=el('details');
+        group.append(el('summary', title + ' · ' + items.length), ...items.map(note));
+        card.append(group);
+    };
+    section('可练习的应用', lab.applications);
+    section('自主课程', lab.plans.map(p => p.application+' · '+p.goal+'｜'+p.reason));
+    section('练习回顾', lab.recent.map(p => p.application+' · '+p.goal+'｜'+p.detail));
+    lab.skills.forEach((skill,index)=>{
+        const entry=el('details');
+        const change = op => run(async()=>{
+            if (!/^[a-zA-Z0-9_-]{1,64}$/.test(skill.id)) throw new Error('invalid_id');
+            const receipt=await api('home/software/lab/'+skill.id+'/'+op,'POST',{revision:skill.revision});
+            if (!receipt.ok) throw new Error('unverified');
+            return op==='forget' ? '已遗忘并排除这项练习。' : '已停用旧方法，下次从头探索。';
+        });
+        entry.append(el('summary',skillLines[index]),note(skill.reason+' · '+skill.steps.join(' → ')),
+            bar(confirmButton('纠正','重新探索','清除旧方法及依赖的迁移记录。',()=>change('correct'),'secondary'),
+                confirmButton('遗忘','不再练习此项','同时清除依赖的迁移记录。',()=>change('forget'))));
+        card.append(entry);
+    });
+    card.append(note(explanation));
+    return card;
 }
 
 function softwarePanel({section, note, select, input, bar, ui}) {
@@ -143,7 +209,7 @@ function softwarePanel({section, note, select, input, bar, ui}) {
                         throw new Error('study_state_changed');
                     return changed.enabled ? '已恢复，将在空闲时核对条件。' : '已暂停，不影响手动练习。';
                 }), 'secondary');
-                box.append(bar(el('strong', '技能成长'), toggle),
+                box.append(bar(el('strong', study.lab ? '本机临时资料练习' : '技能成长'), toggle),
                     note('今日练习 ' + study.used + ' / ' + study.limit + ' · ' + summary), progress, note(reason));
                 const addList = (title, items) => {
                     if (!items.length) return;
@@ -172,6 +238,7 @@ function softwarePanel({section, note, select, input, bar, ui}) {
                 }
                 box.append(note('只用临时资料练习，换样本复验后才标为已验证。'));
                 output.append(box);
+                if (study.lab) output.append(virtualLab(study,ui,run,bar,note));
             }
             if (data.desktop?.running || data.desktop?.paused || !data.latest) {
                 if (data.desktop) output.append(note(data.desktop.summary));

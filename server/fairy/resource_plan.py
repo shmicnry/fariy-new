@@ -173,6 +173,12 @@ def report(home, counts_only=False):
             plan = row.get("resource_plan")
             if not plan or plan["context"][:3] != stamp[:3]:
                 continue
+            # Software lessons share the receipt format but use app names and
+            # learning phases. Their history belongs in the software report.
+            if row.get("activity") == "desktop" or any(
+                key not in LABELS for key in (plan["goal"], plan["selected"], *plan["missing"])
+            ):
+                continue
             verified = row["status"] == "completed" and row.get("verification") in VERIFIED
             recent.append(dict(id=row["id"], goal=LABELS[plan["goal"]], selected=LABELS[plan["selected"]],
                 missing=[LABELS[k] for k in plan["missing"]], status=row["status"], verified=verified,
