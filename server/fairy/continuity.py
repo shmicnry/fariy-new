@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, UTC
 import json
 import re
 
-from sqlalchemy import select
+from sqlalchemy import select, text as sql, tuple_
 
 from . import briefings, capability_center, initiative, v18_brief
 from .service import fail
@@ -258,3 +258,56 @@ def check(service, s, row, source):
         route["gap"] = gap.record()
         return gap.say(), route
     return f"{item['title']}（{item['state']}）{item['next_step'].rstrip('。')}。", route
+
+
+def referent(service, turn, *, max_seconds=600):
+    """A display-only change can carry its verified source, never its authority."""
+    child = None
+    for data, refs in adjacent(service, turn, 4, max_seconds=max_seconds):
+        if child and (child["reply"] != data["reply"] or data["_turn_id"] not in child.get("source_ids", [])):
+            return
+        if not (data.get("model_route") or {}).get("reformatted"):
+            return data, refs
+        child = data
+
+
+def adjacent(service, turn, depth=1, *, after_card_request=False, max_seconds=600):
+    """Return newest first, with revision fences. Never jump over a hidden or failed turn."""
+    with service.db.sessions() as s:
+        rows = s.scalars(select(Record).filter_by(kind="turn", scope="owner").where(
+            tuple_(Record.created_at, Record.id) < (turn["created_at"], turn["id"]),
+            sql("coalesce(payload::jsonb->>'session_id','legacy')=:topic")
+            .bindparams(topic=turn.get("session_id") or "legacy"),
+        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(depth)).all()
+        if not rows or (after_card_request and "卡片" not in json.loads(rows[0].payload).get("text", "")):
+            return []
+        policy = service.policy(s)
+        suppressed = set(json.loads(policy.payload).get("suppressed_source_ids", []))
+        refs = {policy.id: policy.revision}
+        result = []
+        for row in rows:
+            data = json.loads(row.payload)
+            data["_turn_id"] = row.id
+            route = data.get("model_route") or {}
+            if "decision_epoch" in route:
+                from . import embodiment
+                host = embodiment.authority(s)
+                if not embodiment.matches(host) or route["decision_epoch"] != view(host)["epoch"]:
+                    break
+            if (row.status != "completed" or not data.get("owner_chat") or not data.get("reply")
+                    or not timedelta() <= datetime.fromisoformat(turn["created_at"]) - datetime.fromisoformat(row.created_at)
+                    <= timedelta(seconds=max_seconds) or data.get("call_only") or data.get("media_type", "text") != "text"
+                    or initiative._private(data) or data.get("media_ref") or data.get("memory_proposal_ids")
+                    or data.get("reminder") or data.get("practice") or data.get("card_response")
+                    or any(route.get(k) for k in ("language_hint", "action_check", "contact_status",
+                        "attachment_source_turn_id", "location_result", "answer_basis", "v18_task"))):
+                break
+            for key in [row.id, *data.get("source_ids", [])]:
+                rec = s.get(Record, key)
+                if (not rec or key in suppressed or rec.scope != "owner" or rec.kind == "world_claim"
+                        or not service.snapshot_source_valid(rec, rec.revision, s)
+                        or (rec.kind == "turn" and json.loads(rec.payload).get("call_only"))):
+                    return result
+                refs[key] = rec.revision
+            result.append((data, dict(refs)))
+        return result

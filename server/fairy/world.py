@@ -111,6 +111,16 @@ def _assess(group, sources, at):
                                      else "refuted" if False in outcomes else "pending")
 
 
+def assess_observations(items, sources, at):
+    """Assess a bounded snapshot without admitting it to long-term memory."""
+    groups = defaultdict(list)
+    for item in items:
+        groups[scope(item)].append(item)
+    for group in groups.values():
+        _assess(group, sources, at)
+    return items
+
+
 def project(session, service):
     claims = [view(row) for row in service.rows(session, "world_claim") if row.status == "active"]
     if not claims:
@@ -119,7 +129,6 @@ def project(session, service):
               for key in json.loads(row.payload).get("suppressed_source_ids", [])}
     refs = {c["source_ids"][0] for c in claims} - hidden
     sources = source_clusters(session, service, refs)
-    groups = defaultdict(list)
     for item in claims:
         item.setdefault("basis", "statement")
         key = item["source_ids"][0]
@@ -127,11 +136,7 @@ def project(session, service):
         item.update(source_eligible=key in sources, source_revision=revision,
                     source_quality=data.get("quality", {"rating": "unreviewed"}),
                     conflicts_with=[], independent_sources=0, prediction_result=None)
-        groups[scope(item)].append(item)
-    at = clock()
-    for group in groups.values():
-        _assess(group, sources, at)
-    return claims
+    return assess_observations(claims, sources, clock())
 
 
 def conflicts(session, service):

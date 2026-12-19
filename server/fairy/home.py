@@ -726,11 +726,20 @@ class HomeService(Service):
                 if request.activity in resource_plan.SHELF:
                     if not any(a.activity == request.activity for _, a, _ in options):
                         return None
-                    if request.activity not in resource_plan.available(s, inventory):
+                    missing = request.activity not in resource_plan.available(s, inventory)
+                    if missing:
                         alternative = resource_plan.alternative(self.db, s, prefs, request.activity, current, inventory)
                     fallback = None if alternative else resource_plan.select_idle(
                         s, prefs, request, inventory,
                         lambda missing: self._options(s, prefs, current, busy or changed, missing))
+                    if missing and not alternative and not fallback:
+                        reading = next(((r, why) for _, r, why in eligible if r.activity == "read"), None)
+                        if reading:
+                            alternative = resource_plan.other_reading(s, prefs, request.activity, {"read"})
+                            if alternative:
+                                request, reason = reading
+                        if not alternative and resource_plan.flexible(prefs):
+                            return None
                     if alternative:
                         decision = {"decided_by": "resources", "resource_plan": alternative["resource_plan"]}
                     elif fallback:

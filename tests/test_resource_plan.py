@@ -258,3 +258,32 @@ def test_new_material_uses_evidence_without_bypassing_dislike_or_learning_switch
     assert not later["resource_plan"]["learned"]
     assert later["resource_plan"]["attempts"][0]["method"] == "read.pdf"
     assert not client.get("/v2/home/resources").json()["experience"]
+
+
+def test_empty_leisure_with_multiple_goals_waits_without_creating_a_chore(owner_app, monkeypatch):
+    app, client = owner_app
+    service = app.state.home
+    setup(client, activities=["music","read"], autonomous=True, auto_learn=True, desktop_enabled=True,
+          interests={"music":5, "read":2})
+    monkeypatch.setattr("fairy.home.desktop_idle", lambda: True)
+    monkeypatch.setattr("fairy.home.MacBridge.status", lambda *_: {"home_actions": True})
+    assert home_explore.explore_next(service, current=NOON) is None
+    assert service.run(current=NOON) is None
+    assert not service.status()["help"]
+    service.storage.save_source("read", "book.txt", b"A harmless text for the offline shelf.")
+    assert home_explore.explore_next(service, current=NOON)["activity"] == "read"
+
+
+def test_missing_idle_music_can_read_only_from_allowed_life_context(owner_app):
+    app, client = owner_app
+    service = app.state.home
+    setup(client, activities=["music","read"], autonomous=True, auto_learn=True,
+          interests={"music":5, "read":1}, local_choice=False)
+    with service.db.tx() as s:
+        source = home_library.put(service.db, s, "可读资料", "日月引力影响潮汐。" * 20,
+                                  kind="read", source_key="d"*64)
+        home_library.put(service.db, s, "工作区", "私有资料", space="work", kind="read", source_key="w"*64)
+    result = home_explore.explore_next(service, current=NOON)
+    assert result["activity"] == "read" and result["source_ids"] == [source["id"]]
+    assert result["resource_plan"]["goal"] == "music" and result["resource_plan"]["selected"] == "read"
+    assert "私有资料" not in str(result) and not service.status()["help"]

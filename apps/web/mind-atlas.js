@@ -27,6 +27,14 @@ function awarenessRecords(data, active) {
     }
     return {
         judgment,
+        decisions:(active ? rows('decisions') : []).filter(item =>
+            ['read','compare','search','format','review'].includes(item?.kind)
+            && ['verified','partial','blocked','disputed'].includes(item.state)
+            && texts(item.steps) && item.steps.length > 0 && item.steps.length <= 8
+            && item.steps.every(step => ['check','read','verify','compute','search','format','context'].includes(step))
+            && [item.fallback,item.learned,item.continued].every(v => typeof v === 'boolean'))
+            .slice(0,5).map(({kind,state,steps,fallback,learned,continued}) =>
+                ({kind,state,steps:[...steps],fallback,learned,continued})),
         methods:new Set(methods.map(m => m?.id)).size !== methods.length ? [] : methods.filter(m =>
             typeof m?.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(m.id)
             && Number.isSafeInteger(m.revision) && m.revision > 0

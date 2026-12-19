@@ -113,7 +113,7 @@ def home_routes(home: HomeService, owner, key):
             return skill_growth.configure(db, s, body.revision, body.enabled, minutes=body.minutes)
 
     @router.post("/software/lab/{rid}/{operation}")
-    def update_exercise(rid: str, operation: Literal["forget", "correct"], body: home_requests.Revision):
+    def update_exercise(rid: str, operation: Literal["forget", "correct", "retry", "dismiss"], body: home_requests.Revision):
         from . import lab_study
         with db.tx() as s:
             return lab_study.manage(db, s, rid, operation, body.revision)

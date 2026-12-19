@@ -21,6 +21,11 @@ cat > "$app/Info.plist" <<'END'
 <key>LSUIElement</key><true/>
 </dict></plist>
 END
-codesign -s - -f "$out/Fairy Lab.app"
+# Signing credentials stay in the developer keychain. The default is for local builds only.
+codesign -s "${FAIRY_LAB_SIGN_ID:--}" --timestamp=none -f "$out/Fairy Lab.app"
+if [[ -n "${FAIRY_LAB_SIGN_ID:-}" ]]; then
+    : "${FAIRY_LAB_TEAM:?expected team required}"
+    codesign -dv "$out/Fairy Lab.app" 2>&1 | grep -Fx "TeamIdentifier=$FAIRY_LAB_TEAM"
+fi
 codesign --verify --strict "$out/Fairy Lab.app"
 codesign --verify --strict "$out/FairyLabHost"

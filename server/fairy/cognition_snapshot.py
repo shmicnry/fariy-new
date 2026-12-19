@@ -123,7 +123,17 @@ class Judgment(BaseModel):
     seed_ids: list[str]
 
 
+class DecisionInfo(BaseModel):
+    kind: Literal["read", "compare", "search", "format", "review"]
+    state: Literal["verified", "partial", "blocked", "disputed"]
+    steps: list[Literal["check", "read", "verify", "compute", "search", "format", "context"]]
+    fallback: bool
+    learned: bool
+    continued: bool
+
+
 class Awareness(BaseModel):
+    decisions: list[DecisionInfo] = []
     judgment: Judgment | None = None
     methods: list[MethodInfo]
     overview: list[OverviewItem]

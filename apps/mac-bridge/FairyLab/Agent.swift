@@ -32,7 +32,16 @@ struct Reply: Codable {
   var selected: Bool = false
   var changed: Bool = false
 }
+func ownsDocument(_ document: String?, title: String?, file: URL, sample: String) -> Bool {
+  // A contradictory document URL always wins over a matching title.
+  guard let value = document, !value.isEmpty else { return title?.contains(sample) == true }
+  let url = value.hasPrefix("/") ? URL(fileURLWithPath: value) : URL(string: value)
+  guard let url, url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else {return false}
+  return url.resolvingSymlinksInPath().path == file.resolvingSymlinksInPath().path
+}
+
 enum Halt: Error {
+  case focus, dialog, permission
   case mismatch, gate, missing, unsupported, stale, uncertain
 }
 func digest(_ data: Data) -> String {
@@ -145,7 +154,7 @@ func check(_ r: Request, session: String, index: Int, now: Double) throws {
   guard valid(session), r.session == session, valid(r.nonce), valid(r.sample), r.index == index,
     (0..<15).contains(index),
     r.expires > now, r.expires < now + 45, types.contains(r.format),
-    ["open", "select", "copy", "paste", "undo", "observe"].contains(r.operation),
+    ["open", "select", "copy", "paste", "undo", "observe", "inspect"].contains(r.operation),
     (index == 0) == (r.operation == "open")
   else { throw Halt.stale }
 }

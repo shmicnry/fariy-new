@@ -296,6 +296,12 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
 }
 .mind-state.attention { color:var(--warning); background:var(--warning-soft); }
 .mind-state.blocked { color:var(--danger); background:var(--danger-soft); }
+.awareness-decisions { grid-column:1 / -1; }
+.awareness-decisions h2 { font-size:16px; margin-bottom:8px; }
+.awareness-decisions details + details { border-top:1px solid var(--line); }
+.awareness-decisions summary { color:var(--accent); min-height:44px; padding:11px 0; cursor:pointer; }
+.awareness-decisions small { display:block; color:var(--ink-secondary); padding-top:4px; }
+.awareness-decisions details[open] { padding-bottom:12px; }
 .awareness-facts h2 { display:flex; align-items:center; gap:8px; margin-bottom:9px; font-size:16px; }
 .awareness-facts h2 a { margin-inline-start:auto; font-size:13px; font-weight:500; }
 .awareness-facts .nav-icon { color:var(--accent); }
@@ -333,7 +339,9 @@ main[data-route="memories"] .memory-evidence { display: grid; gap: 5px; }
     .awareness-abilities .ability-description,.awareness-abilities .ability-actions { grid-column:auto; }
 }
 @media (max-width:780px) {
-    .mind-awareness :is(select,button) { min-height:44px; min-width:44px; }
+    .mind-awareness :is(select,button,summary,a) { min-height:44px; min-width:44px; }
+    .mind-awareness .ability-actions a { display:inline-flex; align-items:center; }
+    .mind-awareness .ability-description summary { padding-block:11px; }
     .awareness-facts h2 a { display:inline-flex; align-items:center; min-height:44px; margin-block:-10px; }
 }
 

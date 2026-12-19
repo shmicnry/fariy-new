@@ -47,3 +47,10 @@ test('lab budget, independent evidence and privacy', async () => {
     assert.match(lines,/1 个环境按需构建/);
     assert.doesNotMatch(lines,/指纹|未知|私人目录/);
 });
+
+test('study inventory explains a blocked route once and never renders raw evidence',async()=>{
+    const {studyApps}=await import('../apps/web/home.js');
+    const entry={application:'App',detail:'待核实',lab:'缺授权',next_step:'缺授权',raw:'hidden'};
+    assert.deepEqual(studyApps([entry],''),['App · 待核实｜缺授权']);
+    assert.deepEqual(studyApps([{...entry,next_step:'在客体确认'}],''),['App · 待核实｜缺授权｜在客体确认']);
+});

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Response
+from .wake_dialogue import VoiceTurn, answer
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -160,12 +161,7 @@ class Edit(BaseModel):
     layers: dict[str, str] | None = None
 
 
-class VoiceTurn(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    text: str = Field(min_length=1, max_length=240)
-
-
-def register(api, db, owner, router):
+def register(api, db, owner, router, forecasts=None):
     routes = APIRouter(prefix="/identity", dependencies=[Depends(owner), Depends(private)])
 
     @routes.get("/style")
@@ -226,23 +222,6 @@ def register(api, db, owner, router):
 
     @routes.post("/voice-turn")
     async def voice(body: VoiceTurn):
-        # Ephemeral inference. No chat session, retrieval, tool routing or cloud fallback.
-        from urllib.parse import urlsplit
-        from .models import ModelError
-        conf = router.settings.runtime()
-        base = conf["ollama_base_url"]
-        if not conf["ollama_model"] or urlsplit(base).hostname not in {"localhost","127.0.0.1","::1"}:
-            fail(503, "local_voice_unavailable")
-        try:
-            result = await router._json(base + "/api/chat", 12, body={
-                "model":conf["ollama_model"], "stream":False, "think":False, "options":{"num_predict":96},
-                "messages":[{"role":"system","content":"你是 Fairy，处于免解锁公开问答模式。只回答一般知识，简短口语。没有个人资料、实时数据或工具。涉及个人信息、实时查询或实际操作，请用户解锁后继续，禁止声称已执行。"},
-                            {"role":"user","content":body.text}]})
-            reply = result["message"]["content"].strip()
-            if reply and not result["message"].get("tool_calls"):
-                return {"reply":reply[:240]}
-        except (ModelError, KeyError, TypeError, AttributeError):
-            pass
-        fail(503, "local_voice_unavailable")
+        return await answer(body, router, forecasts)
 
     api.include_router(routes)

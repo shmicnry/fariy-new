@@ -32,26 +32,45 @@ import Virtualization
       throw Halt.mismatch
     }
     target = app
+    var last: Halt = .mismatch
     for _ in 0..<40 {
       try await Task.sleep(nanoseconds: 200_000_000)
-      if (try? binding()) != nil { return }
+      do { _ = try binding(); return }
+      catch let why as Halt {
+        if why == .dialog || why == .permission { throw why }
+        last = why
+      }
     }
-    throw Halt.mismatch
+    throw last
   }
   func binding() throws -> (AXUIElement, pid_t) {
     guard let app = target, !app.isTerminated, app.isActive,
       NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-    else { throw Halt.mismatch }
+    else { throw Halt.focus }
     let pid = app.processIdentifier
     let ax = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(ax, 1)
-    guard let w = element(ax, "AXFocusedWindow"),
-      readAX(w, "AXSubrole") as? String == "AXStandardWindow",
-      (readAX(w, "AXTitle") as? String)?.contains(sample) == true,
-      readAX(w, "AXModal") as? Bool != true,
-      (readAX(w, "AXSheets") as? [AXUIElement] ?? []).isEmpty,
-      (readAX(ax, "AXWindows") as? [AXUIElement] ?? []).count == 1
+    var focused: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(ax, "AXFocusedWindow" as CFString, &focused)
+    if status == .apiDisabled { throw Halt.permission }
+    guard status == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { throw Halt.mismatch }
+    let w = focused as! AXUIElement
+    guard readAX(w, "AXModal") as? Bool != true,
+      (readAX(w, "AXSheets") as? [AXUIElement] ?? []).isEmpty else {throw Halt.dialog}
+    let file = working.appendingPathComponent("Fairy-" + sample + "." + kind)
+    guard let windows = readAX(ax, "AXWindows") as? [AXUIElement],
+      (1...8).contains(windows.count), windows.contains(where:{ CFEqual($0,w) }),
+      windows.allSatisfy({ readAX($0, "AXSubrole") as? String == "AXStandardWindow"
+        && readAX($0,"AXModal") as? Bool != true && (readAX($0,"AXSheets") as? [AXUIElement] ?? []).isEmpty }),
+      ownsDocument(readAX(w, "AXDocument") as? String, title:readAX(w,"AXTitle") as? String,
+                   file:file, sample:sample)
     else { throw Halt.mismatch }
+    if windows.count > 1 {
+      let matches = windows.filter {
+        ownsDocument(readAX($0,"AXDocument") as? String, title:nil, file:file, sample:sample)
+      }
+      guard matches.count == 1, CFEqual(matches[0],w) else { throw Halt.mismatch }
+    }
     if let previous = window, !CFEqual(previous, w) { throw Halt.mismatch }
     window = w
     if let focus = element(ax, "AXFocusedUIElement"),
@@ -88,7 +107,18 @@ import Virtualization
     guard req.sample == sample, req.app == bundle, req.format == kind else { throw Halt.stale }
     let (ax, pid) = try binding()
     let pb = NSPasteboard.general
-    if !["open", "observe"].contains(req.operation) {
+    func readable() -> String? {
+      guard !edited, ["txt", "md", "csv", "rtf"].contains(kind),
+        let field = element(ax, "AXFocusedUIElement"), readAX(field, "AXRole") as? String == "AXTextArea",
+        let owner = element(field, "AXWindow"), let window, CFEqual(owner, window),
+        let value = readAX(field, "AXValue") as? String, value.utf8.count <= 256 else { return nil }
+      return value.trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    if req.operation == "inspect" {
+      guard let text = readable(), text == sample else { throw Halt.mismatch }
+      _ = try binding()
+      reply.digest = digest(Data(text.utf8))
+    } else if !["open", "observe"].contains(req.operation) {
       guard let control = menu(ax, pid: pid)[req.operation] else { throw Halt.missing }
       if req.operation == "copy" { pb.clearContents() }
       if req.operation == "paste" {
@@ -135,6 +165,7 @@ import Virtualization
         && pb.string(forType: .string) == String(sample.reversed())))
         && (k != "undo" || edited)
     }.sorted()
+    if readable() == sample { reply.available.append("inspect") }
     return reply
   }
 }
@@ -187,15 +218,16 @@ import Virtualization
       }
     }
     guard AXIsProcessTrusted() else {
-      LabStage.blocked.record(in: out)
+      LabStage.permission.record(in: out)
       return
     }
     LabStage.scanning.record(in: out)
-    let order = inbox.appendingPathComponent("install.json")
+    let mirror = fm.fileExists(atPath:inbox.appendingPathComponent("mirror.json").path)
+    let order = inbox.appendingPathComponent(mirror ? "mirror.json" : "install.json")
     var installed: URL?
     if !setup && fm.fileExists(atPath: order.path) {
       installed = try Provision.stage(order,
-        inbox.deletingLastPathComponent().appendingPathComponent("Kit/package.dmg"),
+        inbox.deletingLastPathComponent().appendingPathComponent(mirror ? "Kit/Document.app" : "Kit/package.dmg"),
         out.appendingPathComponent("install.json"))
     }
     let worker = Session()
@@ -203,6 +235,9 @@ import Virtualization
     let catalog = worker.registered.values.map { $0.1 }
     try JSONEncoder().encode(catalog).write(
       to: out.appendingPathComponent("catalog.json"), options: .atomic)
+    // Offline snapshots may resume with yesterday’s wall clock.
+    try JSONEncoder().encode(["session":session,"time":String(Date().timeIntervalSince1970)])
+      .write(to:out.appendingPathComponent("clock.json"), options:.atomic)
     LabStage.ready.record(in: out)
     if setup { return }
     let deadline = Date().addingTimeInterval(115)
@@ -215,7 +250,13 @@ import Virtualization
       let request = try JSONDecoder().decode(Request.self, from: Data(contentsOf: url))
       try check(request, session: session, index: index, now: Date().timeIntervalSince1970)
       var reply = Reply(nonce: request.nonce)
-      do { reply = try await worker.process(request) } catch { reply.blocked = "unverified" }
+      do { reply = try await worker.process(request) }
+      catch Halt.focus { reply.blocked = "focus" }
+      catch Halt.dialog { reply.blocked = "dialog" }
+      catch Halt.permission { reply.blocked = "permission" }
+      catch Halt.mismatch { reply.blocked = "binding" }
+      catch Halt.missing { reply.blocked = "unavailable" }
+      catch { reply.blocked = "unverified" }
       try JSONEncoder().encode(reply).write(
         to: out.appendingPathComponent("step-\(index).json"), options: .atomic)
       if reply.blocked != nil { return }

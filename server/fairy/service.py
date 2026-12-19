@@ -813,6 +813,9 @@ class Service:
                 if "_file_proof" in metadata:
                     from .file_plan import voice_receipt
                     voice_receipt(self.db, s, r, metadata)
+                if metadata.get("decision") and not error:
+                    from . import embodiment
+                    metadata = {**metadata, "decision_epoch": embodiment.require_active(s)}
                 data["model_route"] = metadata
                 if _uses_language_profile(metadata):
                     # Prevent idle reflection and proactive contact from
@@ -871,6 +874,9 @@ class Service:
                 data["reply"] = text
                 if eligible and not (reminder or todo_batch or practice or study_topic or growth_issue):
                     dynamic_cards.attach(s, data, presentation)
+                trace = (data.get("model_route") or {}).get("decision")
+                if trace and trace["kind"] == "format" and not data.get("dynamic_card"):
+                    trace["state"] = "partial"
                 data["memory_receipt"] = {
                     "status": (
                         "pending_review"
@@ -897,7 +903,8 @@ class Service:
                     if method_trial:
                         from .method_memory import record
 
-                        record(self.db, s, r, method_trial)
+                        for trial in getattr(method_trial, "batch", ()) or (method_trial,):
+                            record(self.db, s, r, trial)
                     continuity.track(self.db, s, r, data)
                     observe_completed_turn(self.db, s, r, data)
                 self.db.add(

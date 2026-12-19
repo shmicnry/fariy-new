@@ -343,3 +343,13 @@ def test_host_switch_and_unverified_bridge_deny_access(owner_app, monkeypatch):
         assert respond(client, pending, "check").status_code == 409
     flag = True
     assert respond(client, pending, "check").json()["status"] == "resolved"
+
+
+def test_material_failure_keeps_destination_and_no_permission_hint(owner_app):
+    app, c = owner_app
+    setup(c, activities=["music"])
+    item = issue(app, c, "home_source_unavailable", "music")
+    failed = respond(c, item, "check").raise_for_status().json()
+    assert "音乐" in failed["outcome"] and "上面" not in failed["outcome"]
+    assert "MP3" in failed["detail"] and "权限" not in failed["title"]
+    assert failed["status"] == "pending"

@@ -304,8 +304,10 @@ def test_inventory_does_not_claim_unisolated_apps(idle):
     _service, c, _root, cycle, _opts, _history = idle
     data = report(c)["study"]
     assert data["inventory"] == [
-        {"application": "Google Chrome", "state": "unavailable", "detail": "未核实独立练习环境"},
-        {"application": "Sample Studio", "state": "ready", "detail": "可使用临时资料"},
+        {"application": "Google Chrome", "state": "unavailable", "detail": "未核实独立练习环境",
+         "route": "unavailable", "next_step": "没有符合授权、应用签名和课程条件的环境，暂不启动"},
+        {"application": "Sample Studio", "state": "ready", "detail": "可使用临时资料",
+         "route": "profile", "next_step": "使用主机临时资料，练习后清理"},
     ]
     cycle()
     assert report(c)["study"]["recent"][0]["phase"] == "explore"

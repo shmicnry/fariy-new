@@ -278,6 +278,14 @@ def _outcome(s, data, state):
     return data.get("outcome", "")
 
 
+def material_hint(activity):
+    from .home_storage import MEDIA, EXTENSIONS
+
+    folders = "或".join(f"「{name}」" for name, kind in MEDIA.items() if kind == activity)
+    kinds = "、".join(sorted(ext[1:].upper() for ext in EXTENSIONS[activity]))
+    return folders, kinds
+
+
 def card(s, row, current, prefs):
     from . import home_consent, home_request_checks
 
@@ -306,11 +314,14 @@ def card(s, row, current, prefs):
     elif code in home_request_checks.WINDOW and checkable:
         detail += "复检只检查目标前台窗口是否可用，无法确认账号身份。"
     elif checkable and code in ("home_source_unavailable", "no_new_source"):
-        from .home_storage import MEDIA
-
-        folders = "或".join(f"「{name}」" for name, kind in MEDIA.items() if kind == activity)
-        message = f"请在生活空间的{folders}目录补充可用的材料。"
-        detail = "这是素材请求，无需授予操作权限。补充后可以让我复检。"
+        folders, kinds = material_hint(activity)
+        title = f"{LABELS[activity]} · 暂无可用素材"
+        message = f"生活空间的{folders}目录还没有这次可用的文件。"
+        detail = f"可添加有权使用的 {kinds} 文件，再点复检。无需授权。"
+        if data.get("source"):
+            message = f"需要恢复{folders}目录中原任务指定的文件，其他文件无法替代。"
+        elif not data.get("task_id"):
+            detail += "也可以拒绝，本项将停止，直到你重新打开。"
     elif not checkable:
         detail += "手动处理只关闭求助，不自动重试原任务。"
     if data.get("routine_apps"):
@@ -400,7 +411,12 @@ def _checked(service, s, row, ok):
         from . import home_video
         ok = home_video.eligible(service.db, s, home.check_enabled(s), _now(), replacing=row.id)
     if not ok:
-        home._change(row, "active", outcome="暂未通过复检，请检查上面的条件后再试。")
+        data = view(row)
+        outcome = "暂未通过复检，请检查条件后再试。"
+        if data["code"] in ("no_new_source", "home_source_unavailable") and data["activity"] in ("read", "music", "video"):
+            folders, _ = material_hint(data["activity"])
+            outcome = f"复检后暂未在{folders}找到符合条件的文件。"
+        home._change(row, "active", outcome=outcome)
         return
     task = _task(s, view(row))
     home._change(row, "resolved", outcome="所需条件已通过复检。", tracking=bool(task))

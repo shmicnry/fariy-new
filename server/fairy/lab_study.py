@@ -17,6 +17,7 @@ from . import (
     initiative,
     live_priority,
     lab_supply,
+    lab_environment,
     mac_bridge,
     practice_lab,
     resource_plan,
@@ -99,6 +100,23 @@ def signed_apps(apps, entries):
     return accepted
 
 
+HOLD = {"permission", "dialog", "unknown", "ambiguous", "expired", "install", "clock", "source"}
+
+
+def pauses(rows, targets, stamp):
+    # An app-wide gate must also stop sibling formats. Never infer a grant from a prior run.
+    stops = {}
+    seen = set()
+    for r in rows:
+        name = r["application"]
+        if name in seen or name not in targets or r["identity"] != targets[name][2] or r["scope_key"] != stamp:
+            continue
+        seen.add(name)
+        if r["status"] == "blocked" and r.get("reason") in HOLD:
+            stops[name] = r
+    return stops
+
+
 def plan(s, prefs, apps, rows, now, state, entries, *, signed=None):
     if signed is None:
         signed = signed_apps(apps, entries)
@@ -117,6 +135,7 @@ def plan(s, prefs, apps, rows, now, state, entries, *, signed=None):
         ):
             continue
         targets[app["name"]] = (app, entry, identity(app, entry))
+    holds = pauses(rows, targets, stamp)
     latest = {}
     for row in rows:
         if row["status"] != "forgotten":
@@ -128,6 +147,7 @@ def plan(s, prefs, apps, rows, now, state, entries, *, signed=None):
         target = targets.get(r["application"])
         return bool(
             target
+            and r["application"] not in holds
             and r["identity"] == target[2]
             and r["scope_key"] == stamp
             and r["status"] == "completed"
@@ -151,6 +171,8 @@ def plan(s, prefs, apps, rows, now, state, entries, *, signed=None):
             donors.setdefault((fmt, obj), record)
     offers = []
     for name, (app, entry, proof) in targets.items():
+        if name in holds:
+            continue
         for fmt in entry["types"]:
             if fmt not in course.FORMATS:
                 continue
@@ -180,14 +202,9 @@ def plan(s, prefs, apps, rows, now, state, entries, *, signed=None):
                         continue
                     source = prev
                 elif prev:
-                    if (
-                        prev.get("reason") in ("unknown", "ambiguous", "expired", "install")
-                        and prev["identity"] == proof
-                    ):
-                        continue
-                    if prev["status"] not in ("completed", "corrected") and since(prev, now) < timedelta(
-                        hours=12
-                    ):
+                    if (prev["status"] not in ("completed", "corrected", "retry")
+                            and prev["identity"] == proof and prev["scope_key"] == stamp
+                            and since(prev, now) < timedelta(hours=12)):
                         continue
                     phase, priority = "repair", 2
                 elif donor and donor["application"] != name:
@@ -206,6 +223,7 @@ def plan(s, prefs, apps, rows, now, state, entries, *, signed=None):
                         dict(
                             application=name,
                             app=app["bundle_id"],
+                            environment="mirror" if entry.get("mirror") else "package" if entry.get("package") else "guest",
                             identity=proof,
                             format=fmt,
                             objective=objective,
@@ -238,19 +256,29 @@ def report(s, prefs, apps, state, now, reason, inventory):
     rows = history(s)
     minutes = state.get("minutes", LIMIT)
     used, wait = balance(rows, now, minutes)
-    entries = lab_supply.expand(runtime.inventory())
+    entries = lab_environment.include(lab_supply.expand(runtime.inventory()), apps)
     targets, offers, latest, current = (
         plan(s, prefs, apps, rows, now, state, entries) if not reason and entries else ({}, [], [], None)
     )
+    holds = pauses(rows, targets, scope(s, prefs)) if targets else {}
     preparing = {}
+    help_items = [
+        dict(id=r["id"], revision=r["revision"], application=name, code=r["reason"],
+             detail=course.REASONS[r["reason"]], dismissed=bool(r.get("dismissed")))
+        for name, r in holds.items()
+    ]
     for name, (_, entry, proof) in targets.items():
-        if entry.get("package"):
+        if entry.get("package") or entry.get("mirror"):
             last = next((r for r in rows if r["application"] == name and r["identity"] == proof), None)
             preparing[name] = course.REASONS.get((last or {}).get("reason"),
                 "已在副本验证，下次重新构建" if last and last["status"] == "completed" else "待在独立副本安装核验")
     for item in inventory:
         target = targets.get(item["application"])
-        if target:
+        route, why_route = lab_environment.explain(item, target[1] if target else None, holds.get(item["application"]))
+        item.update(route=route, next_step=why_route)
+        if item["application"] in holds:
+            item["lab"] = why_route
+        elif target:
             kinds = "、".join(course.FORMATS[t] for t in target[1]["types"] if t in course.FORMATS)
             item["lab"] = preparing.get(item["application"], "独立虚拟机可练习") + " · " + kinds
         elif entries:
@@ -294,8 +322,11 @@ def report(s, prefs, apps, state, now, reason, inventory):
     return dict(
         minutes=minutes,
         seconds=used,
-        ready=len(targets) - len(preparing),
-        applications=sorted(targets.keys() - preparing.keys()),
+        assistance=help_items,
+        coverage={key:sum(item.get("route")==key for item in inventory)
+                  for key in ("profile", "guest", "mirror", "package", "waiting", "unavailable")},
+        ready=len(targets.keys() - preparing.keys() - holds.keys()),
+        applications=sorted(targets.keys() - preparing.keys() - holds.keys()),
         preparing=[name + " · " + preparing[name] for name in sorted(preparing)],
         verified=sum(r["level"] == "verified" for r in skills),
         reason=why,
@@ -322,6 +353,7 @@ def claim(service, now, entries):
         if not admitted(s, prefs, state, now) or balance(history(s), now, state.get("minutes", LIMIT))[1]:
             return
         candidates = software_skills.choices(s)
+    entries = lab_environment.include(entries, candidates)
     signed = signed_apps(candidates, entries)
     if not signed or live_priority.busy(service.db, include_load=True):
         return
@@ -368,6 +400,8 @@ def claim(service, now, entries):
 
 
 def live(s, job):
+    if job.get("environment") == "mirror" and not lab_environment.enabled():
+        raise course.Stopped("guard")
     if job["identity"][1].startswith("pkg-"):
         lab_supply.check_source(job)
     prefs = home.check_enabled(s)
@@ -488,6 +522,18 @@ def manage(db, s, rid, op, revision):
     def key(v):
         return (v["application"], v["format"], v["objective"])
 
+    if op in ("retry","dismiss"):
+        prefs = home.check_enabled(s)
+        r = view(row)
+        if (row.revision != revision or row.status != "blocked" or r.get("reason") not in HOLD
+                or scope(s, prefs) != r["scope_key"] or
+                next((x["id"] for x in entries if x["application"] == r["application"]
+                      and x["identity"] == r["identity"] and x["scope_key"] == r["scope_key"]), None) != rid):
+            fail(409, "revision_conflict")
+        # A recheck only schedules a fresh, isolated sample. No approval is written.
+        home._change(row, "retry" if op == "retry" else "blocked", dismissed=op == "dismiss")
+        db.emit(s, "owner", "home.lab_changed", dict(id=row.id, status=row.status))
+        return {"ok": True}
     selected = key(view(row))
     latest = next((v for v in entries if key(v) == selected), None)
     if row.status != "completed" or revision != row.revision or not latest or latest["id"] != rid:

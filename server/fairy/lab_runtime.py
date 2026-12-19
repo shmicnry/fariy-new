@@ -158,6 +158,7 @@ class Guest:
     def __init__(self, folder, proc, token, job, guard):
         self.folder, self.proc, self.token, self.job, self.guard = folder, proc, token, job, guard
         self.index = 0
+        self.clock = None
 
     def ready_catalog(self):
         # Login items can publish before the desktop takes focus. Never reclaim
@@ -175,6 +176,8 @@ class Guest:
             if stage.exists():
                 staged = True
                 status = read_json(stage)
+                if status == {"stage": "permission"}:
+                    raise Stopped("permission")
                 if status == {"stage":"failed"} and (results / "install.json").exists():
                     raise Stopped("install")
                 if status not in ({"stage": "scanning"}, {"stage": "ready"}):
@@ -183,6 +186,17 @@ class Guest:
                 break
             if catalog.exists() and (not staged or status == {"stage": "ready"}):
                 if ready_at is None:
+                    clock = results / "clock.json"
+                    if clock.exists():
+                        try:
+                            import math
+                            stamp = read_json(clock)
+                            wall = float(stamp["time"])
+                            if stamp["session"] != self.token or not math.isfinite(wall) or wall < 1:
+                                raise ValueError
+                            self.clock = (wall, time.monotonic())
+                        except (KeyError, TypeError, OSError, ValueError, OverflowError):
+                            raise Stopped("clock") from None
                     ready_at = time.monotonic() + LOGIN_GRACE
                 elif time.monotonic() >= ready_at:
                     return catalog
@@ -222,7 +236,7 @@ class Guest:
             index=self.index,
             nonce=nonce,
             operation=op,
-            expires=time.time() + 21,
+            expires=(self.clock[0] + (time.monotonic() - self.clock[1]) if self.clock else time.time()) + 21,
             **{k: self.job[k] for k in ("app", "sample", "format")},
         )
         folder = self.folder / "Lessons"
@@ -282,8 +296,11 @@ def session(job, guard):
     root = root_dir()
     with exclusive(root), tempfile.TemporaryDirectory(prefix="round-", dir=root) as tmp:
         folder = Path(tmp)
-        from . import lab_supply
-        entry = lab_supply.expand(inventory()).get(job["app"], {})
+        from . import lab_supply, lab_environment
+        entries = lab_supply.expand(inventory())
+        if job["identity"][1].startswith("local-"):
+            entries = lab_environment.include(entries, [lab_environment.origin(job)])
+        entry = entries.get(job["app"], {})
         if entry.get("baseline") != job["identity"][2] or entry.get("version") != job["identity"][1]:
             raise Stopped("guest")
         host = root / "FairyLabHost"
@@ -297,6 +314,8 @@ def session(job, guard):
             raise Stopped("guest")
         clone(root, folder, guard)
         token = prepare(folder)
+        if entry.get("mirror"):
+            proof = lab_environment.stage(folder, job, guard)
         if entry.get("package"):
             lab_supply.prepare(folder, job, guard)
         guard()
@@ -311,7 +330,12 @@ def session(job, guard):
         try:
             bridge = Guest(folder, proc, token, job, guard)
             live = decode_catalog(read_json(bridge.ready_catalog())).get(job["app"])
-            if entry.get("package"):
+            if entry.get("mirror"):
+                receipt = read_json(folder / "Results/install.json")
+                if (not live or job["format"] not in live["types"] or
+                        receipt != dict(bundle=job["app"], digest=proof, version=live["version"])):
+                    raise Stopped("install")
+            elif entry.get("package"):
                 lab_supply.verify(job, read_json(folder / "Results/install.json"), live)
             elif not live or live["version"] != job["identity"][1] or job["format"] not in live["types"]:
                 raise Stopped("guest")

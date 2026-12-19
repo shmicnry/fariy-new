@@ -263,6 +263,10 @@ def _reserve(home, active, sources, current, activity, url, task):
                 from . import desktop_control, home_video
                 kind = choices[0][0]
                 alternative = resource_plan.alternative(home.db, s, active, kind, current, sources)
+                if not alternative:
+                    alternative = resource_plan.other_reading(s, active, kind, allowed)
+                    if alternative:
+                        kind = "read"
                 if alternative:
                     plan = alternative["resource_plan"]
                     desktop = {}
@@ -276,8 +280,7 @@ def _reserve(home, active, sources, current, activity, url, task):
                 if kind == "video" and (gap := home_video.permission_gap(home.db, s, active, current)):
                     choices[0] = (kind, "", gap)
             if (choices[0][2] == "home_source_unavailable" and not activity and task is None
-                    and any(a.activity == "game" for _, a, _ in
-                            home._options(s, active, current, True, resource_plan.SHELF))):
+                    and resource_plan.flexible(active)):
                 return None  # Let the ordinary idle planner spend the single activity slot.
             activity, key, error = choices[0]
             missing = set(allowed) - {x["kind"] for x in sources.values()}

@@ -1,10 +1,42 @@
 """Explicit query-only search through the operator's loopback SearXNG container."""
+import asyncio
+import json
 import os
+import signal
+from pathlib import Path
+from contextlib import suppress
 from urllib.parse import urlsplit
 
 import httpx
 
 from .service import fail
+from .link_fetch import fetch_text as read_page
+
+_RUNTIME = Path.home() / "Library/Application Support/Fairy/browser-runtime"
+
+
+async def browser_query(endpoint, query):
+    if not (_RUNTIME / "node_modules/playwright-core").is_dir():
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "/opt/homebrew/bin/node", str(Path(__file__).with_name("public_search.cjs")), str(_RUNTIME),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            env={"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/bin:/bin"}, start_new_session=True)
+        try:
+            request = json.dumps(dict(endpoint=endpoint, query=query)).encode()
+            data, _ = await asyncio.wait_for(proc.communicate(request), 23)
+            if proc.returncode == 0 and data and len(data) <= 2_000_000:
+                payload = json.loads(data)
+                if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+                    return payload
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                await proc.wait()
+    except (OSError, ValueError, TimeoutError):
+        return None
 
 
 def search_url():
@@ -21,35 +53,65 @@ def search_url():
     return f"http://127.0.0.1:{int(port)}/search"
 
 
-async def search(query, transport=None):
+async def search(query, transport=None, *, browser=False):
     url = search_url()
     if not url:
         fail(503, "searxng_not_configured")
     if not query.strip():
         fail(422, "search_query_required")
+    from .decision import Plan, Method, Invalidated
+
+    async def chrome(_):
+        payload = await browser_query(url, query.strip())
+        return clean(payload) if payload else None
+
+    async def direct(_):
+        try:
+            async with httpx.AsyncClient(transport=transport, timeout=18, trust_env=False) as client:
+                response = await client.get(url, params={"q": query.strip(), "format": "json"})
+                response.raise_for_status()
+                return clean(response.json())
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    methods = [Method("http", "candidates", (), direct, timeout=19)]
+    if browser and transport is None:
+        methods.insert(0, Method("chrome", "candidates", (), chrome,
+                                  valid=lambda item: bool(item["results"]), timeout=24))
+    plan = Plan(methods, seconds=44, guard=lambda: search_url() == url)
     try:
-        async with httpx.AsyncClient(transport=transport, timeout=18, trust_env=False) as client:
-            response = await client.get(url, params={"q": query.strip(), "format": "json"})
-            response.raise_for_status()
-            payload = response.json()
-            rows = []
-            results = payload["results"]
-            if not isinstance(results, list):
-                fail(503, "searxng_unavailable")
-            for item in results:
-                if not isinstance(item, dict) or not isinstance(item.get("url"), str):
-                    continue
-                address = item["url"]
-                try:
-                    parsed = urlsplit(address)
-                except ValueError:
-                    continue
-                if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
-                    continue
-                rows.append({"title": str(item.get("title") or parsed.hostname)[:300],
-                             "url": address, "snippet": str(item.get("content") or "")[:1200]})
-                if len(rows) == 12:
-                    break
-            return {"results": rows, "partial": bool(payload.get("unresponsive_engines"))}
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        result = await plan.solve("candidates")
+    except Invalidated:
+        result = None
+    if result is None:
         fail(503, "searxng_unavailable")
+    if browser:
+        result.update(browser=plan.selected["candidates"].key == "chrome", fallback=plan.fallback)
+    return result
+
+
+def clean(payload):
+    try:
+        rows = []
+        results = payload["results"]
+        if not isinstance(results, list):
+            return None
+        for item in results:
+            if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+                continue
+            address = item["url"]
+            if len(address) > 2000 or any(ord(ch) < 32 or ch in "\\[]<>" for ch in address):
+                continue
+            try:
+                parsed = urlsplit(address)
+            except ValueError:
+                continue
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+                continue
+            rows.append({"title": str(item.get("title") or parsed.hostname)[:300],
+                         "url": address, "snippet": str(item.get("content") or "")[:1200]})
+            if len(rows) == 12:
+                break
+        return {"results": rows, "partial": bool(payload.get("unresponsive_engines"))}
+    except (KeyError, TypeError, AttributeError):
+        return None

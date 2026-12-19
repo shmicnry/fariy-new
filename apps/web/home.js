@@ -95,7 +95,8 @@ export function studyApps(inventory = [], query = '') {
     const filter = query.trim().toLowerCase();
     return inventory.filter(item => item.application.toLowerCase().includes(filter))
         .sort((a, b) => (rank[a.state] ?? 3) - (rank[b.state] ?? 3))
-        .map(item => item.application + ' · ' + item.detail + (item.lab ? '｜' + item.lab : ''));
+        .map(item => item.application + ' · ' + item.detail + (item.lab ? '｜' + item.lab : '') +
+            (item.next_step && ![item.lab,item.detail].includes(item.next_step) ? '｜' + item.next_step : ''));
 }
 
 export function studyLines(study) {
@@ -156,6 +157,21 @@ function virtualLab(study, ui, run, bar, note) {
         group.append(el('summary', title + ' · ' + items.length), ...items.map(note));
         card.append(group);
     };
+    if (lab.coverage) card.append(note('待核实或暂停 ' + lab.coverage.waiting + ' · 尚无环境 ' + lab.coverage.unavailable));
+    for (const item of lab.assistance || []) {
+        const group = el('details');
+        const resolve = op => run(async()=>{
+            if (!/^[a-zA-Z0-9_-]{1,64}$/.test(item.id)) throw new Error('invalid_id');
+            const receipt = await api('home/software/lab/'+item.id+'/'+op,'POST',{revision:item.revision});
+            if (!receipt.ok) throw new Error('unverified');
+            return op === 'retry' ? '已交给空闲调度重新核实。' : '这个应用保持暂停。';
+        });
+        const choices = [button('已处理，重新排队',()=>resolve('retry'),'secondary')];
+        if (!item.dismissed) choices.push(button('保持暂停',()=>resolve('dismiss'),'secondary'));
+        group.append(el('summary',item.application+(item.dismissed ? ' · 已暂停' : ' · 需要处理')),
+            note(item.detail),note('复检只会重新排队，不会更改系统权限。'),bar(...choices));
+        card.append(group);
+    }
     section('可练习的应用', lab.applications);
     section('按需构建的环境', lab.preparing || []);
     section('自主课程', lab.plans.map(p => p.application+' · '+p.goal+'｜'+p.reason));

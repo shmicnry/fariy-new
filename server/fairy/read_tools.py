@@ -164,6 +164,7 @@ class Trial(NamedTuple):
     family: str
     events: list
     revision: int
+    batch: tuple = ()
 
 
 class Registry:
@@ -205,12 +206,19 @@ class Registry:
 
     async def review(self, service, turn):
         """Recheck a single recent owner-requested local measurement in its original topic."""
-        from . import awareness, initiative
+        from . import awareness, initiative, decision_read, continuity
+        previous = continuity.referent(service, turn, max_seconds=180)
+        if not previous:
+            return
+        if (previous[0].get("model_route") or {}).get("binding"):
+            return await decision_read.resume(self, service, turn, recheck=True, previous=previous)
         with service.db.sessions() as s:
             last = next(awareness._events(s, service, turn=turn, limit=1), None)
             if not last:
                 return
             row, data, route = last
+            if row.id != previous[0]["_turn_id"]:
+                return
             keys = route.get("tools", [])
             if (route.get("provider") != "verified_tools" or len(keys) != 1 or data.get("media_ref")
                     or initiative._private(data) or route.get("review_level")
@@ -224,15 +232,24 @@ class Registry:
 
     async def local_read(self, service, turn, router, *, prior=None):
         """Matching a local tool closes the web and cloud routes, even when ambiguous."""
-        from . import embodiment, method_memory
-        from .store import Record, view
+        from . import decision_read
 
         phrase = call_phrase(prior[3] if prior else turn["text"])
         if len(phrase) > 120:
             return
         choices = [t for t in self.tools.values() if t.subject(phrase)]
         if not choices:
-            return
+            if prior or turn.get("call_only") or not turn.get("owner_chat") or turn.get("media_ref"):
+                return
+            if result := await decision_read.resume(self, service, turn):
+                return result
+            bound = decision_read.bind(self, phrase)
+            if bound is None:
+                return
+            if not bound or not eligible(phrase):
+                return decision_read.unavailable(service, turn)
+            pairs, op = bound
+            return await decision_read.execute(self, service, turn, pairs, op, {})
 
         def unavailable(subject):
             return service.finish_turn(turn["id"], text=Gap("unverified", subject),
@@ -256,59 +273,5 @@ class Registry:
                     or steps[0].tool != tool.key or steps[0].subject != subject):
                 return unavailable(tool.label)
 
-        def check(s):
-            row = s.get(Record, turn["id"])
-            if (not row or row.status != "pending" or row.revision != turn["revision"]
-                    or not service.turn_source_visible(s, row) or view(row)["text"] != turn["text"]):
-                return
-            epoch = embodiment.require_active(s)
-            if prior and (prior[2] != epoch or not service.snapshot_source_valid(s.get(Record, prior[0]), prior[1], s)):
-                return
-            return epoch
-
-        with service.db.sessions() as s:
-            epoch = check(s)
-            ranking = method_memory.ranking(s, epoch, tool) if epoch is not None else {}
-        if epoch is None:
-            return service.finish_turn(turn["id"], error="context_snapshot_invalidated")
-        trial = Trial(epoch, tool.family, [], turn["revision"])
-        methods = [m for m in tool.methods if not (m.key in ranking and ranking[m.key].paused)]
-        metric = tool.metric or subject
-        readings = []
-        meta = {"provider": "verified_tools", "cloud_used": False, "tools": [tool.key], "read_epoch": epoch}
-        if prior:
-            meta["review_level"] = "recheck"
-        methods.sort(key=lambda m: ranking[m.key].score if m.key in ranking else 0, reverse=True)
-        for method in methods:
-            if not method.available():
-                continue
-            with service.db.sessions() as s:
-                current = check(s)
-            if current != epoch:
-                return service.finish_turn(turn["id"], error="context_snapshot_invalidated")
-            try:
-                async with asyncio.timeout(1.5):
-                    value = tool.validate(await method.read(metric), metric)
-            except (OSError, ValueError, RuntimeError, TimeoutError):
-                value = None
-            if not method.available():
-                return unavailable(tool.label)
-            trial.events.append((method, value is not None, ranking.get(method.key)))
-            if value is not None:
-                readings.append(value)
-                if not prior:
-                    break
-        if any(not m.available() for m, *_ in trial.events):
-            return unavailable(tool.label)
-        meta["read_attempts"] = len(trial.events)
-        if len(set(readings)) > 1:
-            trial.events.clear()
-            meta["comparison"] = "disputed"
-            result = Gap("unverified", tool.label, reason="两次读数不一致")
-        elif readings:
-            if len(readings) > 1:
-                meta["comparison"] = "matched"
-            result = f"{tool.label}为 {readings[0]}{tool.unit}。"
-        else:
-            result = Gap("unverified", tool.label, reason="" if methods else "连续失败后已短暂停用，稍后可重试")
-        return service.finish_turn(turn["id"], text=result, snapshot=snapshot, metadata=meta, method_trial=trial)
+        return await decision_read.execute(self, service, turn, [(tool, subject)], "list", snapshot,
+                                           prior_epoch=prior[2] if prior else None, recheck=bool(prior))

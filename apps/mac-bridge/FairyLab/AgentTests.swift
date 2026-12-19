@@ -58,7 +58,33 @@ import PDFKit
         exit(1)
       }
     }
-    print("25 checks passed")
+    let path = folder.appendingPathComponent(marker + ".txt")
+    precondition(ownsDocument(path.absoluteString, title:"…", file:path, sample:marker))
+    precondition(!ownsDocument("file:///tmp/other", title:marker, file:path, sample:marker))
+    precondition(!ownsDocument(nil, title:"…", file:path, sample:marker))
+    precondition(ownsDocument(nil, title:marker, file:path, sample:marker))
+    precondition(valid(1,"inspect"))
+    // Untrusted synthetic bundle. It may be staged locally, never installed.
+    let image = folder.appendingPathComponent("Document.app")
+    let info = image.appendingPathComponent("Contents/Info.plist")
+    let request = folder.appendingPathComponent("mirror.json")
+    let receipt = folder.appendingPathComponent("install.json")
+    try FileManager.default.createDirectory(at: info.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let metadata = Data("fixture".utf8)
+    try metadata.write(to: info)
+    for (hash, expected) in [(String(repeating: "0", count: 64), "order"), (digest(metadata), "developerID")] {
+      try JSONEncoder().encode(["bundle": "org.example.invalid", "digest": hash]).write(to: request)
+      do {
+        _ = try Provision.stage(request, image, receipt)
+        preconditionFailure("invalid bundle accepted")
+      } catch {
+        let data = try Data(contentsOf: receipt)
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        precondition(result?["failed"] as? Bool == true && result?["step"] as? String == expected)
+        precondition(result?.count == 2)
+      }
+    }
+    print("34 checks passed")
     if CommandLine.arguments.contains("--inventory") {
       let index = registry()
       print("Signed document readers", index.count)

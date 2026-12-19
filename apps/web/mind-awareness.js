@@ -259,12 +259,35 @@ function methodRow(ui, {id, revision, goal, method, successes, failures, state, 
     return row;
 }
 
+function renderDecisions(el, records) {
+    const kinds = {read:'本机读取',compare:'数据对比',search:'公开搜索',format:'整理卡片',review:'重新核实'};
+    const states = {verified:'已完成',partial:'部分完成',blocked:'条件不足',disputed:'来源不一致'};
+    const stages = {context:'确认上下文',check:'检查条件',read:'读取',verify:'核对来源',
+                    compute:'计算',search:'搜索',format:'整理'};
+    const panel = el('section', undefined, 'panel awareness-decisions');
+    panel.append(el('h2', '最近核实过程'));
+    for (const item of records) {
+        const row = el('details');
+        row.append(el('summary', kinds[item.kind] + ' · ' + states[item.state]),
+            el('p', item.steps.map(step => stages[step]).join(' → ')));
+        const notes = [item.continued && '沿用本话题的目标', item.learned && '根据近期经验调整顺序',
+            item.fallback && '尝试了备用方法'].filter(Boolean);
+        if (notes.length) row.append(el('small', notes.join('，')));
+        const hint = {partial:'请查看原回复中尚未完成的部分。', blocked:'请先核对当前条件和授权。',
+            disputed:'来源一致前暂不采用结论，可稍后重新核实。'}[item.state];
+        if (hint) row.append(el('p', hint));
+        panel.append(row);
+    }
+    return panel;
+}
+
 export function renderAwareness(ui, topology, focus, previous, locate) {
     const {el} = ui;
     const {all, awareness, goals, nodeTitle} = topology;
     const current = focus && {title:nodeTitle(all.get(focus.node_id).record), reason:focus.reason};
     const root = el('div', undefined, 'mind-awareness');
     renderTasks(ui, root, topology, current, previous, locate);
+    if (awareness.decisions?.length) root.append(renderDecisions(el, awareness.decisions));
     const facts = el('section', undefined, 'panel awareness-facts');
     const active = goals.filter(g => g.status === 'active' && g.id !== focus?.node_id)
         .map(goal => ({title:'进行中 · ' + nodeTitle(goal)}));

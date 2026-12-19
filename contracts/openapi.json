@@ -241,6 +241,56 @@
         }
       }
     },
+    "/cognition/health/plan": {
+      "post": {
+        "summary": "Health Plan",
+        "operationId": "health_plan_cognition_health_plan_post",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HealthSignals"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthPlan"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/cognition/continuity/{id}": {
       "post": {
         "summary": "Continuity",
@@ -8740,7 +8790,9 @@
             "schema": {
               "enum": [
                 "forget",
-                "correct"
+                "correct",
+                "retry",
+                "dismiss"
               ],
               "type": "string",
               "title": "Operation"
@@ -14540,6 +14592,14 @@
       },
       "Awareness": {
         "properties": {
+          "decisions": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionInfo"
+            },
+            "type": "array",
+            "title": "Decisions",
+            "default": []
+          },
           "judgment": {
             "anyOf": [
               {
@@ -15963,6 +16023,69 @@
         ],
         "title": "CourseImport"
       },
+      "DecisionInfo": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "read",
+              "compare",
+              "search",
+              "format",
+              "review"
+            ],
+            "title": "Kind"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "partial",
+              "blocked",
+              "disputed"
+            ],
+            "title": "State"
+          },
+          "steps": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "check",
+                "read",
+                "verify",
+                "compute",
+                "search",
+                "format",
+                "context"
+              ]
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "fallback": {
+            "type": "boolean",
+            "title": "Fallback"
+          },
+          "learned": {
+            "type": "boolean",
+            "title": "Learned"
+          },
+          "continued": {
+            "type": "boolean",
+            "title": "Continued"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "state",
+          "steps",
+          "fallback",
+          "learned",
+          "continued"
+        ],
+        "title": "DecisionInfo"
+      },
       "DesktopRevision": {
         "properties": {
           "revision": {
@@ -16360,6 +16483,29 @@
         ],
         "title": "EvolutionApproval"
       },
+      "Exchange": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "reply": {
+            "type": "string",
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Reply"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "text",
+          "reply"
+        ],
+        "title": "Exchange"
+      },
       "ExperimentInput": {
         "properties": {
           "name": {
@@ -16651,6 +16797,102 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "HealthPlan": {
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "hold",
+              "verify",
+              "reflect"
+            ],
+            "title": "Decision"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "insufficient",
+              "stable",
+              "preference",
+              "busy",
+              "paused",
+              "single",
+              "combined",
+              "mixed"
+            ],
+            "title": "Reason"
+          },
+          "focus": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "shorterSleep",
+                  "higherResting",
+                  "lowerVariability",
+                  "moreExertion",
+                  "lessMovement"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Focus"
+          }
+        },
+        "type": "object",
+        "required": [
+          "decision",
+          "reason"
+        ],
+        "title": "HealthPlan"
+      },
+      "HealthSignals": {
+        "properties": {
+          "trends": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "shorterSleep",
+                "higherResting",
+                "lowerVariability",
+                "moreExertion",
+                "lessMovement"
+              ]
+            },
+            "type": "array",
+            "maxItems": 5,
+            "title": "Trends"
+          },
+          "coverage": {
+            "type": "string",
+            "enum": [
+              "partial",
+              "sufficient",
+              "stale"
+            ],
+            "title": "Coverage"
+          },
+          "preference": {
+            "type": "string",
+            "enum": [
+              "quiet",
+              "gentle",
+              "brief"
+            ],
+            "title": "Preference"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "trends",
+          "coverage",
+          "preference"
+        ],
+        "title": "HealthSignals"
       },
       "HelpDecision": {
         "properties": {
@@ -19917,6 +20159,19 @@
             "maxLength": 240,
             "minLength": 1,
             "title": "Text"
+          },
+          "turns": {
+            "items": {
+              "$ref": "#/components/schemas/Exchange"
+            },
+            "type": "array",
+            "maxItems": 2,
+            "title": "Turns"
+          },
+          "public_data": {
+            "type": "boolean",
+            "title": "Public Data",
+            "default": false
           }
         },
         "additionalProperties": false,

@@ -749,6 +749,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                         return local("card_layout", content)
                     if action := dynamic_cards.command(text.strip().rstrip("。！!")):
                         return service.finish_turn(r["id"], card_style=action)
+                    if "卡片" in text or len(text) <= 32:
+                        if formatted := dynamic_cards.reformat(service, r, text):
+                            return formatted
                 # Literal note contents may themselves contain links or other commands.
                 if saved := chat_cards.answer_if_requested(service, {**r, "text": reminder_text}, timezone_name):
                     return saved
@@ -868,8 +871,12 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     gap = feedback_text.Gap("unverified", "实时账户余额", via="账户页面")
                     return service.finish_turn(r["id"], text=gap, focus="核对余额的时效")
                 if not metadata.get("media_ref") and media_type == "text":
+                    if owner_chat and not in_call:
+                        if follow := await chat_search.continue_lookup(service, r, text, router, timezone_name):
+                            (reply, route), refs = follow
+                            return service.finish_turn(r["id"], text=reply, metadata=route, snapshot=refs)
                     found = await chat_search.lookup(text, metadata.get("session_id"), r["id"], db, router, forecasts,
-                                                     owner_text=owner_chat and not in_call)
+                                                     owner_text=owner_chat and not in_call, timezone_name=timezone_name)
                     if found is not None:
                         reply, route = found
                         return service.finish_turn(r["id"], text=reply, metadata=route)
@@ -1150,6 +1157,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     capability_review.register(api, service, file_owner, key, lambda: chat_actions(True, verify=True), state_dir)
     method_memory.register(api, db, file_owner)
     language_profile.register(api, db, file_owner)
+    from . import health_plan
+    health_plan.register(api, db, file_owner)
     embodiment.register(api, file_owner, service)
     live_senses.register(api, file_owner, db, duplex, auth, web_login.authenticated)
 
@@ -1158,7 +1167,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
     register_mobile_status(api, db, app.state.worker_state_dir, file_owner)
     from . import wardrobe
-    wardrobe.register(api, db, file_owner, router)
+    wardrobe.register(api, db, file_owner, router, forecasts)
     growth_api.register(api, db, file_owner, app.state.worker_state_dir, lambda: chat_actions(True))
     api.add_exception_handler(RequestValidationError, validation_error)
 

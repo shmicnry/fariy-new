@@ -234,3 +234,23 @@ test('legacy and malformed permission snapshots expose no authority', async t =>
         assert.doesNotMatch(panel.text,/secret/);
     }
 });
+
+test('decision summaries require active owner, closed step vocabulary and no executable fields', async () => {
+    const item = {kind:'compare', state:'verified', steps:['read','verify','compute'],
+                  fallback:true, learned:false, continued:true};
+    const awareness = {decisions:[{...item,raw:'private',action:'run'}, {...item,steps:['execute']}, null]};
+    assert.deepEqual((await topology({awareness,embodiment:body})).awareness.decisions,[item]);
+    assert.deepEqual((await topology({awareness})).awareness.decisions,[]);
+});
+
+test('decision details explain incomplete evidence without leaking data', async () => {
+    const {renderAwareness} = await import('../apps/web/mind-awareness.js');
+    const decisions = [{kind:'read', state:'disputed', steps:['read','verify'], raw:'secret',
+        fallback:true, learned:true, continued:true}];
+    const snap = await topology({awareness:{decisions}, embodiment:body});
+    const el = (tag,text) => new Element(tag,text);
+    const panel = renderAwareness({el, view:el('main'), mindBrowsing:{}, icon:()=>el('svg'), panel:()=>el('section')}, snap);
+    for (const piece of ['最近核实过程','读取 → 核对来源','来源不一致','备用方法','经验','重新核实'])
+        assert.ok(panel.text.includes(piece), piece);
+    assert.doesNotMatch(panel.text, /secret/);
+});

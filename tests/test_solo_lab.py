@@ -714,3 +714,82 @@ def test_source_planning_is_separate_from_evidence(isolated, monkeypatch):
     monkeypatch.setattr(lab_supply, "sources", lambda: {})
     tick(11)
     assert len(seen) == 2 and not report()["verified"]
+
+
+def test_read_out_alternative_requires_independent_evidence():
+    from fairy import lab_course as c
+    sample = uuid4().hex
+    class Viewer:
+        digest = sha256(sample.encode()).hexdigest()
+        def step(self, op):
+            return {"available":["inspect"], "digest": self.digest if op == "inspect" else None}
+    viewer = Viewer()
+    solved = c.solve(viewer, "capture", sample, ["select","copy"], lambda:None)
+    assert solved["method"] == ["inspect"] and solved["repaired"]
+    viewer.digest = "unrelated"
+    with pytest.raises(c.Stopped, match="mismatch"):
+        c.solve(viewer, "capture", sample, [], lambda:None)
+
+
+def test_permission_failure_deferred_across_formats_and_expires_by_scope(isolated,monkeypatch):
+    from fairy import lab_runtime
+    _, c, root, _, tick, report, apps, seen, _ = isolated
+    apps["org.example.SampleStudio"]["types"].append("md")
+    original = lab_runtime.session
+
+    @contextmanager
+    def blocked(job, guard):
+        with original(job,guard) as surface:
+            surface.step = lambda op: {"blocked":"permission"}
+            yield surface
+    monkeypatch.setattr(lab_runtime,"session",blocked)
+    tick()
+    item, = report()["assistance"]
+    assert not report()["ready"] and not report()["plans"]
+    tick(24 * 60)
+    assert len(seen)==1
+    monkeypatch.setattr(lab_runtime,"session",original)
+    install(root,"Independent","org.demo.independent")
+    apps["org.demo.independent"] = dict(version="5",types=["txt"])
+    tick(11)
+    assert len(seen)==2 and report()["recent"][0]["application"]=="Independent"
+    path = URL+"/lab/"+item["id"]
+    c.post(path+"/dismiss",json=dict(revision=item["revision"])).raise_for_status()
+    assert c.post(path+"/retry",json=dict(revision=item["revision"])).status_code==409
+    newer,=report()["assistance"]
+    assert newer["dismissed"]
+    c.post(path+"/retry",json=dict(revision=newer["revision"])).raise_for_status()
+    assert not report()["assistance"] and not report()["verified"]
+    tick(11)
+    tick(11)
+    assert len(seen)==4
+
+
+def test_clock_session_defends_offline_boot(tmp_path,monkeypatch):
+    from fairy import lab_runtime as rt
+    import json
+    from types import SimpleNamespace
+    result = tmp_path/"Results"
+    result.mkdir()
+    (result/"catalog.json").write_text("[]")
+    clock = result/"clock.json"
+    clock.write_text(json.dumps(dict(session="wrong",time="23")))
+    guest = rt.Guest(tmp_path,SimpleNamespace(poll=lambda:None),"v34",{},lambda:None)
+    with pytest.raises(rt.Stopped,match="clock"):
+        guest.ready_catalog()
+    clock.write_text(json.dumps(dict(session="v34",time="23")))
+    monkeypatch.setattr(rt,"LOGIN_GRACE",0)
+    guest.ready_catalog()
+    assert guest.clock[0]==23
+
+
+def test_readable_document_recovers_when_copy_never_appears():
+    from fairy import lab_course
+    sample = uuid4().hex
+    class Document:
+        def step(self, op):
+            assert op in ("open", "select", "observe", "inspect")
+            return dict(available=["select", "inspect"], changed=False, selected=op != "open",
+                        digest=sha256(sample.encode()).hexdigest() if op == "inspect" else None)
+    result = lab_course.solve(Document(), "capture", sample, ["select", "copy"], lambda: None, probe_edit=True)
+    assert result["method"] == ["select", "inspect"] and result["repaired"] and not result["editable"]

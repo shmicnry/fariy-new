@@ -14,7 +14,7 @@ FORMATS = {
     "png": "图片",
     "jpg": "照片",
 }
-ACTIONS = {"copy": "提取内容", "select": "选择内容", "paste": "替换样本", "undo": "撤销替换"}
+ACTIONS = {"inspect": "只读核对文档", "copy": "提取内容", "select": "选择内容", "paste": "替换样本", "undo": "撤销替换"}
 PHASES = {
     "explore": "探索",
     "verify": "换样复验",
@@ -23,7 +23,14 @@ PHASES = {
     "review": "定期复核",
     "extend": "组合练习",
 }
+GUEST_BLOCKS = {"permission", "focus", "dialog", "binding", "unavailable", "clock"}
 REASONS = {
+    "permission": "虚拟 Mac 的控制权限需要本人确认，其他应用仍可继续",
+    "focus": "前台进程变更，已停止操作",
+    "dialog": "发现对话框或受保护控件，已停止操作",
+    "binding": "未能确认测试文档所属窗口，未发送输入",
+    "unavailable": "可用控件发生变化，等待换样复核",
+    "clock": "未能核实客体时钟与回执时限",
     "source": "安装来源不可用或校验失败，等待复核",
     "install": "虚拟机未确认安装或格式，已停止尝试",
     "guard": "已让出资源或授权已变化",
@@ -58,7 +65,7 @@ class State:
 def simulate(state, op):
     if op == "select" and not state.selected:
         return State(True, state.verified, state.changed, state.restored)
-    if op == "copy" and not state.verified and not state.changed:
+    if op in ("copy", "inspect") and not state.verified and not state.changed:
         return State(state.selected, True, False, state.restored)
     if op == "paste" and state.selected and state.verified and not state.restored:
         return State(False, False, True, False)
@@ -109,8 +116,10 @@ def solve(surface, objective, sample, prior, check, *, probe_edit=False):
         check()
         frame = surface.step(previous)
         check()
-        if not isinstance(frame, dict) or frame.get("blocked"):
+        if not isinstance(frame, dict):
             raise Stopped("ambiguous")
+        if cause := frame.get("blocked"):
+            raise Stopped(cause if isinstance(cause, str) and cause in GUEST_BLOCKS else "ambiguous")
         allowed = frame.get("available")
         if (
             not isinstance(allowed, list)
@@ -118,13 +127,21 @@ def solve(surface, objective, sample, prior, check, *, probe_edit=False):
             or len(allowed) != len(set(allowed))
         ):
             raise Stopped("ambiguous")
+        if objective == "restore":
+            allowed = [op for op in allowed if op != "inspect"]
         selected = frame.get("selected") is True
         if previous == "observe":
             if selected != state.selected or frame.get("changed") is not state.changed:
                 raise Stopped("unknown")
             if pending and pending not in allowed:
-                raise Stopped("unsupported")
+                if pending != "copy" or "inspect" not in allowed:
+                    raise Stopped("unsupported")
+                repaired = True
             pending = None
+        elif previous == "inspect":
+            if frame.get("digest") != expected or frame.get("changed"):
+                raise Stopped("mismatch")
+            state = State(selected, True)
         elif previous == "copy":
             if frame.get("digest") != expected:
                 if frame.get("digest") is not None or selected:
@@ -182,6 +199,9 @@ def solve(surface, objective, sample, prior, check, *, probe_edit=False):
             continue
         pending = None
         hint = prior[len(method)] if len(method) < len(prior) else None
+        # Prefer extraction through the editing controls when testing for editability.
+        if probe_edit and "inspect" in allowed and ("copy" in allowed or (not state.selected and "select" in allowed)):
+            allowed = [op for op in allowed if op != "inspect"]
         op = choose(state, allowed, objective, hint, tried)
         if hint and hint != op:
             repaired = True

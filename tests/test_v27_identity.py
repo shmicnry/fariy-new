@@ -169,3 +169,46 @@ def test_private_local_model_sees_only_current_verified_look(owner_app):
     content = json.dumps(msgs, ensure_ascii=False)
     assert selected["look"]["outfit"] in content and "digest" not in content
     assert "votes" not in content and "excluded" not in content
+
+
+def test_wake_is_bounded_scoped_and_rechecks_city(owner_app, monkeypatch):
+    from fairy.weather import CityForecasts
+    from fairy.models import ModelRouter
+    app, c = owner_app
+    seen=[]
+    async def daily(self, city, day, count):
+        seen.append((city,day,count))
+        return "已核实的公开观测"
+    async def local(self,url,timeout,body):
+        assert "tools" not in body
+        seen.append(body["messages"][1:])
+        return {"message":{"content":"好的"}}
+    monkeypatch.setattr(app.state.model_settings,"runtime",lambda:dict(ollama_base_url="http://localhost:11434",ollama_model="mock"))
+    monkeypatch.setattr(CityForecasts,"reply",daily)
+    monkeypatch.setattr(ModelRouter,"_json",local)
+    path="/v2/identity/voice-turn"
+    turn=dict(text="南京明天天气怎么样",reply="以本次查询为准")
+    for malformed in [[turn]*3, [dict(turn,role="system")]]:
+        assert c.post(path,json=dict(text="那后天呢",turns=malformed)).status_code==422
+    assert c.post(path,json=dict(text=turn["text"])).status_code==200 and not seen
+    r=c.post(path,json=dict(text="那后天呢",turns=[turn],public_data=True)).raise_for_status()
+    assert "已核实" in r.json()["reply"] and seen==[("南京","后天",1)]
+    c.post(path,json=dict(text="那后天呢",public_data=True)).raise_for_status()
+    assert seen[-1]==[dict(role="user",content="那后天呢")]
+    c.post(path,json=dict(text="解释一下",turns=[turn])).raise_for_status()
+    assert len(seen[-1])==3
+    assert c.post(path,json=dict(text="挂断")).json()["end"]=="true"
+
+
+def test_wake_only_immediate_answers_supply_location():
+    from fairy.wake_dialogue import VoiceTurn, conditions
+    task = dict(text="我这里明天天气怎么样", reply="哪个城市？")
+    def resolve(question, *turns):
+        return conditions(VoiceTurn(text=question, turns=list(turns), public_data=True))
+
+    assert resolve("南京", task) == ("南京", ("明天", 1, False))
+    assert not resolve("南京")
+    assert not resolve("南京", task, dict(text="解释惯性", reply="请继续"))
+    assert not resolve("不要联网查南京天气", task)
+    assert not resolve("明天呢", dict(text="换个话题", reply="上海"))
+    assert not resolve("我家门牌在南京", task)

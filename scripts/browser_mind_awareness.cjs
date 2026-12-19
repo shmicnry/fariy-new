@@ -12,6 +12,8 @@ const legacy = {
         flow:{next_step:'inspect_goal', source_ids:[], related_memory_ids:[], seed_ids:[]}}}
 };
 const awareness = {
+    decisions:[{kind:'compare',state:'disputed',steps:['check','read','verify'],fallback:true,
+                learned:true,continued:true,raw:'hidden-query'}],
     owner:['出门前想知道当天的气温和降雨情况。', '喜欢先看摘要，有需要再展开细节。'],
     capabilities:[
         {key:'location', label:'手机定位', state:'需授权', detail:'本次尚未获得定位授权。', related:['城市天气']},
@@ -46,6 +48,11 @@ async function check(browser, width, colorScheme) {
             return route.fulfill({json:{ok:true}});
         }
         if (request.method() === 'GET' && url.origin === origin) {
+            if (name === '/v2/cognition/capabilities') {
+                const items = snapshot.awareness.capabilities.map(item => ({...item,
+                    evidence:['当前系统状态'],next_step:'执行时仍需核实授权'}));
+                return route.fulfill({json:{items,checked_at:'2026-12-19T08:05:00Z'}});
+            }
             if (name === '/v2/cognition/cameras') return route.fulfill({json:{supported:true, permission:'denied'}});
             if (name === '/v2/resources') return route.fulfill({json:{summary:'已配对书目设备 0 台', devices:[],
                 pending:0, tools:['本机视频'], skills:[], installations:[]}});
@@ -73,24 +80,29 @@ async function check(browser, width, colorScheme) {
     await button('星图').waitFor();
     await button('认知与经验').click();
     const panel = page.locator('#mind-section-2');
+    await button('在星图中查看手机定位').waitFor();
     const text = await panel.innerText();
     for (const line of ['心光', '心流', '安排晨间简报', '待补充', '已完成', '08:30', '经验与改进', '整理读书笔记',
         '回执 · 已核对建卡回执', '执行时仍需核实授权',
         '需授权', '城市天气', '授权', awareness.tasks[0].next_step, awareness.capabilities[0].detail,
         ...awareness.owner, ...awareness.environment, ...awareness.experiences]) assert.ok(text.includes(line), line);
     assert.ok(!text.includes('过去的目标'));
+    assert.ok(!text.includes('最近核实过程'));
     assert.equal(await panel.getByRole('link', {name:'记忆审阅'}).getAttribute('href'), '#memories');
     await fits();
     const expectedColumns = width > 780 ? 2 : 1;
     assert.equal(await panel.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), expectedColumns);
-    if (width <= 780) assert.ok(await panel.locator('button,select,a').evaluateAll(controls =>
-        controls.every(control => control.offsetWidth >= 44 && control.offsetHeight >= 44)));
+    const smallTargets = root => root.locator('button,select,a,summary').evaluateAll(controls => controls
+        .filter(c => c.getClientRects().length && (c.offsetWidth < 44 || c.offsetHeight < 44))
+        .map(c => [c.className, c.innerText.slice(0,20), c.offsetWidth, c.offsetHeight]));
+    if (width <= 780) assert.deepEqual(await smallTargets(panel), []);
     await screenshot('awareness');
     await button('只看待续').click();
     assert.ok((await panel.innerText()).includes('待补充'));
     assert.ok(!(await panel.innerText()).includes('已完成'));
     await page.getByLabel('按能力状态筛选').selectOption('需授权');
     assert.ok(!(await panel.innerText()).includes('Mac 桌面'));
+    await panel.locator('.ability-description summary').click();
     assert.ok((await panel.innerText()).includes('城市天气'));
     await button('在星图中查看手机定位').click();
     assert.equal(await page.locator('.atlas-star').count(), 2);
@@ -115,6 +127,13 @@ async function check(browser, width, colorScheme) {
     }};
     await page.reload();
     await button('认知与经验').click();
+    const receipt = panel.locator('details').filter({hasText:'数据对比 · 来源不一致'});
+    await receipt.locator('summary').click();
+    const receiptText = await receipt.innerText();
+    for (const label of ['检查条件 → 读取 → 核对来源','近期经验','备用方法','重新核实']) assert.ok(receiptText.includes(label),label);
+    assert.ok(!receiptText.includes('hidden-query'));
+    if (width <= 780) assert.deepEqual(await smallTargets(receipt), []);
+    await fits();
     await button('检查 Mac 外接镜头').click();
     await page.getByText('请在 Mac 系统设置中允许 Fairy 使用摄像头。').waitFor();
     const summary = page.getByLabel('共同经历摘要');
@@ -159,6 +178,10 @@ async function check(browser, width, colorScheme) {
         await page.reload();
         await button('认知与经验').click();
         const data = snapshot.awareness;
+        await button('在星图中查看手机定位').waitFor();
+        for (const proof of await panel.locator('.ability-description details').all()) {
+            await proof.locator('summary').click();
+        }
         const rendered = await panel.innerText();
         for (const line of [...data.owner, ...data.environment, ...data.experiences,
             ...data.capabilities.flatMap(c => [c.label, c.state, c.detail, ...c.related]),

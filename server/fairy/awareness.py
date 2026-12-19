@@ -327,12 +327,14 @@ def _judgment(snapshot, learn):
 
 def project(service, snapshot, capabilities):
     """Owner-only. Derive a display from current settings and visible validated sources."""
-    from . import continuity, method_memory
-    tasks, environment, seen = [], [], set()
+    from . import continuity, method_memory, embodiment
+    tasks, environment, seen, decisions = [], [], set(), []
     review = None
     current = datetime.now(timezone.utc)
     evidence = {}
     with service.db.sessions() as s:
+        host = embodiment.authority(s)
+        epoch = json.loads(host.payload)["epoch"] if embodiment.matches(host) and not service.db.standby else None
         learn = growth.settings(s)[0] != "off"
         prefs = initiative._prefs(s)
         owner = ["按原意继续已授权的步骤，缺少权限或改变目标时先询问。",
@@ -344,6 +346,16 @@ def project(service, snapshot, capabilities):
             age = _age(row, current)
             if not 0 <= age <= 86400:
                 continue
+            if (len(decisions) < 5 and epoch is not None and route.get('decision_epoch') == epoch
+                    and not initiative._private(data)
+                    and not data.get("media_ref") and route.get("decision")):
+                from .cognition_snapshot import DecisionInfo
+                try:
+                    validated = DecisionInfo.model_validate(route["decision"], strict=True)
+                    if 0 < len(validated.steps) <= 8:
+                        decisions.append(validated.model_dump())
+                except ValueError:
+                    pass
             if route.get("action_check") and not review and not initiative._private(data):
                 feature = checks.get(route.get("action_feature"))
                 review = dict(kind="review", title=feature["label"] if feature else "答复核对",
@@ -372,7 +384,7 @@ def project(service, snapshot, capabilities):
     environment.extend(capabilities.status[key].detail for key in ("reminders", "initiative", "desktop"))
     verified = growth.verified_lessons(service.db)
     observed = [f"近一天可核对 {len(ids)} 次 · {method}" for method, ids in evidence.items() if len(ids) >= 2]
-    return dict(judgment=_judgment(snapshot, learn), methods=methods, overview=overview, owner=owner, capabilities=directory, environment=environment,
+    return dict(judgment=_judgment(snapshot, learn), decisions=decisions, methods=methods, overview=overview, owner=owner, capabilities=directory, environment=environment,
                 tasks=tasks, experiences=[*verified, *observed])
 
 

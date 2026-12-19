@@ -5,7 +5,7 @@ import re
 
 from sqlalchemy import select, text as sql
 
-from . import card_layout, chat_voice
+from . import card_layout, chat_voice, decision
 from .service import fail
 from .store import Record, view
 
@@ -38,6 +38,64 @@ def literal(words):
 
 def command(words):
     return next((key for key, phrases in _STYLE.items() if words in phrases), None)
+
+
+_RECAST = re.compile(
+    r"(?:请|麻烦)?(?:帮我|给我)?(?:把|将)?(?:刚才|刚刚|上面|前面|上述|上一条|这|那)?"
+    r"(?:你说|你发|你回复|这段|这个|这些|那段)?的?(?:内容|回答|回复|建议|文字|信息|方案)?"
+    r"(?:整理|汇总|总结|归纳|排版)?(?:一下|下)?(?:用|以|改为|换成|做成|改成|转成|整理成|生成|成)?"
+    r"(?:一?[张个])?(?:动态)?卡片(?:的?形式|的?方式|版)?(?:重新)?(?:发给我|发我|给我|展示|呈现|显示|发一下)?[吧啊呀]?"
+)
+
+
+def reformat(service, turn, words):
+    from .continuity import adjacent
+
+    def compact(value):
+        return re.sub(r"[\s，,。！!、]+", "", value)
+
+    phrase = compact(words)
+    explicit = _RECAST.fullmatch(phrase) and phrase != "卡片"
+    if not explicit and not re.fullmatch(r"[\w]{3,32}", phrase):
+        return
+    rows = adjacent(service, turn, 1 if explicit else 2, after_card_request=not explicit)
+    if not explicit:
+        if len(rows) != 2:
+            return
+        last = rows[0][0]
+        if not _RECAST.fullmatch(compact(last["text"])) or not (
+            (last.get("model_route") or {}).get("local_outcome") == "clarification"
+            or last["reply"].rstrip().endswith(("？", "?"))
+        ):
+            return
+        # Bind a short clarification only when it names the adjacent source, in order.
+        topic = phrase.replace("的", "")
+        source = rows[1][0]
+        def identifies(value):
+            # Require an exact compact title or a bounded ordered subsequence.
+            subject = compact(value).replace("的", "")
+            at = subject.find(topic[0])
+            for char in topic[1:]:
+                if at < 0:
+                    return False
+                at = subject.find(char, at + 1, at + 7)
+            return at >= 0
+
+        if len(topic) < 3 or not any(identifies(value) for value in (source["text"], source["reply"][:160])):
+            return
+    if rows:
+        source, snapshot = rows[-1]
+        route = source.get("model_route") or {}
+        if (route.get("provider") in ("ollama", "cloud", "card_layout", "verified_tools", "searxng")
+                and route.get("local_outcome") not in ("clarification", "refused")
+                and route.get("reply_mode") != "voice"):
+            return service.finish_turn(turn["id"], text=source["reply"], snapshot=snapshot,
+                                       metadata={"provider": "card_layout", "cloud_used": False, "reformatted": True,
+                                                 "decision": decision.receipt("format", "verified",
+                                                     ["context", "check", "format"], continued=True)})
+    if explicit:
+        return service.finish_turn(turn["id"], text="要整理哪段内容？可以引用原消息。",
+                                   metadata={"provider": "local_facts", "cloud_used": False})
 
 
 def _model_layout(reply, hint):
@@ -131,6 +189,22 @@ def attach(s, data, hint=None):
             card = card_layout.build(words, reply, route, force=True)
     else:
         card = card_layout.build(words, reply, route, force=force)
+    if route.get("reformatted") and "\n\n来源：" in reply:
+        body, _, links = reply.rpartition("\n\n来源：")
+        if "](https://" in links or "](http://" in links:
+            # Links remain attached to the unmodified transcript. They cannot create card actions.
+            reply = body + "\n\n来源链接见原文。" + ("部分搜索引擎暂未响应。" if "部分搜索引擎暂未响应" in links else "")
+    if route.get("reformatted") and not re.search(r"https?://|javascript:|~~~|\x60{3}", reply, re.I):
+        if not card or (len(card["blocks"]) == 1 and (
+                card["blocks"][0]["kind"] == "text" or ("\n" not in reply and re.search("[。！？]", reply)))):
+            # Keep the original for copy/share. Separate labelled sections in one-line prose.
+            parts = re.split(r"(?<=[。！？])\s*(?=[^。！？：:\n]{1,14}[：:])|\n+", reply.strip())
+            parts = [p.strip() for p in parts if p.strip()]
+            title = "Fairy"
+            if len(parts) > 1 and len(parts[0]) <= 80 and not re.search("[:：]", parts[0]):
+                title = parts.pop(0)
+            blocks = [dict(kind="text", text=p[i:i+1800]) for p in parts for i in range(0, len(p), 1800)]
+            card = card_layout.checked("general", title, blocks) or card
     if not card:
         return
     if provider == "card_layout":

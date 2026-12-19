@@ -117,6 +117,22 @@ def alternative(db, s, prefs, kind, current, sources):
     return None
 
 
+def flexible(prefs):
+    """An empty category is not a user obligation when leisure has several possible goals."""
+    return sum(prefs.interests.get(k, 3) > 0 for k in set(prefs.activities) & (SHELF | {"game"})) > 1
+
+
+def other_reading(s, prefs, goal, allowed):
+    from .home import _history
+    from .home_study import has_direction
+    if goal == "read" or "read" not in allowed or has_direction(s):
+        return
+    option = library_read(s, prefs, _history(s))
+    if option:
+        option["resource_plan"].update(goal=goal, missing=sorted({goal, "read"}))
+        return option
+
+
 def select_idle(s, prefs, request, sources, alternatives):
     """Only autonomous leisure can change activity. Never promote a local read into desktop input."""
     if request.activity not in SHELF:
