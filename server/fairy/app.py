@@ -43,6 +43,7 @@ from .assessments import (
 from .mobile_files import register_mobile_files
 from .mobile_attachments import direct_attachment_reply, turn_attachment, withdraw_file_evidence
 from .turn_cognition import attend
+from . import grounding
 from . import chat_cards, chat_douyin, chat_reminder_list, chat_schedule, dynamic_cards, todo_groups, todo_intent, todo_review
 from .card_intent import personal_todo
 from .card_feedback import feedback
@@ -593,6 +594,22 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
 
             # A disconnected stream cannot abandon a pending turn after the preference is saved.
             return await asyncio.shield(asyncio.to_thread(finish_language))
+        if (owner_chat and not camera_image and not device_location and not language_hint
+                and not metadata.get("media_ref") and metadata.get("media_type","text") in ("text","audio")):
+            try:
+                if answer := grounding.inspect_turn(service,r,text,timezone_name,router):
+                    return answer
+                if answer := grounding.permission(service,r,text):
+                    return answer
+                if answer := await grounding.conditions(service,r,text,forecasts):
+                    return answer
+            except HTTPException:
+                raise
+            except asyncio.CancelledError:
+                service.finish_turn(r["id"], error="request_cancelled")
+                raise
+            except Exception:
+                return service.finish_turn(r["id"], error="grounding_unavailable")
         call_followup = None
         if call_followup_id and owner_chat and metadata.get("call_only"):
             call_followup = initiative.call_followup_context(db, call_followup_id, metadata.get("session_id") or "legacy")
@@ -866,6 +883,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 attachment_source=attachment_route.get("attachment_source_turn_id"),
                 include_calls=owner_chat and bool(in_call),
             )
+            if dialogue and not attachment and not in_call and routing in ("local_only","auto"):
+                context["grounded_facts"]=grounding.frame(db,timezone_name,context_snapshot)
             if live_audio:
                 context["live_audio"] = True
             snapshot = {**context_snapshot, **snapshot}
@@ -961,7 +980,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if language_hint or world:
                 context["choose_plan"] = context["choose_card"] = False
             # Do not stream a tentative promise before checking a scheduling receipt.
-            if dialogue and (growth_chat.needs_receipt(text) or action_check.needs_check(text)):
+            if dialogue and (growth_chat.needs_receipt(text) or action_check.needs_check(text)
+                             or grounding.SENSITIVE_CLAIMS.search(text)):
                 preview = None
             result = await router.answer(r, text, routing, context, snapshot, **({"preview": preview} if preview else {}))
             planned_locally = result.route.get("provider") == "ollama" and not result.route.get("cloud_used") and not result.error
@@ -998,6 +1018,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
         if includes_contact:
             result.route["contact_status"] = True
         reply = result.reply
+        if dialogue and not attachment and not requested and not verified:
+            if corrected := grounding.recheck(text, reply, timezone_name):
+                return local("local_facts", corrected, snapshot=snapshot, focus="核实回答依据")
         if reply and world.intersection(("prediction", "hypothesis")):
             reply = f"{awareness.TENTATIVE}。{reply}"
         return service.finish_turn(

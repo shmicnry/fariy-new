@@ -6,7 +6,6 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from sqlalchemy import select, text as sql, tuple_
 
 from . import web_search, weatherkit
 from .brief_intent import city_name
@@ -52,19 +51,11 @@ def previous_weather_request(db, session_id, turn_id):
         # A text topic may survive a hang-up or be shared by different calls.
         if current is None or json.loads(current.payload).get("call_only"):
             return None
-        prior = session.execute(select(Record.payload, Record.status).where(
-            Record.scope == "owner", Record.kind == "turn",
-            Record.status != "call_summary",
-            sql("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'reminder_due'"),
-            tuple_(Record.created_at, Record.id) < (current.created_at, current.id),
-            sql("coalesce(payload::jsonb->>'session_id', 'legacy') = :topic").bindparams(topic=session_id or "legacy"),
-        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1)).first()
-    if prior and prior.status == "completed":
-        data = json.loads(prior.payload)
-        if not data.get("hidden_roles") and not data.get("call_only"):
-            route = data.get("model_route") or {}
-            if route.get("weather_day"):
-                return route
+        from .grounding import recent
+        request = dict(created_at=current.created_at, id=current.id, session_id=session_id)
+    previous = recent(db, request)
+    if previous and previous[0].get("weather_day"):
+        return previous[0]
     return None
 
 

@@ -85,6 +85,9 @@ def asks_city_only(text):
 
 
 def asks_local_weather(text):
+    from .grounding import dependent
+    if pair := dependent(text):
+        text=pair[0]
     # Allow spoken pauses without extracting a command from a longer sentence.
     phrase = re.sub(r"[\s，,、。:：]+", "", text).strip("！？?!.")
     return phrase not in ("天气", "天气预报", "气温", "温度", "几度", "多少度") and bool(_LOCAL_WEATHER.fullmatch(phrase))
@@ -196,6 +199,10 @@ async def location_answer(location, question, forecasts, *, prefer_current=False
             return f"手机返回的城市是{city}，但暂时没查到最新气温。", {**route, "forecast_missing": True}
         reply = await forecasts.reply(city, day, count)
         if reply:
+            from .grounding import dependent, advice
+            if parts := dependent(question):
+                reply=advice(reply,parts[1])
+                route["advice"]=parts[1]
             return reply, {**route, "provider": weatherkit.provider(reply), "weather_city": city, "weather_day": day, "forecast_days": count}
         return f"手机定位到{city}，但暂时没取到当地预报。", {**route, "forecast_missing": True}
     else:
@@ -211,5 +218,11 @@ async def location_answer(location, question, forecasts, *, prefer_current=False
         return reply, route
     if location.purpose == "weather":
         reply += "也可以直接告诉我城市名。"
-        route.update(weather_day="明天" if "明天" in question else "后天" if "后天" in question else "今天", forecast_days=1)
+        from .grounding import dependent
+        from .understanding import weather_request
+        partial = dependent(question)
+        day, count, _ = weather_request(partial[0] if partial else question)
+        route.update(weather_day=day, forecast_days=count)
+        if partial:
+            route["advice"] = partial[1]
     return reply, route

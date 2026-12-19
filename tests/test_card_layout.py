@@ -184,3 +184,11 @@ def test_checked_rejects_malformed_payloads_with_no_partial_output():
         assert checked("general", "布局", blocks) is None
     for title in [None, " ", "甲" * 101]:
         assert checked("general", title, [good]) is None
+
+
+def test_weather_keeps_measures_separate_from_derived_advice():
+    from fairy.weatherkit import MARK
+    reply = "南京明天（5月1日）预计晴，最低 7°C，最高 20°C。\n温差较大。\n\n"+MARK
+    blocks = build("天气",reply,{"provider":"weatherkit"})["blocks"]
+    assert [b["kind"] for b in blocks] == ["metrics","text","text"]
+    assert blocks[1]["text"]=="温差较大。" and blocks[2]["text"]==MARK

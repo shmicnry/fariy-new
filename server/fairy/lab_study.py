@@ -16,6 +16,7 @@ from . import (
     home_tasks,
     initiative,
     live_priority,
+    lab_supply,
     mac_bridge,
     practice_lab,
     resource_plan,
@@ -180,7 +181,7 @@ def plan(s, prefs, apps, rows, now, state, entries, *, signed=None):
                     source = prev
                 elif prev:
                     if (
-                        prev.get("reason") in ("unknown", "ambiguous", "expired")
+                        prev.get("reason") in ("unknown", "ambiguous", "expired", "install")
                         and prev["identity"] == proof
                     ):
                         continue
@@ -237,15 +238,21 @@ def report(s, prefs, apps, state, now, reason, inventory):
     rows = history(s)
     minutes = state.get("minutes", LIMIT)
     used, wait = balance(rows, now, minutes)
-    entries = runtime.inventory()
+    entries = lab_supply.expand(runtime.inventory())
     targets, offers, latest, current = (
         plan(s, prefs, apps, rows, now, state, entries) if not reason and entries else ({}, [], [], None)
     )
+    preparing = {}
+    for name, (_, entry, proof) in targets.items():
+        if entry.get("package"):
+            last = next((r for r in rows if r["application"] == name and r["identity"] == proof), None)
+            preparing[name] = course.REASONS.get((last or {}).get("reason"),
+                "已在副本验证，下次重新构建" if last and last["status"] == "completed" else "待在独立副本安装核验")
     for item in inventory:
         target = targets.get(item["application"])
         if target:
             kinds = "、".join(course.FORMATS[t] for t in target[1]["types"] if t in course.FORMATS)
-            item["lab"] = "独立虚拟机可练习 · " + kinds
+            item["lab"] = preparing.get(item["application"], "独立虚拟机可练习") + " · " + kinds
         elif entries:
             item["lab"] = (
                 "虚拟机缺少已核实的对应应用或格式" if item["state"] == "unavailable" else "虚拟机条件待核实"
@@ -287,8 +294,9 @@ def report(s, prefs, apps, state, now, reason, inventory):
     return dict(
         minutes=minutes,
         seconds=used,
-        ready=len(targets),
-        applications=sorted(targets),
+        ready=len(targets) - len(preparing),
+        applications=sorted(targets.keys() - preparing.keys()),
+        preparing=[name + " · " + preparing[name] for name in sorted(preparing)],
         verified=sum(r["level"] == "verified" for r in skills),
         reason=why,
         skills=skills,
@@ -360,6 +368,8 @@ def claim(service, now, entries):
 
 
 def live(s, job):
+    if job["identity"][1].startswith("pkg-"):
+        lab_supply.check_source(job)
     prefs = home.check_enabled(s)
     state = growth.settings(s)
     now = world.clock()
@@ -420,7 +430,7 @@ def publish(service, job, spent, outcome, reason):
 
 
 def tick(service, now):
-    entries = runtime.inventory()
+    entries = lab_supply.expand(runtime.inventory())
     if not entries or not runtime.available() or live_priority.busy(service.db, include_load=True):
         return
     job = claim(service, now, entries)

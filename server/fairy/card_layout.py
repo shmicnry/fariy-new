@@ -101,11 +101,13 @@ def _weather(reply):
     if source != MARK and not source.startswith("[预报来源：Open-Meteo]"):
         return
     title, *days = body.splitlines()
-    if days:
-        blocks = [dict(kind="timeline", items=days)]
-    elif match := re.fullmatch(r"(.+)预计(.+)，最低 (\S+°C)，最高 (\S+°C)。", title):
+    if match := re.fullmatch(r"(.+)预计(.+)，最低 (\S+°C)，最高 (\S+°C)。", title):
         title, condition, low, high = match.groups()
         blocks = [dict(kind="metrics", rows=[["预计", condition], ["最低", low], ["最高", high]])]
+        if days:
+            blocks.append(dict(kind="text", text="\n".join(days)))
+    elif days:
+        blocks = [dict(kind="timeline", items=days)]
     else:
         return
     blocks.append(dict(kind="text", text=MARK if source == MARK else "预报来源：Open-Meteo"))

@@ -10,6 +10,7 @@ FORMATS = {
     "csv": "表格",
     "pdf": "PDF",
     "html": "网页",
+    "md": "Markdown",
     "png": "图片",
     "jpg": "照片",
 }
@@ -23,6 +24,8 @@ PHASES = {
     "extend": "组合练习",
 }
 REASONS = {
+    "source": "安装来源不可用或校验失败，等待复核",
+    "install": "虚拟机未确认安装或格式，已停止尝试",
     "guard": "已让出资源或授权已变化",
     "guest": "虚拟机尚未就绪",
     "busy": "资源不足或练习环境占用中",

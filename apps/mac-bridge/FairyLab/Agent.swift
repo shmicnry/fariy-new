@@ -39,7 +39,7 @@ func digest(_ data: Data) -> String {
   SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-let types = ["txt", "rtf", "pdf", "csv", "png", "jpg", "html"]
+let types = ["txt", "rtf", "pdf", "csv", "png", "jpg", "html", "md"]
 func documentTypes(_ info: [String: Any]) -> [String] {
   let docs = info["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
   return types.filter { ext in
@@ -65,16 +65,17 @@ func verified(_ url: URL) -> Bool {
   else { return false }
   return SecStaticCodeCheckValidity(code, f, requirement) == errSecSuccess
 }
-func registry() -> [String: (URL, Enrollment)] {
+func registry(added: URL? = nil) -> [String: (URL, Enrollment)] {
   var result: [String: (URL, Enrollment)] = [:]
   var seen = Set<String>()
-  for root in ["/System/Applications", "/Applications"] {
+  for root in ["/System/Applications", "/Applications"] + (added.map { [$0.deletingLastPathComponent().path] } ?? []) {
     let apps =
       (try? FileManager.default.contentsOfDirectory(
         at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil, options: .skipsHiddenFiles))
       ?? []
     for url in apps
     where url.pathExtension == "app" && url.resolvingSymlinksInPath().path == url.path {
+      if let added, root == added.deletingLastPathComponent().path && added.path != url.path { continue }
       guard let bundle = Bundle(url: url), let info = bundle.infoDictionary,
         let id = bundle.bundleIdentifier, !id.hasPrefix("io.fairy."),
         id.range(of: "^[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)+$", options: .regularExpression) != nil,
@@ -188,7 +189,7 @@ func makeSample(_ text: String, _ ext: String, at url: URL) throws {
       from: NSRange(location: 0, length: attr.length),
       documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
     ).write(to: url, options: .withoutOverwriting)
-  case "txt", "csv", "html":
+  case "txt", "csv", "html", "md":
     try Data(text.utf8).write(to: url, options: .withoutOverwriting)
   default: throw Halt.unsupported
   }

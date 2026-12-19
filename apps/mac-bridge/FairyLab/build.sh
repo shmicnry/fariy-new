@@ -9,7 +9,7 @@ app="$out/Fairy Lab.app/Contents"
 mkdir -p "$app/MacOS"
 swiftc -module-cache-path "$out/cache" -parse-as-library Host.swift -o "$out/FairyLabHost"
 codesign -s - -f --entitlements virtual.plist "$out/FairyLabHost"
-swiftc -module-cache-path "$out/cache" -parse-as-library Agent.swift Runner.swift -o "$app/MacOS/Practice"
+swiftc -module-cache-path "$out/cache" -parse-as-library Agent.swift Provision.swift Runner.swift -o "$app/MacOS/Practice"
 cat > "$app/Info.plist" <<'END'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

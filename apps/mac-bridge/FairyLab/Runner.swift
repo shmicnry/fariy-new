@@ -191,8 +191,15 @@ import Virtualization
       return
     }
     LabStage.scanning.record(in: out)
+    let order = inbox.appendingPathComponent("install.json")
+    var installed: URL?
+    if !setup && fm.fileExists(atPath: order.path) {
+      installed = try Provision.stage(order,
+        inbox.deletingLastPathComponent().appendingPathComponent("Kit/package.dmg"),
+        out.appendingPathComponent("install.json"))
+    }
     let worker = Session()
-    worker.registered = registry()
+    worker.registered = registry(added: installed)
     let catalog = worker.registered.values.map { $0.1 }
     try JSONEncoder().encode(catalog).write(
       to: out.appendingPathComponent("catalog.json"), options: .atomic)

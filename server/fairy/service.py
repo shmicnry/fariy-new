@@ -390,7 +390,7 @@ class Service:
                         latest_contact = True  # A hint only. Revalidate before reading the message.
                     continue
                 if (d.get("reminder") or route.get("provider") in (
-                        "iphone_location", "home", "douyin", "cards", "reminders", "card_layout", "card_style",
+                        "iphone_location", "local_facts", "home", "douyin", "cards", "reminders", "card_layout", "card_style",
                         "capabilities") or route.get("contact_status") or route.get("action_check")
                         or route.get("location_result") or route.get("v18_task")):
                     continue  # Private receipts and quotations never enter future model prompts.

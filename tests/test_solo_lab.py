@@ -695,3 +695,22 @@ def test_discover_delayed_editing_without_writing_or_losing_capture(editable):
     assert outcome["editable"] is editable
     assert outcome["method"] == ["select", "copy"]
     assert ui.actions == ["open", "select", "copy", "observe"]
+
+
+def test_source_planning_is_separate_from_evidence(isolated, monkeypatch):
+    from fairy import lab_supply
+    _, _, _, _, tick, report, entries, seen, _ = isolated
+    key = "org.example.SampleStudio"
+    entries.clear()
+    entries["org.example.other"] = dict(version="1", types=["txt"], baseline="clone")
+    monkeypatch.setattr(lab_supply, "sources", lambda: {key: dict(types=["txt"], digest="A")})
+    lab = report()
+    assert not lab["ready"] and not lab["verified"] and lab["preparing"]
+    assert lab["plans"] and not seen
+    tick()
+    assert len(seen) == 1 and not report()["verified"]
+    tick(11)
+    assert report()["verified"] == 1
+    monkeypatch.setattr(lab_supply, "sources", lambda: {})
+    tick(11)
+    assert len(seen) == 2 and not report()["verified"]

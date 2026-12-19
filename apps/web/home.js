@@ -114,7 +114,7 @@ export function labLines(lab) {
     if (!lab) return [];
     return [
         Math.floor(lab.seconds/60) + ' 分 ' + lab.seconds%60 + ' 秒 / ' + lab.minutes + ' 分钟',
-        '复验结果仅适用于虚拟 Mac，正式任务仍需单独核实。',
+        '复验结果仅适用于虚拟 Mac，正式任务仍需单独核实。' + (lab.preparing?.length ? ' 另有 ' + lab.preparing.length + ' 个环境按需构建。' : ''),
         ...lab.skills.map(item => [
             item.application, item.goal, levels[item.level] || levels.recheck,
             item.evidence + ' 次证据', item.repaired ? '已修复' : null
@@ -157,6 +157,7 @@ function virtualLab(study, ui, run, bar, note) {
         card.append(group);
     };
     section('可练习的应用', lab.applications);
+    section('按需构建的环境', lab.preparing || []);
     section('自主课程', lab.plans.map(p => p.application+' · '+p.goal+'｜'+p.reason));
     section('练习回顾', lab.recent.map(p => p.application+' · '+p.goal+'｜'+p.detail));
     lab.skills.forEach((skill,index)=>{

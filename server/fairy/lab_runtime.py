@@ -175,6 +175,8 @@ class Guest:
             if stage.exists():
                 staged = True
                 status = read_json(stage)
+                if status == {"stage":"failed"} and (results / "install.json").exists():
+                    raise Stopped("install")
                 if status not in ({"stage": "scanning"}, {"stage": "ready"}):
                     break
             elif staged:
@@ -280,7 +282,9 @@ def session(job, guard):
     root = root_dir()
     with exclusive(root), tempfile.TemporaryDirectory(prefix="round-", dir=root) as tmp:
         folder = Path(tmp)
-        if inventory().get(job["app"], {}).get("baseline") != job["identity"][2]:
+        from . import lab_supply
+        entry = lab_supply.expand(inventory()).get(job["app"], {})
+        if entry.get("baseline") != job["identity"][2] or entry.get("version") != job["identity"][1]:
             raise Stopped("guest")
         host = root / "FairyLabHost"
         verify = subprocess.run(
@@ -293,6 +297,8 @@ def session(job, guard):
             raise Stopped("guest")
         clone(root, folder, guard)
         token = prepare(folder)
+        if entry.get("package"):
+            lab_supply.prepare(folder, job, guard)
         guard()
         proc = subprocess.Popen(
             [str(host), "work"],
@@ -305,7 +311,9 @@ def session(job, guard):
         try:
             bridge = Guest(folder, proc, token, job, guard)
             live = decode_catalog(read_json(bridge.ready_catalog())).get(job["app"])
-            if not live or live["version"] != job["identity"][1] or job["format"] not in live["types"]:
+            if entry.get("package"):
+                lab_supply.verify(job, read_json(folder / "Results/install.json"), live)
+            elif not live or live["version"] != job["identity"][1] or job["format"] not in live["types"]:
                 raise Stopped("guest")
             yield bridge
         finally:
