@@ -15810,6 +15810,22 @@
             ],
             "title": "Turn Error"
           },
+          "browser_gate": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "login",
+                  "verification",
+                  "permission"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Browser Gate"
+          },
           "voice_error": {
             "anyOf": [
               {
@@ -16056,7 +16072,11 @@
                 "compute",
                 "search",
                 "format",
-                "context"
+                "context",
+                "observe",
+                "correct",
+                "restricted",
+                "desktop"
               ]
             },
             "type": "array",

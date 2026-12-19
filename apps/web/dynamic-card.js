@@ -152,8 +152,22 @@ function renderBody(el, card) {
     const body = el('div', undefined, 'dc-body');
     const folded = card.style === 'compact' && card.family === 'briefing'
         ? card.blocks.filter(block => block.kind === 'article').slice(3) : [];
+    if (card.family === 'catalog') {
+        if (card.blocks[0].kind === 'text') body.append(renderBlock(el, card.blocks[0]));
+        const rows = card.blocks.flatMap(b => b.kind === 'table' ? b.rows.slice(1) : []);
+        const limit = card.style === 'expanded' ? 6 : 3;
+        const more = el('details', undefined, 'dc-details');
+        more.append(el('summary', '其余 ' + (rows.length-limit) + ' 条'));
+        rows.forEach((row, i) => (i < limit ? body : more).append(renderBlock(el, {kind:'text',text:row.join('\n')})));
+        if (rows.length > limit) body.append(more);
+        for (const b of card.blocks.filter(b => b.kind === 'text').slice(1)) body.append(renderBlock(el, b));
+        return body;
+    }
     for (const block of card.blocks) {
-        if (block === folded[0]) {
+        if (card.family === 'comparison' && block.kind === 'table' &&
+            block.rows[0].length === 2 && block.rows[0][0] === '项目' && block.rows[0][1] === '值') {
+            body.append(renderBlock(el, {kind:'metrics', title:block.title, rows:block.rows.slice(1)}));
+        } else if (block === folded[0]) {
             const more = el('details', undefined, 'dc-details');
             more.append(el('summary', '其余 ' + folded.length + ' 条报道'), ...folded.map(item => renderBlock(el, item)));
             body.append(more);
@@ -196,6 +210,34 @@ function feedbackMenu(ui, turn, report) {
     return menu;
 }
 
+function offerLinks(el, reply) {
+    const day = reply.match(/^\d{4}-\d\d-\d\d/)?.[0];
+    if (!day) return;
+    const links = el('div', undefined, 'dc-links');
+    const seen = new Set();
+    for (const part of reply.split('\n\n').slice(1)) {
+        const compare = part.startsWith('比价（未核价）：');
+        const prefix = compare ? '比价（未核价）：' : '来源：';
+        if (!part.startsWith(prefix) || (compare && !seen.size)) continue;
+        for (const item of part.slice(prefix.length).split(' · ').slice(0,3)) {
+            const match = /^\[([a-z0-9.-]+\.[a-z]{2,})\]\((https:\/\/[^()\s\\#]{1,1992})\)$/.exec(item);
+            if (!match || !match[2].startsWith('https://' + match[1] + '/') || seen.has(match[2])) continue;
+            let url;
+            try { url = new URL(match[2]); } catch { continue; }
+            if (url.host !== match[1] || (compare && !Array.from(url.searchParams.values()).includes(day))) continue;
+            const name = ({'flights.ctrip.com':'携程','www.ly.com':'同程','kyfw.12306.cn':'铁路 12306'})[url.host] || url.host;
+            const link = el('a', compare ? '去' + name + '比价 ↗' : '查看' + name + '报价 ↗');
+            link.href = url.href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.title = url.host;
+            links.append(link);
+            seen.add(match[2]);
+        }
+    }
+    if (seen.size) return links;
+}
+
 // Keep per-message controls alive while the timeline refreshes or prepends history.
 export function dynamicCard(ui, turn, speak, previous) {
     const {dynamic_card:card, reply, id, session_id:session} = turn;
@@ -210,10 +252,14 @@ export function dynamicCard(ui, turn, speak, previous) {
         return previous;
     }
     const {el} = ui;
-    const root = el('section', undefined, 'dynamic-card dc-' + card.style);
+    const root = el('section', undefined, 'dynamic-card dc-' + card.style + (['offers','comparison','catalog'].includes(card.family) ? ' dc-' + card.family : ''));
     root.setAttribute('aria-label', card.title);
     const header = el('div', undefined, 'dc-header');
     const body = renderBody(el, card);
+    const priced = ['offers','catalog'].includes(card.family) || (card.family === 'comparison' &&
+        card.blocks.some(b => b.kind === 'text' && b.text.endsWith(' · 以结算价为准')));
+    const destinations = priced && offerLinks(el, reply);
+    if (destinations) body.append(destinations);
     const raw = el('p', reply, 'dc-original');
     raw.hidden = true;
     const toggle = ui.button('查看原文', () => {

@@ -1178,6 +1178,32 @@ export async function renderConversation(ui) {
                 article.append(source);
             }
             const r = t.model_route;
+            if (t === latestTurns.at(-1) && t.status === 'completed' && r?.provider === 'searxng' &&
+                    ['verification','login','permission'].includes(r.browser_gate)) {
+                const expires = Date.parse(t.finished_at || t.created_at) + 180000;
+                if (expires > Date.now()) {
+                    const box = ui.el('section', undefined, 'panel');
+                    box.append(ui.el('strong', 'Mac 浏览器 · 等待本人处理'),
+                        ui.el('p', '请在 Mac 的官网窗口处理，回到结果页后再继续。'));
+                    const respond = action => {
+                        if (disposed || inFlight || latestTurns.at(-1) !== t || text.disabled) return;
+                        if (Date.now() >= expires) {
+                            box.replaceChildren(ui.el('p', '窗口已过期，请重新查询。'));
+                            return;
+                        }
+                        if (text.value) {
+                            progress.textContent = '输入框中有草稿，请先保留或发出草稿。';
+                            return;
+                        }
+                        text.value = action;
+                        text.dispatchEvent(new Event('input', {bubbles:true}));
+                        send.click();
+                    };
+                    box.append(ui.button('继续核实网页', () => respond('继续核实网页')),
+                        ui.button('结束', () => respond('结束网页核实'), 'secondary'));
+                    article.append(box);
+                }
+            }
             if (isReminderDelivery(t) || t.reminder?.card_id || t.reminder?.approval_id || t.reminder?.items || t.card_reminder) {
                 output.append(article);
                 continue;

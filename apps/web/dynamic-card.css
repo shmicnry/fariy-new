@@ -113,3 +113,26 @@
 @media (pointer: coarse) {
     .dynamic-card button.button-secondary, .dynamic-card summary { min-height: 44px; }
 }
+
+.dc-offers .dc-body h4 { color: var(--accent); font-size: 14px; }
+.dc-offers .dc-scroll table { table-layout: fixed; }
+.dc-offers .dc-scroll :is(th,td) { min-width: 0; padding: 8px 4px; vertical-align: middle; }
+.dc-offers .dc-scroll td { font-weight: 600; font-size: 16px; white-space: pre-line; }
+.dc-offers .dc-scroll :is(th,td):last-child { width: 38%; text-align: end; }
+.dc-offers .dc-scroll td:last-child { color: var(--accent); font-size: 18px; }
+.dc-offers .dc-body p { font-size: 13px; color: var(--ink-secondary); }
+@container (max-width: 270px) {
+    .dc-offers .dc-scroll td { font-size: 14px; }
+    .dc-offers .dc-scroll td:last-child { font-size: 15px; }
+}
+.dc-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.dc-links a {
+    flex: 1 1 8em; padding: 10px 8px; text-align: center; font-weight: 600;
+    background: var(--accent-soft); color: var(--accent); border-radius: 10px; text-decoration: none;
+}
+.dc-links a:hover { text-decoration: underline; }
+.dc-comparison .dc-metrics h4 { font-size: 1.05em; font-variant-numeric: tabular-nums; }
+.dc-comparison .dc-metrics dl { grid-template-columns: repeat(auto-fit,minmax(min(100%,5rem),1fr)); }
+.dc-comparison .dc-metrics dd { font-size: 1.1em; font-weight: 600; overflow-wrap: anywhere; }
+.dc-comparison .dc-body p { font-size: .9em; color: var(--ink-secondary); }
+.dc-catalog .dc-text { white-space: pre-line; font-variant-numeric: tabular-nums; padding: 8px 0; border-bottom: 1px solid var(--line); }

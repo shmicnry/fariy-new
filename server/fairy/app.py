@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import json
 import logging
+import re
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 import os
@@ -19,6 +20,7 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator, model_valida
 from sqlalchemy import select, text as sql_text
 from .store import Store, Event, Record, now, view
 from .service import fail
+from .browser_read import Visit
 from .memories import MemoryService
 from .cognition import accessible_memories, current_balance_question, explicit_recall
 from .practice import practice_mode, record_feedback
@@ -871,15 +873,18 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                     gap = feedback_text.Gap("unverified", "实时账户余额", via="账户页面")
                     return service.finish_turn(r["id"], text=gap, focus="核对余额的时效")
                 if not metadata.get("media_ref") and media_type == "text":
-                    if owner_chat and not in_call:
-                        if follow := await chat_search.continue_lookup(service, r, text, router, timezone_name):
+                    visit = Visit(service, r, zone=timezone_name) if owner_chat and not in_call else None
+                    if visit:
+                        if follow := await chat_search.continue_lookup(service, r, text, router, timezone_name, visit):
                             (reply, route), refs = follow
-                            return service.finish_turn(r["id"], text=reply, metadata=route, snapshot=refs)
+                            return service.finish_turn(r["id"], text=reply, metadata=route, snapshot=refs,
+                                                       method_trial=visit.trial, presentation=visit.presentation)
                     found = await chat_search.lookup(text, metadata.get("session_id"), r["id"], db, router, forecasts,
-                                                     owner_text=owner_chat and not in_call, timezone_name=timezone_name)
+                                                     owner_text=owner_chat and not in_call, timezone_name=timezone_name, visit=visit)
                     if found is not None:
                         reply, route = found
-                        return service.finish_turn(r["id"], text=reply, metadata=route)
+                        return service.finish_turn(r["id"], text=reply, metadata=route,
+                                                   method_trial=visit and visit.trial, presentation=visit and visit.presentation)
             cue = service.recall_query(text)
             requested = explicit_recall(text) or cue != text
             budget = EXPLICIT_RECALL_TIMEOUT if requested else CHAT_RECALL_TIMEOUT
@@ -1030,6 +1035,14 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return local("local_facts", corrected, snapshot=snapshot, focus="核实回答依据")
         if reply and world.intersection(("prediction", "hypothesis")):
             reply = f"{awareness.TENTATIVE}。{reply}"
+        presentation = getattr(result, "presentation", None)
+        if (not world and reply and dialogue and not attachment and context.get("choose_card")
+                and re.search(r"卡片|对照|对比|比较", text)
+                and result.route.get("provider") == "ollama" and result.route.get("local_outcome") == "answered"
+                and not result.route.get("cloud_used") and not result.proposals
+                and not result.action_plan and not result.read_plan and result.route.get("reply_mode") != "voice"
+                and not dynamic_cards._model_layout(reply, presentation)):
+            presentation = await router.group_for_display(text, reply) or presentation
         return service.finish_turn(
             r["id"],
             text=reply,
@@ -1038,7 +1051,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             metadata={**result.route, **attachment_route},
             capabilities=capabilities,
             proposals=[] if language_hint or world else result.proposals,
-            presentation=None if world else getattr(result, "presentation", None),
+            presentation=None if world else presentation,
             cognition=decision,
             focus=focus,
         )

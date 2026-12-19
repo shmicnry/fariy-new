@@ -171,7 +171,9 @@ class Registry:
     """One registry per host. Only equivalent, local, read-only sources can compete."""
     def __init__(self):
         self.tools = {}
-        self.labels = {}
+        from .browser_read import Corrections
+        self.labels = {(Corrections.family, m.key): ("公开网页条件复核", m.label, m.version)
+                       for m in Corrections.methods}
 
     def add(self, tool):
         keys = {m.key for m in tool.methods}

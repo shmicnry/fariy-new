@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from fastapi import HTTPException
 
 from . import desktop_control, douyin_vision, home, home_requests, home_spaces, initiative, resource_plan, web_search
-from .chat_douyin import chrome_allowed
+from .mac_bridge import chrome_allowed
 from .home_explore import _known, _post_keys, check_resources
 from .knowledge import KnowledgeService
 from .service import fail

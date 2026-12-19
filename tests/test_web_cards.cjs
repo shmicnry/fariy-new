@@ -367,3 +367,77 @@ test('only compact briefings fold articles after the first three and keep every 
         assert.deepEqual(nodes(body).filter(n => n.tag === 'p').map(n => n.text),['报道未独立核实。','以上为全部报道。']);
     }
 });
+
+test('browser handoff offers only trusted actions on the most recent live request', async t => {
+    const {renderConversation} = await import('../apps/web/p1.js');
+    const {ui,timeline} = conversationMock(t);
+    const row = {id:'request', text:'查询', reply:'请在独立窗口处理', status:'completed',
+        created_at:new Date().toISOString(),model_route:{provider:'searxng',browser_gate:'verification'}};
+    const turns = [row];
+    ui.api = async path=>path==='turns' ? turns : [];
+    const chat = await renderConversation(ui);
+    t.after(chat.dispose);
+    function actions(el) {
+        return [el.name,...(el.children||[]).flatMap(actions)].filter(label=>['继续核实网页','结束'].includes(label));
+    }
+    assert.deepEqual(actions(timeline()),['继续核实网页','结束']);
+    turns.push({...row,id:'next',model_route:{provider:'ollama',browser_gate:'login'}});
+    await chat.refresh();
+    assert.deepEqual(actions(timeline()),[]);
+    turns.push({...row,id:'expired',created_at:new Date(Date.now()-181000).toISOString()});
+    await chat.refresh();
+    assert.deepEqual(actions(timeline()),[]);
+});
+
+test('verified comparisons keep every option, starting price and source in the card', async () => {
+    const {dynamicCard} = await import('../apps/web/dynamic-card.js');
+    const blocks = [{kind:'table',title:'2027年4月2日 周五',rows:[['选项','价格'],['AB123\n09:15–10:30','66元起'],['12:00','70元']]},
+        {kind:'text',text:'events.example · 以结算价为准'}];
+    const card = dynamicCard(cardUI(), {id:'items',reply:'完整原文',dynamic_card:{...briefing,family:'offers',blocks}});
+    assert.match(card.root.cls,/dc-offers/);
+    assert.deepEqual(nodes(card.root).filter(n => n.tag === 'td').map(n => n.text),blocks[0].rows.slice(1).flat());
+    assert.ok(nodes(card.root).some(n => n.text === blocks[1].text));
+});
+
+test('comparison links only open matching public HTTPS receipts on the same day', async () => {
+    const {dynamicCard} = await import('../apps/web/dynamic-card.js');
+    const blocks = [{kind:'table',title:'2027年4月2日',rows:[['选项','价格'],['12:00','70元']]}];
+    const links = extra => {
+        const reply = '2027-04-02 甲馆，来源报价。\n\n来源：[events.example](https://events.example/path)\n\n比价（未核价）：[compare.example](' + extra + ')';
+        const card = dynamicCard(cardUI(), {id:'items',reply,dynamic_card:{...briefing,family:'offers',blocks}});
+        return nodes(card.root).filter(n => n.tag === 'a').map(n=>n.href);
+    };
+    const url='https://compare.example/list?day=2027-04-02';
+    assert.deepEqual(links(url),['https://events.example/path',url]);
+    for (const wrong of [url.replace('04-02','04-03'),url.replace('https','custom'),url.replace('.example','.example.evil')])
+        assert.deepEqual(links(wrong),['https://events.example/path']);
+});
+
+test('grouped comparisons preserve independent labels, context and values without inventing links', async () => {
+    const {dynamicCard} = await import('../apps/web/dynamic-card.js');
+    const blocks = [{kind:'text',text:'历史回复，价格未核实'},
+        {kind:'table',title:'方案甲',rows:[['项目','值'],['颜色','蓝'],['容量','2 升']]},
+        {kind:'table',title:'方案乙',rows:[['项目','值'],['颜色','红'],['附加条件','需预约']]}];
+    const reply = '2027-04-02 方案。\n\n来源：[events.example](https://events.example/path)';
+    const render = () => dynamicCard(cardUI(), {id:'test',reply,dynamic_card:{...briefing,family:'comparison',blocks}});
+    const card = render();
+    assert.match(card.root.cls,/dc-comparison/);
+    const labels = tag => nodes(card.root).filter(n=>n.tag === tag).map(n=>n.text);
+    assert.deepEqual(labels('h4'),['方案甲','方案乙']);
+    assert.deepEqual(labels('dt'),['颜色','容量','颜色','附加条件']);
+    assert.deepEqual(labels('dd'),['蓝','2 升','红','需预约']);
+    assert.deepEqual(labels('a'),[]);
+    blocks[0] = {kind:'text',text:'events.example · 以结算价为准'};
+    assert.deepEqual(nodes(render().root).filter(n=>n.tag === 'a').map(n=>n.href),['https://events.example/path']);
+});
+
+test('catalog keeps the complete list and dated source behind a short preview', async () => {
+    const {dynamicCard} = await import('../apps/web/dynamic-card.js');
+    const blocks = [{kind:'text',text:'2027-04-02'}, {kind:'table',rows:[['选项','详情'], ...Array.from({length:8},(_,i)=>['场次'+i,'剩余2'])]}];
+    const url = 'https://kyfw.12306.cn/otn/leftTicket/init?date=2027-04-02';
+    const reply = '2027-04-02\n\n来源：[kyfw.12306.cn]('+url+')';
+    const card = dynamicCard(cardUI(), {id:'test',reply,dynamic_card:{...briefing,family:'catalog',blocks}});
+    assert.ok(nodes(card.root).some(n=>n.text==='其余 5 条'));
+    assert.ok(nodes(card.root).some(n=>n.text==='场次7\n剩余2'));
+    assert.ok(nodes(card.root).some(n=>n.href===url));
+});

@@ -31,7 +31,7 @@ function awarenessRecords(data, active) {
             ['read','compare','search','format','review'].includes(item?.kind)
             && ['verified','partial','blocked','disputed'].includes(item.state)
             && texts(item.steps) && item.steps.length > 0 && item.steps.length <= 8
-            && item.steps.every(step => ['check','read','verify','compute','search','format','context'].includes(step))
+            && item.steps.every(step => ['check','read','verify','compute','search','format','context','desktop','observe','correct','restricted'].includes(step))
             && [item.fallback,item.learned,item.continued].every(v => typeof v === 'boolean'))
             .slice(0,5).map(({kind,state,steps,fallback,learned,continued}) =>
                 ({kind,state,steps:[...steps],fallback,learned,continued})),

@@ -1,4 +1,6 @@
 """Owner chat presentation. Templates store layout choices, never reply text or executable actions."""
+from copy import deepcopy
+from datetime import date
 import hashlib
 import json
 import re
@@ -90,6 +92,7 @@ def reformat(service, turn, words):
                 and route.get("local_outcome") not in ("clarification", "refused")
                 and route.get("reply_mode") != "voice"):
             return service.finish_turn(turn["id"], text=source["reply"], snapshot=snapshot,
+                                       presentation=_comparison(source),
                                        metadata={"provider": "card_layout", "cloud_used": False, "reformatted": True,
                                                  "decision": decision.receipt("format", "verified",
                                                      ["context", "check", "format"], continued=True)})
@@ -131,6 +134,8 @@ def _model_layout(reply, hint):
             blocks.append(dict(kind=kind, rows=rows))
         else:
             blocks.append(dict(kind=kind, text="\n".join(group)))
+    if len(blocks) == 1 and blocks[0]["kind"] == "timeline" and len(blocks[0]["items"]) == 1:
+        return
     if offset == len(lines):
         return card_layout.checked("custom_" + family, lines[0], blocks)
 
@@ -167,10 +172,125 @@ def _arrange(card, pref):
     return style
 
 
+def _comparison(data):
+    route = data.get("model_route") or {}
+    saved = data.get("dynamic_card") or {}
+    if route.get("provider") in ("ollama", "cloud"):
+        return legacy_comparison(data["reply"], data.get("finished_at"))
+    if saved.get("family") == "comparison" and "feedback" not in saved.get("actions", []):
+        return deepcopy(saved)
+    if saved.get("family") in ("offers", "comparison", "catalog") and route.get("provider") in ("searxng", "card_layout"):
+        return card_layout.checked(saved["family"], saved["title"], deepcopy(saved["blocks"]))
+    if (route.get("provider") == "searxng" and route.get("price_query")
+            and (route.get("decision") or {}).get("state") == "verified"):
+        return offer_layout(data["reply"])
+
+
+def offer_layout(reply):
+    """Compatibility for verified quotes that predate structured cards."""
+    body, sep, sources = reply.partition("\n\n来源：")
+    scope, _, quotes = body.partition("，")
+    if not sep or not quotes or len(body) > 2500:
+        return
+    stamp, _, terms = scope.partition(" ")
+    try:
+        day = date.fromisoformat(stamp)
+    except ValueError:
+        return
+    quotes = quotes.removesuffix("这是查询时页面标注的价格，结算价可能变化。").removesuffix("结算价可能变化。")
+    if not quotes.endswith("。"):
+        return
+    groups = []
+    for group in quotes[:-1].split("；"):
+        site, _, values = group.partition(" 显示 ")
+        if group.startswith("页面显示"):
+            site, _, _ = sources[1:].partition("](")
+            values = group.removeprefix("页面显示")
+        if not re.fullmatch(r"[a-zA-Z0-9.-]{1,200}", site) or f"[{site}](https://{site}/" not in sources:
+            return
+        groups.append((site, values))
+    return offer_card(terms, day, groups, "部分搜索引擎暂未响应" in sources)
+
+
+_GROUP = re.compile(r"(?:(?:[A-Za-z][A-Za-z0-9-]{1,15})\s+)?(?:[01]\d|2[0-3]):[0-5]\d(?:–(?:[01]\d|2[0-3]):[0-5]\d)?")
+_LABELS = re.compile(r"(?:^|[；;、]\s*)(" + _GROUP.pattern + r")\s+")
+
+
+def option_groups(value):
+    from .page_evidence import variants
+
+    marks = list(_LABELS.finditer(value))
+    if not marks or marks[0].start() or len(marks) > 12:
+        return []
+    result = []
+    for i, mark in enumerate(marks):
+        end = marks[i+1].start() if i+1 < len(marks) else len(value)
+        rows = variants(value[mark.end():end])
+        if not rows:
+            return []
+        result.append((mark[1], rows))
+    return result
+
+
+def legacy_comparison(reply, timestamp):
+    """Old prose can be reorganised, but it cannot acquire provenance or controls."""
+    import unicodedata
+    from datetime import datetime
+    from .chat_reminders import local_zone
+
+    if not reply or len(reply) > 3000 or "://" in reply or not reply[0].isdigit():
+        return
+    value = unicodedata.normalize("NFKC", reply)
+    head = re.fullmatch(r"(\d{4}-\d\d-\d\d)\s+([^,。]{1,80}),\s*[a-z0-9.-]+ 显示\s+([^。]+)。"
+                        r"(?:这是查询时页面标注的价格,)?结算价可能变化。", value)
+    if not head or not (groups := option_groups(head[3])):
+        return
+    try:
+        day = date.fromisoformat(head[1])
+        sent = datetime.fromisoformat(timestamp).astimezone(local_zone(None)) if timestamp else None
+    except ValueError:
+        return
+    context = f"{day} · 历史回复，价格未核实"
+    if sent and day == sent.date() and all(re.search(r"\d\d:\d\d", k)[0] <= sent.strftime("%H:%M") for k, _ in groups):
+        context += "，当时已过开始时间"
+    card = card_layout.comparison(head[2], groups, context=context)
+    if card:
+        return dict(card, version=1, revision=0, style="standard", actions=["copy", "favorite", "share", "speak"])
+
+
+def offer_card(terms, day, groups, partial=False):
+    title = " · ".join(terms.split())
+    when = f"{day.year}年{day.month}月{day.day}日  周{'一二三四五六日'[day.weekday()]}"
+    if re.search(r"票|场次|班次|出发|入场", terms):
+        when += " · 仅列核实到的报价，非实时余票"
+    if len(groups) == 1:
+        site, values = groups[0]
+        if items := option_groups(values):
+            notes = [f"{site} · 以结算价为准"]
+            if partial:
+                notes.append("部分搜索引擎暂未响应。")
+            return card_layout.comparison(title, items, context=when, notes=notes)
+    blocks = []
+    for site, values in groups:
+        rows = [["选项", "价格"]]
+        for option in values.split("、"):
+            match = re.fullmatch(r"(?:([A-Z]{1,4}\d{2,5}) )?(?:(\d\d:\d\d(?:–\d\d:\d\d)?) )?"
+                                 r"([¥￥]?\s*\d{1,7}(?:\.\d{1,2})?\s*(?:元起?|人民币)?)", option)
+            if not match:
+                return
+            code, times, money = match.groups()
+            rows.append(["\n".join(filter(None, (code, times))) or site, money])
+        blocks.extend([dict(kind="table", title=when, rows=rows),
+                       dict(kind="text", text=f"{site} · 以结算价为准")])
+    if partial:
+        blocks.append(dict(kind="text", text="部分搜索引擎暂未响应。"))
+    return card_layout.checked("offers", title, blocks)
+
+
 def attach(s, data, hint=None):
     route = data.get("model_route") or {}
     provider = route.get("provider")
-    if provider not in ("home", "initiative", "open-meteo", "weatherkit", "ollama", "cloud", "card_layout"):
+    if provider not in ("searxng", "home", "initiative", "open-meteo", "weatherkit", "ollama", "cloud", "card_layout"):
         return
     words, reply = data["text"], data.get("reply")
     if (not reply or data.get("media_type", "text") != "text" or data.get("media_ref")
@@ -183,7 +303,23 @@ def attach(s, data, hint=None):
     if chat_voice.voice_answer_question(words) or (provider != "card_layout" and _PLAIN.search(words)):
         return
     force = provider == "card_layout" or bool(_REQUEST.search(words))
-    if hint is not None and provider == "ollama":
+    comparison = hint if (provider == "card_layout" and route.get("reformatted") or
+                          provider == "searxng" and route.get("price_query")
+                          and (route.get("decision") or {}).get("state") == "verified") else None
+    sections = card_layout.sections(reply) if provider in ("ollama", "cloud", "card_layout") else None
+    if provider == "ollama" and isinstance(hint, card_layout.Grouping):
+        sections = card_layout.bind_groups(reply, hint) or sections
+    if comparison and "actions" in comparison:
+        data["dynamic_card"] = projected_style(s, comparison)
+        return
+    if comparison or sections:
+        card = comparison or sections
+    elif provider == "searxng":
+        return
+    elif provider in ("ollama", "cloud") and (past := legacy_comparison(reply, data.get("finished_at"))):
+        data["dynamic_card"] = projected_style(s, past)
+        return
+    elif hint is not None and provider == "ollama":
         card = _model_layout(reply, hint)
         if not card and force:
             card = card_layout.build(words, reply, route, force=True)
@@ -207,13 +343,39 @@ def attach(s, data, hint=None):
             card = card_layout.checked("general", title, blocks) or card
     if not card:
         return
-    if provider == "card_layout":
+    if provider == "card_layout" and not (comparison or sections):
         # Two pasted lists with unrelated titles must not inherit each other's preferences.
         key = card["title"] if card["title"] != "Fairy" else card["blocks"][0]["kind"]
         card["family"] = "literal_" + hashlib.sha256(key.encode()).hexdigest()[:16]
+    data["dynamic_card"] = projected_style(s, card)
+
+
+def projected_style(s, card):
+    """A projection can use style preferences without changing the historical turn."""
     row, settings = _template(s, card["family"])
-    data["dynamic_card"] = dict(card, version=1, revision=row.revision if row else 0,
-                                style=_arrange(card, settings["current"]), actions=_ACTIONS)
+    return dict(card, version=1, revision=row.revision if row else 0,
+                style=_arrange(card, settings["current"]), actions=_ACTIONS)
+
+
+def _feedback_card(s, data):
+    saved = data.get("dynamic_card")
+    route = data.get("model_route") or {}
+    if data.get("hidden_roles") or data.get("media_ref") or data.get("media_type", "text") != "text":
+        return saved
+    if (not saved and data.get("owner_chat") and route.get("provider") == "searxng"
+            and route.get("price_query") and (route.get("decision") or {}).get("state") == "verified"
+            and not _PLAIN.search(data.get("text", ""))):
+        if offer := offer_layout(data.get("reply", "")):
+            return projected_style(s, offer)
+    if (saved and saved.get("family") in ("general", "comparison")
+            and route.get("provider") in ("ollama", "cloud")
+            and (saved.get("family") == "comparison" or saved.get("blocks")
+                 and saved["blocks"][0].get("kind") in ("list","timeline"))):
+        if past := legacy_comparison(data.get("reply"), data.get("created_at")):
+            return projected_style(s, past)
+    if saved and saved.get("family") in ("offers","comparison","catalog") and "feedback" not in saved.get("actions", []):
+        return projected_style(s, saved)
+    return saved
 
 
 def _change(db, s, card, action, revision=None):
@@ -253,7 +415,7 @@ def feedback(service, turn_id, action, revision, key):
         turn = service.get(s, turn_id, "turn")
         data = view(turn)
         service.active_topic(s, data.get("session_id") or "legacy")
-        card = data.get("dynamic_card")
+        card = _feedback_card(s, data)
         if turn.status != "completed" or not card or "feedback" not in card["actions"]:
             fail(404, "dynamic_card_unavailable")
         if cached := service.replay(s, key, body):
@@ -271,7 +433,7 @@ def adjust_recent(db, s, data, action):
         sql("coalesce(payload::jsonb->>'session_id','legacy')=:sid").bindparams(sid=data.get("session_id") or "legacy"),
         sql("payload::jsonb#>>'{model_route,provider}' IS DISTINCT FROM 'card_style'"),
     ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
-    card = last and view(last).get("dynamic_card")
+    card = last and _feedback_card(s, view(last))
     if not card:
         return "这个话题的上一条回复没有可调整的卡片。"
     return _change(db, s, card, action)["message"]

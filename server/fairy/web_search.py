@@ -15,20 +15,20 @@ from .link_fetch import fetch_text as read_page
 _RUNTIME = Path.home() / "Library/Application Support/Fairy/browser-runtime"
 
 
-async def browser_query(endpoint, query):
+async def _worker(script, payload, timeout):
     if not (_RUNTIME / "node_modules/playwright-core").is_dir():
         return None
     try:
         proc = await asyncio.create_subprocess_exec(
-            "/opt/homebrew/bin/node", str(Path(__file__).with_name("public_search.cjs")), str(_RUNTIME),
+            "/opt/homebrew/bin/node", str(Path(__file__).with_name(script)), str(_RUNTIME),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             env={"HOME": str(Path.home()), "PATH": "/opt/homebrew/bin:/usr/bin:/bin"}, start_new_session=True)
         try:
-            request = json.dumps(dict(endpoint=endpoint, query=query)).encode()
-            data, _ = await asyncio.wait_for(proc.communicate(request), 23)
+            request = json.dumps(payload).encode()
+            data, _ = await asyncio.wait_for(proc.communicate(request), timeout)
             if proc.returncode == 0 and data and len(data) <= 2_000_000:
                 payload = json.loads(data)
-                if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+                if isinstance(payload, dict):
                     return payload
         finally:
             if proc.returncode is None:
@@ -37,6 +37,14 @@ async def browser_query(endpoint, query):
                 await proc.wait()
     except (OSError, ValueError, TimeoutError):
         return None
+
+
+async def browser_query(endpoint, query):
+    return await _worker("public_search.cjs", dict(endpoint=endpoint, query=query), 23)
+
+
+async def rendered_page(**request):
+    return await _worker("page_observer.cjs", request, 26)
 
 
 def search_url():

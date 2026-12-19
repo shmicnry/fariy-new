@@ -126,7 +126,7 @@ class Judgment(BaseModel):
 class DecisionInfo(BaseModel):
     kind: Literal["read", "compare", "search", "format", "review"]
     state: Literal["verified", "partial", "blocked", "disputed"]
-    steps: list[Literal["check", "read", "verify", "compute", "search", "format", "context"]]
+    steps: list[Literal["check", "read", "verify", "compute", "search", "format", "context", "observe", "correct", "restricted", "desktop"]]
     fallback: bool
     learned: bool
     continued: bool

@@ -263,6 +263,7 @@ function renderDecisions(el, records) {
     const kinds = {read:'本机读取',compare:'数据对比',search:'公开搜索',format:'整理卡片',review:'重新核实'};
     const states = {verified:'已完成',partial:'部分完成',blocked:'条件不足',disputed:'来源不一致'};
     const stages = {context:'确认上下文',check:'检查条件',read:'读取',verify:'核对来源',
+                    desktop:'打开 Mac 浏览器',observe:'观察动态页面',correct:'尝试校正日期',restricted:'遇到访问限制',
                     compute:'计算',search:'搜索',format:'整理'};
     const panel = el('section', undefined, 'panel awareness-decisions');
     panel.append(el('h2', '最近核实过程'));
@@ -273,7 +274,9 @@ function renderDecisions(el, records) {
         const notes = [item.continued && '沿用本话题的目标', item.learned && '根据近期经验调整顺序',
             item.fallback && '尝试了备用方法'].filter(Boolean);
         if (notes.length) row.append(el('small', notes.join('，')));
-        const hint = {partial:'请查看原回复中尚未完成的部分。', blocked:'请先核对当前条件和授权。',
+        const hint = item.state === 'partial' && item.steps.includes('restricted')
+            ? '部分页面限制访问，未将受限内容作为依据。'
+            : {partial:'请查看原回复中尚未完成的部分。', blocked:'请先核对当前条件和授权。',
             disputed:'来源一致前暂不采用结论，可稍后重新核实。'}[item.state];
         if (hint) row.append(el('p', hint));
         panel.append(row);

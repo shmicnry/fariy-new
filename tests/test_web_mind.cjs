@@ -254,3 +254,15 @@ test('decision details explain incomplete evidence without leaking data', async 
         assert.ok(panel.text.includes(piece), piece);
     assert.doesNotMatch(panel.text, /secret/);
 });
+
+test('dynamic observations disclose filters and access barriers, never raw DOM', async () => {
+    const {renderAwareness} = await import('../apps/web/mind-awareness.js');
+    const item = {kind:'search',state:'partial',steps:['search','desktop','observe','correct','restricted','verify'],
+                  fallback:true,learned:true,continued:false};
+    const snap = await topology({awareness:{decisions:[{...item,body:'private'}]},embodiment:body});
+    assert.deepEqual(snap.awareness.decisions,[item]);
+    const el = (tag,text) => new Element(tag,text);
+    const panel = renderAwareness({el, view:el('main'),mindBrowsing:{},icon:()=>el('svg'),panel:()=>el('section')},snap);
+    assert.match(panel.text,/打开 Mac 浏览器 → 观察动态页面 → 尝试校正日期 → 遇到访问限制/);
+    assert.doesNotMatch(panel.text,/private/);
+});

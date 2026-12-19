@@ -98,6 +98,14 @@ def application_grants(config):
     return grants
 
 
+def chrome_allowed(service, session, prefs):
+    from .store import view
+    config = next((view(r) for r in service.rows(session, "config") if r.status == "active"), {})
+    return bool(prefs.desktop_enabled and config.get("mac_execute") and
+                {"Google Chrome", "com.google.Chrome", "谷歌浏览器", "/Applications/Google Chrome.app"}.intersection(
+                    application_grants(config)))
+
+
 class MacBridge:
     def __init__(self, service):
         self.service = service

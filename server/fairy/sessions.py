@@ -127,7 +127,27 @@ TURN_DETAILS = """
                        AND r.payload::jsonb#>>'{model_route,provider}'='initiative'
                        AND r.payload::jsonb#>>'{model_route,trigger}'='news_brief'))
          THEN r.payload::jsonb->'dynamic_card' END AS dynamic_card,
+    CASE WHEN page.role='assistant' AND page.type='text' AND r.status='completed'
+              AND NOT (r.payload::jsonb ? 'dynamic_card')
+              AND coalesce(r.payload::jsonb->'hidden_roles','[]'::jsonb)='[]'::jsonb
+              AND r.payload::jsonb#>>'{model_route,provider}'='searxng'
+              AND r.payload::jsonb#>>'{model_route,decision,state}'='verified'
+              AND r.payload::jsonb#>>'{model_route,price_query}'='true'
+              AND coalesce(r.payload::jsonb->>'media_type','text')='text'
+              AND r.payload::jsonb->>'media_ref' IS NULL
+              AND r.payload::jsonb->>'owner_chat'='true'
+         THEN r.payload::jsonb->>'text' END AS offer_prompt,
+    CASE WHEN page.role='assistant' AND page.type='text' AND r.status='completed'
+              AND r.payload::jsonb#>>'{model_route,provider}' IN ('ollama','cloud')
+              AND r.payload::jsonb#>>'{dynamic_card,family}'='general'
+              AND coalesce(r.payload::jsonb->'hidden_roles','[]'::jsonb)='[]'::jsonb
+              AND r.payload::jsonb#>>'{dynamic_card,blocks,0,kind}' IN ('timeline','list')
+         THEN true END AS legacy_group,
     CASE WHEN page.role='user' THEN r.payload::jsonb->>'client_request_hash' END AS client_request_hash,
+    CASE WHEN page.role='assistant' AND r.status='completed'
+              AND r.payload::jsonb#>>'{model_route,provider}'='searxng'
+              AND r.payload::jsonb#>>'{model_route,browser_gate}' IN ('login','verification','permission')
+         THEN r.payload::jsonb#>>'{model_route,browser_gate}' END AS browser_gate,
     CASE WHEN page.role='assistant' THEN r.payload::jsonb#>>'{model_route,voice_error}' END AS voice_error,
     CASE WHEN page.role='assistant' AND page.type='audio'
               AND r.payload::jsonb#>>'{model_route,reply_voice_seconds}' ~ '^[1-9][0-9]{0,8}$'
@@ -409,7 +429,7 @@ def session_routes(service):
                 FROM ({query}) page JOIN records r ON r.id=page.turn_id
                 ORDER BY page.position
             """
-            return [dict(row) for row in s.execute(text(query), {
+            return [_message(row, s) for row in s.execute(text(query), {
                 "sid":sid, "limit":limit, "offset":offset, "around":around, "q":q.strip(),
             }).mappings()]
 
@@ -506,6 +526,7 @@ class ConversationMessage(BaseModel):
     favorite: bool
     turn_status: str
     turn_error: str | None
+    browser_gate: Literal["login", "verification", "permission"] | None = None
     voice_error: str | None
     voice_seconds: int | None = Field(None, ge=1)
     reminder_state: str | None
@@ -557,6 +578,21 @@ def message_boundary(row):
     return {"at": row["created_at"], "turn": row["turn_id"], "assistant": row["role"] == "assistant"}
 
 
+def _message(row, session):
+    from .dynamic_cards import _PLAIN, offer_layout, legacy_comparison, projected_style
+
+    result = dict(row)
+    if result.pop("legacy_group", None):
+        if projected := legacy_comparison(result["content"], result["created_at"]):
+            result["dynamic_card"] = projected_style(session, projected)
+    prompt = result.pop("offer_prompt", None)
+    if prompt and not _PLAIN.search(prompt) and (card := offer_layout(result["content"])):
+        result["dynamic_card"] = projected_style(session, card)
+    elif (saved := result.get("dynamic_card")) and saved.get("family") in ("comparison", "offers", "catalog") and "feedback" not in saved.get("actions", []):
+        result["dynamic_card"] = projected_style(session, saved)
+    return result
+
+
 def timeline_rows(session, limit, *, descending=True, boundary=None, filters=(), params=None):
     conditions = ["""coalesce((SELECT topic.scope='owner' AND topic.kind='chat_session'
                            AND topic.status='active' FROM records topic WHERE topic.id=m.session_id),
@@ -577,7 +613,7 @@ def timeline_rows(session, limit, *, descending=True, boundary=None, filters=(),
         FROM page JOIN records r ON r.id=page.turn_id
         ORDER BY page.created_at {direction},page.turn_id {direction},(page.role='assistant') {direction}
     """
-    return [dict(row) for row in session.execute(text(query), options).mappings()]
+    return [_message(row, session) for row in session.execute(text(query), options).mappings()]
 
 
 def numbered(rows):

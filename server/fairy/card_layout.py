@@ -2,6 +2,8 @@
 import re
 from itertools import groupby
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from . import market_history, world_news
 
 
@@ -164,6 +166,92 @@ def numbered_list(lines, family="general", layout=None):
     return checked(family, title or "Fairy", [dict(kind="list", items=items)])
 
 
+def comparison(title, groups, *, context="", notes=()):
+    """One heading per object, one row per attribute. No inferred values or actions."""
+    blocks = [dict(kind="text", text=context)] if context else []
+    seen = set()
+    for label, pairs in groups:
+        if not label or not pairs or label in seen or len({p[0] for p in pairs}) != len(pairs):
+            return
+        seen.add(label)
+        blocks.append(dict(kind="table", title=label, rows=[["项目", "值"], *pairs]))
+    if seen:
+        blocks.extend(dict(kind="text", text=note) for note in notes)
+        return checked("comparison", title, blocks)
+
+
+class Attribute(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    label: str = Field(min_length=1, max_length=24)
+    value: str = Field(min_length=1, max_length=120)
+
+
+class Group(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=80)
+    fields: list[Attribute] = Field(min_length=1, max_length=8)
+
+
+class Grouping(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str = Field(max_length=80)
+    groups: list[Group] = Field(max_length=8)
+
+
+def bind_groups(reply, hint):
+    """Allow only lossless, ordered partitions of the original reply, never generated links."""
+    if len(hint.groups) < 2 or re.search(r"://|javascript:|[\x60<>]", reply, re.I):
+        return
+    rest = reply
+    def take(value):
+        nonlocal rest
+        rest = rest.lstrip(" \t\n\r#*：:，,。；;、")
+        if value and rest.startswith(value):
+            rest = rest[len(value):]
+            return True
+        return False
+
+    title = hint.title
+    # Some replies put an overall heading and a second heading before inline groups.
+    # Preserve that whole prefix, including any qualifiers the model omitted.
+    prefix, marker, _ = reply.partition(hint.groups[0].name)
+    if marker and prefix.rstrip().endswith("#") and title in prefix:
+        title = prefix.rstrip(" #\t\r\n")
+    if title and not take(title):
+        return
+    groups = []
+    for group in hint.groups:
+        if not take(group.name):
+            return
+        rows = []
+        for item in group.fields:
+            # A value may lack a printed label. Use a neutral label in that case.
+            printed = take(item.label)
+            if not take(item.value):
+                return
+            rows.append([item.label if printed else f"属性 {len(rows)+1}", item.value])
+        groups.append((group.name, rows))
+    if not rest.strip(" \t\n\r。；;"):
+        return comparison(title or "对照", groups)
+
+
+def sections(reply):
+    """Accept complete groups only. Partial extraction must fall back to the original."""
+    if "\n#" not in reply or len(reply) > 12000 or re.search(r"https?://|javascript:|~~~|\x60{3}", reply, re.I):
+        return
+    lines = [line.strip() for line in reply.splitlines() if line.strip()]
+    groups = []
+    for line in lines[1:]:
+        if heading := re.fullmatch(r"#{1,6}\s+(.+)", line):
+            groups.append((heading[1], []))
+        elif groups and (field := re.fullmatch(r"([^\d:：][^:：]{0,49})[：:]\s*(.+)", line)):
+            groups[-1][1].append([field[1].strip(), field[2].strip()])
+        else:
+            return
+    if len(groups) > 1:
+        return comparison(lines[0].lstrip("# "), groups)
+
+
 def _generic(reply, force):
     if re.search(r"https?://|javascript:|~~~|```", reply, re.I):
         return
@@ -210,6 +298,10 @@ def _generic(reply, force):
             blocks.append(dict(kind="list", items=part))
         else:
             blocks.append(dict(kind="text", text="\n".join(part)))
+    if len(blocks) == 1 and blocks[0]["kind"] in ("list", "timeline") and len(blocks[0]["items"]) == 1:
+        if not _valid(blocks[0]) or (not force and not title):
+            return
+        blocks = [dict(kind="text", text=blocks[0]["items"][0])]
     if force or title or any(b["kind"] != "text" for b in blocks):
         return checked("general", title or "Fairy", blocks)
 
@@ -238,4 +330,13 @@ def build(words: str, reply: str, route: dict, *, force: bool = False) -> dict |
             return _history(words, reply)
     if provider in ("open-meteo", "weatherkit"):
         return _weather(reply)
-    return _generic(reply, force)
+    return sections(reply) or _generic(reply, force)
+
+
+def catalog(title, header, items, footer):
+    """Keep every item in the payload. Clients may fold the preview only."""
+    blocks = [dict(kind="text", text=header)]
+    for index in range(0, len(items), 19):
+        blocks.append(dict(kind="table", rows=[["选项", "详情"], *items[index:index + 19]]))
+    blocks.append(dict(kind="text", text=footer))
+    return checked("catalog", title, blocks) if items else None

@@ -8,8 +8,8 @@ from fastapi import HTTPException
 
 from . import douyin_vision, home, home_explore, home_spaces
 from .knowledge import KnowledgeService
+from .mac_bridge import chrome_allowed
 from .service import fail
-from .store import view
 
 # The boilerplate "复制打开抖音，看看…" is not a request from the owner.
 _SHARE = re.compile(r"(?:[\d. -]{1,12})?复制打开抖音[，, ]*看看【[^】\n]{1,60}的作品】(.{0,280})", re.S)
@@ -51,14 +51,6 @@ def request(text, *, passive=False):
     if cues and all(_ASK.fullmatch(p) or _OPINION.fullmatch(p) for p in cues):
         return link[0], caption, any(_OPINION.fullmatch(p) or "评价" in p for p in cues)
     return None
-
-
-def chrome_allowed(service, session, prefs):
-    config = next((view(r) for r in service.rows(session, "config") if r.status == "active"), {})
-    from .mac_bridge import application_grants
-    return bool(prefs.desktop_enabled and config.get("mac_execute") and
-                {"Google Chrome", "com.google.Chrome", "谷歌浏览器", "/Applications/Google Chrome.app"}.intersection(
-                    application_grants(config)))
 
 
 def _authorize(db, url, target):
