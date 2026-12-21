@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 const spaces = {life: '生活空间', work: '工作空间', research: '研究空间'};
 
 // Reading chats is a separate owner action, never a side effect of refreshing Home.
@@ -20,7 +21,7 @@ export function clipPanel({ui, state, space, section, bar, note, input, select})
 
     function card(item, current) {
         const row = el('article', undefined, 'memory-row');
-        const when = new Date(item.created_at).toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai'});
+        const when = displayTime(new Date(item.created_at),{zone:'Asia/Shanghai'});
         row.append(el('h4', item.category + ' · ' + spaces[item.space]),
             note('聊天原话 · ' + when + ' 北京时间'), el('p', item.text));
         const title = input(row, '知识标题', 'input', {required: true, maxChars: 160});

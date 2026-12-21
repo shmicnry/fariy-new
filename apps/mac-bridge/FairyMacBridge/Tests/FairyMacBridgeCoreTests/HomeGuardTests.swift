@@ -102,6 +102,14 @@ final class HomeGuardTests: XCTestCase {
         XCTAssertEqual(try tracked.windowToken(info: input, pid: 41, frame: frame), "41:1")
         XCTAssertThrowsError(try tracked.windowToken(info: others, pid: 41, frame: frame))
         XCTAssertThrowsError(try tracked.windowToken(info: input + [item(41, 2)], pid: 41, frame: frame))
+        var first = item(41, 1)
+        var second = item(41, 2)
+        first[kCGWindowName as String] = "Draft"
+        second[kCGWindowName as String] = "Other"
+        XCTAssertEqual(try tracked.windowToken(info:[first,second],pid:41,frame:frame,title:"Draft"),"41:1")
+        XCTAssertThrowsError(try tracked.windowToken(info:[first,second],pid:41,frame:frame,title:"Dr"))
+        second[kCGWindowName as String] = "Draft"
+        XCTAssertThrowsError(try tracked.windowToken(info:[first,second],pid:41,frame:frame,title:"Draft"))
         var incomplete = item(41, 2)
         incomplete.removeValue(forKey: kCGWindowNumber as String)
         XCTAssertThrowsError(try tracked.windowToken(info: input + [incomplete], pid: 41, frame: frame))

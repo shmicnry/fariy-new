@@ -251,6 +251,9 @@ async def verify_price(hits, terms, day, visit=None, *, partial=False):
             reasons.append("部分页面未能加载")
         detail = "，".join(reasons) or "页面未提供足够的匹配依据"
         return f"{scope}，{detail}，未核实到匹配的报价。", [] if visit else current[:2], False
+    if getattr(visit, "catalogue", None):
+        body, _, complete = visit.catalogue
+        return body, list(found), complete
     if visit is not None and day:
         from .dynamic_cards import offer_card
         groups = [(urlsplit(hits[i]["url"]).hostname, value) for i, value in found.items()]
@@ -420,6 +423,22 @@ async def weather_reply(city, day, forecasts, router, count):
     return reply, {**route, "weather_city": city, "weather_day": day, "forecast_days": count}
 
 
+async def list_lookup(visit, hits, keywords, day):
+    visit.list_only = True
+    try:
+        terms = re.sub(r"列表页|列表|清单|目录|全部|所有|一览", "", keywords).strip()
+        if day:
+            terms = terms.replace(day.isoformat(), "").strip()
+        if terms:
+            found = await visit.read({i:h["url"] for i,h in enumerate(hits)}, terms, day)
+            if found and visit.catalogue:
+                for i, (url, _) in found.items():
+                    hits[i] = dict(hits[i], url=url)
+                return visit.catalogue[0], list(found), visit.catalogue[2]
+    finally:
+        visit.list_only = False
+
+
 async def search_reply(keywords, router, weather=False, *, price_terms=None, day=None, visit=None):
     try:
         response = await web_search.search(keywords, router.transport, browser=not weather)
@@ -451,12 +470,15 @@ async def search_reply(keywords, router, weather=False, *, price_terms=None, day
         if price_terms:
             reply, used, verified = await verify_price(
                 hits, price_terms, day, visit if router.transport is None else None, partial=response["partial"])
+        elif (visit and router.transport is None and re.search(r"列表|清单|目录|全部|所有|一览|列表页",keywords)
+              and (catalogue := await list_lookup(visit, hits, keywords, day))):
+            reply, used, verified = catalogue
         elif weather:
             reply = f"暂时未能核实{keywords}的预报数据。可查看最新预报："
             used = [0]
         else:
             summary, expanded = await resolve_sources(keywords, router, hits)
-            if not summary and visit and router.transport is None:
+            if not summary and visit and not visit.gate and router.transport is None:
                 rendered = await visit.read({i: h["url"] for i, h in enumerate(hits[:2])})
                 if rendered:
                     indices = list(rendered)
@@ -487,6 +509,12 @@ async def search_reply(keywords, router, weather=False, *, price_terms=None, day
                             and not re.search(r"[\s()<>\\\[\]]", candidate)):
                         reply += f"\n\n比价（未核价）：[{host}]({candidate})"
                         break
+    if getattr(visit,"catalogue",None):
+        return reply, dict(provider="searxng", result_count=len(visit.presentation["destinations"]["items"]),
+                           catalog_query=True, browser_used=True, cloud_used=False,
+                           decision=decision.receipt("search","verified" if verified else "partial",
+                           ["check","search","read","desktop","observe"]+(["correct"] if visit.corrected else [])+["verify"],
+                           learned=visit.learned))
     if response["partial"]:
         reply += "\n\n部分搜索引擎暂未响应。"
     if price_terms and day and not weather:

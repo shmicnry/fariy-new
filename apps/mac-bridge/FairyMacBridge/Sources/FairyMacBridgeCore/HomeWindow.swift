@@ -31,7 +31,7 @@ func matchingWindow(_ windows: [WindowCandidate], bundleID: String, pid: pid_t, 
 }
 
 extension HomeRequest {
-    func windowToken(info: [[String: Any]], pid: pid_t, frame: CGRect) throws -> String {
+    func windowToken(info: [[String: Any]], pid: pid_t, frame: CGRect, title: String? = nil) throws -> String {
         var candidates: [WindowCandidate] = []
         for item in info {
             guard item[kCGWindowOwnerPID as String] as? pid_t == pid,
@@ -43,6 +43,15 @@ extension HomeRequest {
                 let id = item[kCGWindowNumber as String] as? CGWindowID
             else { throw wrongWindow }
             candidates.append(WindowCandidate(id: id, bundleID: bundleID, pid: pid, frame: rect))
+        }
+        // Titles are ephemeral tie breakers only. Never export them or choose by z-order.
+        if candidates.filter({ $0.frame == frame }).count > 1, let title, !title.isEmpty {
+            let ids = Set(info.compactMap { item -> CGWindowID? in
+                guard item[kCGWindowOwnerPID as String] as? pid_t == pid,
+                      item[kCGWindowName as String] as? String == title else { return nil }
+                return item[kCGWindowNumber as String] as? CGWindowID
+            })
+            candidates.removeAll { !ids.contains($0.id) }
         }
         return try windowToken(candidates, pid: pid, frame: frame)
     }
@@ -81,7 +90,8 @@ func activeWindowToken(_ request: HomeRequest, pid: pid_t, window: AXUIElement) 
             as? [[String: Any]]
     else { throw wrongWindow }
     guard (try? bounds(window)) == frame else { throw wrongWindow }
-    return try request.windowToken(info: info, pid: pid, frame: frame)
+    let title = attribute(window, kAXTitleAttribute as CFString) as? String
+    return try request.windowToken(info: info, pid: pid, frame: frame, title: title)
 }
 
 // Only these fixed labels can leave the helper. Screenshots, OCR text and
@@ -145,6 +155,21 @@ func scanWindow(
         try recheck()
         return WindowScan(token: original.token, vision: try VisualState(controls: controls, lines: []))
     }
+    let lines = try await readWindowLines(request, pid: pid, frame: frame, liveToken: original.token, recheck: recheck)
+    if request.visualState == true {
+        guard let controls = original.controls else { throw windowUnavailable }
+        let vision = try VisualState(controls: controls, lines: lines)
+        try recheck()
+        return WindowScan(token: original.token, vision: vision)
+    }
+    return WindowScan(labels: lines.compactMap { $0["text"] as? String })
+}
+
+@MainActor
+func readWindowLines(_ request: HomeRequest, pid: pid_t, frame: CGRect, liveToken: String?,
+                     literalASCII: Bool = false, recheck: () throws -> Void) async throws -> [[String: Any]] {
+    try connectWindowServer()
+    try recheck()
     let shared = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
     guard let windows = shared?.windows else { throw windowUnavailable }
     let candidates = windows.compactMap { window -> WindowCandidate? in
@@ -153,7 +178,10 @@ func scanWindow(
             id: window.windowID, bundleID: owner.bundleIdentifier, pid: owner.processID,
             frame: window.frame, visible: window.isOnScreen, layer: window.windowLayer)
     }
-    let id = try request.captureID(candidates, pid: pid, frame: frame, liveToken: original.token)
+    let scoped = candidates.filter { candidate in
+        liveToken == nil || liveToken == "\(pid):\(candidate.id)"
+    }
+    let id = try request.captureID(scoped, pid: pid, frame: frame, liveToken: liveToken)
     guard let target = windows.first(where: { $0.windowID == id }) else { throw windowUnavailable }
     // A window-only filter excludes unrelated windows even if they overlap.
     // Never fall back to a display, a screen rectangle, or a different app.
@@ -167,13 +195,8 @@ func scanWindow(
     try recheck()
     let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     try recheck()
-    guard let image, let lines = try? recognizeImage(image)["lines"] as? [[String: Any]]
+    guard let image, let lines = try? recognizeImage(image, literalASCII: literalASCII)["lines"] as? [[String: Any]]
     else { throw windowUnavailable }
-    if request.visualState == true {
-        guard let controls = original.controls else { throw windowUnavailable }
-        let vision = try VisualState(controls: controls, lines: lines)
-        try recheck()
-        return WindowScan(token: original.token, vision: vision)
-    }
-    return WindowScan(labels: lines.compactMap { $0["text"] as? String })
+    try recheck()
+    return lines
 }

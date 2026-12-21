@@ -133,7 +133,8 @@ class Native:
             reply = run_bridge(
                 self.executable,
                 "practice",
-                timeout=7,
+                # A read-only match may perform two accurate Vision passes on a cold start.
+                timeout=15 if action == "match" else 7,
                 payload=json.dumps(dict(self.base, action=action, window=self.window, **fields)),
             )
             if reply.returncode:
@@ -162,6 +163,11 @@ class Native:
 
     def observe(self):
         return self.exchange("snapshot", query=self.subject)
+
+    def match_visible(self, window, query):
+        if self.window != window or self.subject != query:
+            fail(409, "focus_mismatch")
+        return self.exchange("match", query=query).get("matched") is True
 
     def sample_progress(self, target):
         return self.exchange("sample", target=target, query=self.subject).get("position")

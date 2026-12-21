@@ -441,3 +441,23 @@ test('catalog keeps the complete list and dated source behind a short preview', 
     assert.ok(nodes(card.root).some(n=>n.text==='场次7\n剩余2'));
     assert.ok(nodes(card.root).some(n=>n.href===url));
 });
+
+test('catalog links are bound to rows across blocks and never run instructions', async () => {
+    const {validDynamicCard} = await import('../apps/web/dynamic-card.js');
+    const source='https://public.example/browse';
+    const card={version:1,family:'catalog',style:'standard',revision:0,title:'目录',actions:['copy'],
+        blocks:['甲','乙'].map(label=>({kind:'table',rows:[['名称','信息'],[label,'介绍']]}))};
+    const valid = (items, extra={}) => validDynamicCard({...card,destinations:{source,items,...extra}});
+    assert.equal(valid(['',source+'/2']),true);
+    const {dynamicCard} = await import('../apps/web/dynamic-card.js');
+    const rendered = dynamicCard(cardUI(),{id:'new',reply:'original',dynamic_card:{...card,destinations:{source,items:['',source+'/2']}}});
+    const links = nodes(rendered.root).filter(n=>n.tag==='a');
+    assert.deepEqual(links.map(l=>l.href),[source+'/2',source]);
+    assert.ok(links.every(l=>l.rel==='noopener noreferrer'));
+    assert.equal(valid([source]),false);
+    assert.equal(valid(['',''],{script:'click'}),false);
+    for(const link of ['javascript:void(0)','https://fake.example/x','https://public.example@fake.example/x',
+        source+'?token=test',source+'/%256cogin',source+'/%70ayment',source+'?next=https://evil.example/']) {
+        assert.equal(valid(['',link]),false,link);
+    }
+});

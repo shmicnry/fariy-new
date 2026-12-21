@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 // Server-authoritative play. Scrubbing a replay never issues a move.
 const names = {human: '你', fairy: 'Fairy', rival: '晚霞'};
 const players = {duel: ['你', 'Fairy'], watch: ['Fairy', '晚霞']};
@@ -201,7 +202,7 @@ export async function matchPanel({ui, section, bar, note}) {
         step = current?.moves.length || 0;
         archive.replaceChildren(...recent.map(m => {
             const date = new Date(m.created_at);
-            const stamp = (date.getMonth() + 1) + '/' + date.getDate() + ' ' + date.toLocaleTimeString('zh-CN');
+            const stamp = displayTime(date,{short:true});
             return new Option(stamp + ' · ' + modes[m.mode] + ' · ' + result(m), m.id, false, m.id === current?.id);
         }));
     }

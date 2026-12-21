@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {fileList} from './mind-files.js';
 import {desktopPanel} from './home_desktop.js';
 
@@ -91,7 +92,7 @@ function renderInstallation(ui, item, mutate) {
         const expiry = new Date(item.expires);
         if (valid && expiry.getTime() > Date.now()) {
             const [action, label] = transitions[status];
-            card.append(el('small', '有效期至 ' + expiry.toLocaleString('zh-CN')));
+            card.append(el('small', '有效期至 ' + displayTime(expiry)));
             actions.append(confirmButton(label, '确认仅这一步？',
                 scope + ' 本次来源 ' + candidate.url + '，SHA-256 为 ' + candidate.sha256,
                 () => submit(action), 'primary'));
@@ -211,6 +212,7 @@ function show(ui, body, signal) {
 
 export function renderResources(ui, root) {
     privatePanel(ui, root, 'Mac 桌面、工具与协作', show);
+    privatePanel(ui, root, '任务中心 · 核实与投递', showWork);
 }
 
 function privatePanel(ui, root, title, render, first = false) {
@@ -257,4 +259,101 @@ export function renderFileOrganization(ui, root, locate) {
         if (doc.hidden) close();
     }, {signal:ui.viewSignal});
     doc.defaultView.addEventListener?.('pagehide', close, {signal:ui.viewSignal});
+}
+
+const workLabels = {queued:'已安排',running:'进行中',waiting:'已暂停',done:'已核实',cancelled:'已取消',failed:'失败'};
+const actionLabels = {hold:'暂停',resume:'继续',cancel:'取消任务'};
+
+export function workActions(status) {
+    if (status === 'waiting') return ['resume','cancel'];
+    return status === 'queued' || status === 'running' ? ['hold','cancel'] : [];
+}
+
+export function readRequest(key, tools, value, topic = '', notify = false) {
+    const topics = topic.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    const count = tools.length + topics.length;
+    if (!count || count > 5 || topics.some(value => value.length < 2 || value.length > 80) ||
+        new Set([...tools,...topics]).size !== count) return null;
+    const request = {key,tools};
+    if (topics.length) request.topics = topics;
+    if (notify) request.deliver = true;
+    if (!value) return request;
+    const date = new Date(value);
+    return date > new Date() ? {...request,when:date.toISOString()} : null;
+}
+
+function showWork({api,el,button}, body, signal) {
+    let pending = false;
+    const render = async (path, payload) => {
+        if (pending || signal.aborted) return;
+        pending = true;
+        try {
+            if (path) await api(path,'POST',payload);
+            if (signal.aborted) return;
+            const {items,tools,search} = await api('agent/tasks');
+            if (signal.aborted) return;
+            const controls = el('div');
+            const checks = [];
+            const time = el('input');
+            time.type = 'datetime-local';
+            const schedule = el('label','指定时间（留空立即核实）');
+            schedule.append(time);
+            for (const t of tools) {
+                const input = el('input');
+                input.type = 'checkbox';
+                input.value = t.key;
+                const label = el('label');
+                label.append(input, el('span',t.label));
+                controls.append(label);
+                checks.push(input);
+            }
+            const topic = el('textarea');
+            topic.rows = 2;
+            if (search) {
+                const label = el('label','公开搜索关键词（每行一项，2 到 80 字。将联网查询，请勿填写私人信息）');
+                label.append(topic);
+                controls.append(label);
+            }
+            const notify = el('input');
+            notify.type = 'checkbox';
+            const label = el('label');
+            label.append(notify, el('span','结果就绪时请求通知，不含查询内容'));
+            controls.append(label);
+            const notice = el('p','最多 5 项。通知受设备与勿扰设置影响。');
+            const key = crypto.randomUUID();
+            controls.append(schedule, notice, button('安排核实', () => {
+                const request = readRequest(key, checks.filter(c => c.checked).map(c => c.value), time.value, topic.value, notify.checked);
+                if (!request) notice.textContent = '请选择 1 至 5 项，并检查指定时间是否在未来。';
+                else render('agent/tasks', request);
+            }), button('刷新任务', () => render()));
+            body.replaceChildren(controls);
+            if (!items.length) body.append(el('p','暂无读取任务'));
+            for (const item of items) {
+                const row = el('section',undefined,'mind-judgment');
+                row.append(el('strong',item.goal),el('small',workLabels[item.status] || '待核实'));
+                row.append(el('p',[item.result,item.method,displayTime(new Date(item.observed || item.due))]
+                    .filter(Boolean).join(' · ')));
+                const controls = workActions(item.status).filter(action =>
+                    Array.isArray(item.actions) ? item.actions.includes(action) : item.resource !== 'desktop');
+                if (knownId(item.id)) for (const action of controls) {
+                    row.append(button(actionLabels[action],() => render('agent/tasks/' + item.id,
+                        {revision:item.revision,action})));
+                }
+                if (knownId(item.id) && item.resource !== 'desktop' && item.status === 'queued') {
+                    row.append(button('改到指定时间', () => {
+                        const request = readRequest(key, [item.id], time.value);
+                        if (!request?.when) notice.textContent = '请先在上方指定一个未来时间。';
+                        else render('agent/tasks/' + item.id, {revision:item.revision,action:'move',when:request.when});
+                    }));
+                }
+                if (item.reason === 'no_evidence') row.append(el('small','未核实到匹配的公开原文'));
+                if (item.resource === 'desktop' && item.status === 'waiting') row.append(el('small','请在 Mac 任务中查看详情'));
+                body.append(row);
+            }
+        } catch {
+            if (!signal.aborted) body.replaceChildren(el('p','未确认当前状态，请先刷新。'),
+                button('刷新任务',() => render()));
+        } finally { pending = false; }
+    };
+    void render();
 }

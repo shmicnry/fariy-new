@@ -446,12 +446,14 @@ def run_cycle(
                 expire_drafts(db)
         except Exception as exc:
             error = error or type(exc).__name__
-        try:
-            from .initiative_push import deliver_pending
-            deliver_pending(db)
-        except Exception as exc:
-            # A push transport outage must not roll back the in-app message.
-            summary["initiative_push_error"] = type(exc).__name__
+    # Result events expire after five minutes. Drain one per worker tick,
+    # independently of the much slower reflection schedule.
+    try:
+        from .initiative_push import deliver_pending
+        deliver_pending(db, not check_initiative)
+    except Exception as exc:
+        # A push transport outage must not roll back the in-app message.
+        summary["initiative_push_error"] = type(exc).__name__
     publish = heartbeat or write_status
     publish(
         state_dir,

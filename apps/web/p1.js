@@ -1,3 +1,4 @@
+import {displayTime, displayDates} from './display-time.js';
 import {helpId, requestInbox} from './home_requests.js';
 import {dynamicCard} from './dynamic-card.js';
 import {conversationCards, isReminderDelivery, mountCardComposer, readChatCards, renderTaskCard,
@@ -397,7 +398,7 @@ export async function renderModels(ui) {
         const row = ui.el('article', undefined, 'model-call');
         const detail = ui.el('div');
         detail.append(ui.el('strong', record.model), ui.el('small',
-            (record.phase === 'local' ? '本机' : '云端') + (record.created_at ? ' · ' + new Date(record.created_at).toLocaleString() : ''), 'muted'));
+            (record.phase === 'local' ? '本机' : '云端') + (record.created_at ? ' · ' + displayTime(new Date(record.created_at)) : ''), 'muted'));
         row.append(detail, ui.el('span', ui.statusName(record.status), 'call-status'));
         if (record.cost_microcents != null) row.append(ui.el('small',
             (record.cost_microcents / 100_000).toFixed(6) + ' ' + (record.cloud_currency || ''), 'muted'));
@@ -461,7 +462,7 @@ export async function renderMemories(ui) {
                     const quote = ui.el('blockquote', record.text, 'source');
                     quote.dataset.source = id;
                     content.replaceChildren(quote);
-                    if (record.created_at) content.append(ui.el('small', '记录于 ' + new Date(record.created_at).toLocaleString(), 'muted'));
+                    if (record.created_at) content.append(ui.el('small', '记录于 ' + displayTime(new Date(record.created_at)), 'muted'));
                     state = 'ready';
                 } catch {
                     state = 'error';
@@ -1168,7 +1169,7 @@ export async function renderConversation(ui) {
                 visibleDynamic.set(t.id, dynamic);
                 article.append(dynamic.root);
             } else {
-                article.append(ui.el('p', t.reply || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
+                article.append(ui.el('p', displayDates(t.reply) || (t.error ? explain(t.error) : t.status === 'pending' ? '正在处理……' : '已中断'), 'assistant-message'));
             }
             if (t.reply?.includes('（来源：Apple Weather）')) {
                 const source = ui.el('a', ' Weather · 数据来源');
@@ -1417,7 +1418,7 @@ export async function renderDevices(ui) {
     for (const d of devices) {
         const row = ui.el('div', undefined, 'row');
         row.append(ui.el('strong', d.name));
-        row.append(ui.el('p', (d.status === 'active' ? '可用' : '已吊销') + ' · 配对时间：' + new Date(d.created_at).toLocaleString(), 'muted'));
+        row.append(ui.el('p', (d.status === 'active' ? '可用' : '已吊销') + ' · 配对时间：' + displayTime(new Date(d.created_at)), 'muted'));
         if (d.status === 'active') row.append(ui.confirmButton(
             '吊销此设备',
             '吊销「' + d.name + '」',

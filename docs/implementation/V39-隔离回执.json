@@ -1,0 +1,700 @@
+{
+  "note": "开发机隔离验证。cert 第 1 项因追加日志重复执行，计分一次。前八项进入六类验收。",
+  "applications": [
+    "预览",
+    "预览",
+    "预览",
+    "ColorSync 实用工具",
+    "ColorSync 实用工具",
+    "ColorSync 实用工具",
+    "文本编辑",
+    "文本编辑",
+    "文本编辑"
+  ],
+  "native": {
+    "native": {
+      "1": [
+        "permissions true true",
+        "created",
+        "opened",
+        "content false",
+        "stopped Stop Optional(Trial.Stop.unavailable)"
+      ],
+      "2": [
+        "permissions true true",
+        "not idle"
+      ],
+      "3": [
+        "permissions true true",
+        "not idle"
+      ],
+      "4": [
+        "permissions true true",
+        "created",
+        "opened",
+        "stopped Stop Optional(Trial.Stop.binding)"
+      ],
+      "5": [
+        "permissions true true",
+        "input"
+      ],
+      "6": [
+        "permissions true true",
+        "input"
+      ],
+      "7": [
+        "permissions true true",
+        "not idle"
+      ],
+      "8": [
+        "permissions true true",
+        "not idle"
+      ],
+      "9": [
+        "permissions true true",
+        "not idle"
+      ]
+    },
+    "re": {
+      "1": [
+        "permissions true true",
+        "created",
+        "opened",
+        "closed true",
+        "stopped BridgeError nil"
+      ],
+      "4": [
+        "permissions true true",
+        "created",
+        "opened",
+        "ocr 3 [0.5]",
+        "content false",
+        "closed true",
+        "stopped Stop Optional(Trial.Stop.unavailable)"
+      ],
+      "7": [
+        "permissions true true",
+        "created",
+        "opened",
+        "ocr 4 [0.5]",
+        "content false",
+        "closed true",
+        "stopped Stop Optional(Trial.Stop.unavailable)"
+      ]
+    },
+    "ac": {
+      "1": [
+        "permissions true true",
+        "created",
+        "opened",
+        "closed true",
+        "stopped BridgeError nil document_mismatch"
+      ],
+      "4": [
+        "permissions true true",
+        "created",
+        "opened",
+        "ocr 10 [1.0]",
+        "content true",
+        "stopped Stop Optional(Trial.Stop.binding) "
+      ],
+      "7": [
+        "permissions true true",
+        "created",
+        "opened",
+        "ocr 3 [0.5]",
+        "content false",
+        "closed true",
+        "stopped Stop Optional(Trial.Stop.unavailable) "
+      ]
+    },
+    "dg": {
+      "1": [
+        "permissions true true",
+        "created",
+        "opened",
+        "closed true",
+        "stopped BridgeError nil document_mismatch"
+      ],
+      "4": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 7 [0.5]",
+        "content false",
+        "closed true",
+        "stopped Stop Optional(Trial.Stop.unavailable) "
+      ],
+      "7": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "content false",
+        "closed true",
+        "stopped Stop Optional(Trial.Stop.unavailable) "
+      ]
+    },
+    "final": {
+      "1": [
+        "permissions true true",
+        "created",
+        "opened",
+        "closed true",
+        "stopped Stop Optional(Trial.Stop.changed) "
+      ],
+      "2": [
+        "permissions true true",
+        "created",
+        "opened",
+        "closed true",
+        "stopped Stop Optional(Trial.Stop.changed) "
+      ],
+      "3": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [1.0]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "4": [
+        "permissions true true",
+        "created",
+        "opened",
+        "closed true",
+        "stopped BridgeError nil document_mismatch"
+      ],
+      "5": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 8 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 7 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "6": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 8 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 7 [1.0]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "7": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 3 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "8": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "9": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ]
+    },
+    "settled": {
+      "1": [
+        "permissions true true",
+        "input"
+      ],
+      "2": [
+        "permissions true true",
+        "input"
+      ],
+      "3": [
+        "permissions true true",
+        "input"
+      ],
+      "4": [
+        "permissions true true",
+        "input"
+      ],
+      "5": [
+        "permissions true true",
+        "input"
+      ],
+      "6": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 12 [1.0]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 7 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "7": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "8": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "9": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ]
+    },
+    "cert": {
+      "1": [
+        "permissions true true",
+        "input",
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true",
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 3 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 4 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "2": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 3 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 4 [0.5]",
+        "bound",
+        "ocr 2 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "3": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [1.0]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "4": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 13 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 9 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "5": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 9 [1.0]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 10 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "6": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 7 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 10 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "7": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "8": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ],
+      "9": [
+        "permissions true true",
+        "created",
+        "opened",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "content true",
+        "requested",
+        "resize true",
+        "bound",
+        "ocr 2 [0.5]",
+        "bound",
+        "ocr 3 [0.5]",
+        "reobserve+restore true",
+        "closed true"
+      ]
+    }
+  },
+  "chrome": [
+    [
+      {
+        "n": 0,
+        "shape": "x-record",
+        "seed": 7911,
+        "passed": true,
+        "count": 7
+      },
+      {
+        "n": 1,
+        "shape": "article",
+        "seed": 7911,
+        "passed": true,
+        "count": 8
+      },
+      {
+        "n": 2,
+        "shape": "li",
+        "seed": 7911,
+        "passed": true,
+        "count": 9
+      },
+      {
+        "n": 3,
+        "shape": "table",
+        "seed": 7911,
+        "passed": true,
+        "count": 4
+      },
+      {
+        "n": 4,
+        "shape": "x-record",
+        "seed": 7911,
+        "passed": true,
+        "count": 5
+      },
+      {
+        "n": 5,
+        "shape": "article",
+        "seed": 7911,
+        "passed": true,
+        "count": 6
+      },
+      {
+        "n": 6,
+        "shape": "li",
+        "seed": 7911,
+        "passed": true,
+        "count": 7
+      },
+      {
+        "n": 7,
+        "shape": "table",
+        "seed": 7911,
+        "passed": true,
+        "count": 8
+      },
+      {
+        "n": 8,
+        "shape": "x-record",
+        "seed": 7911,
+        "passed": true
+      },
+      {
+        "n": 9,
+        "shape": "article",
+        "seed": 7911,
+        "passed": true
+      }
+    ],
+    [
+      {
+        "n": 0,
+        "shape": "li",
+        "seed": 5117,
+        "passed": true,
+        "count": 9
+      },
+      {
+        "n": 1,
+        "shape": "table",
+        "seed": 5117,
+        "passed": true,
+        "count": 4
+      },
+      {
+        "n": 2,
+        "shape": "x-record",
+        "seed": 5117,
+        "passed": true,
+        "count": 5
+      },
+      {
+        "n": 3,
+        "shape": "article",
+        "seed": 5117,
+        "passed": true,
+        "count": 6
+      },
+      {
+        "n": 4,
+        "shape": "li",
+        "seed": 5117,
+        "passed": true,
+        "count": 7
+      },
+      {
+        "n": 5,
+        "shape": "table",
+        "seed": 5117,
+        "passed": true,
+        "count": 8
+      },
+      {
+        "n": 6,
+        "shape": "x-record",
+        "seed": 5117,
+        "passed": true,
+        "count": 9
+      },
+      {
+        "n": 7,
+        "shape": "article",
+        "seed": 5117,
+        "passed": true,
+        "count": 4
+      },
+      {
+        "n": 8,
+        "shape": "li",
+        "seed": 5117,
+        "passed": true
+      },
+      {
+        "n": 9,
+        "shape": "table",
+        "seed": 5117,
+        "passed": true
+      }
+    ]
+  ],
+  "final_checksums": [
+    "b9547f89c460e694e7842a40fa6150f58f1c94ece5791d1ba5a18b92c9747279  tests/v39_blind.py",
+    "a333ca2dfbc0624771a6d73986c3d37cf29e7ddf48f499557741cb2fb59b4e46  server/fairy/workbench.py",
+    "c1f73e5773ca02468083cceae6ebbda0b63ac36f6e8f70bee29782b8c94fb843  server/fairy/agent_research.py",
+    "fd63b057897d955257e5d9b0c9140ffacea2809e3f5255b36063c96b4c8398f5  server/fairy/decision.py",
+    "6d7fe940249296a3ad0e9da6eeec0df3ba4b4e84e4e5e3385aff1e33f3771cc1  server/fairy/initiative_push.py",
+    "1d9f5c81b48dbfa2b702cf4d43ff904b8ca8971822e92133549992108ac51fd3  server/fairy/service.py",
+    "84b40c000f5ce52ebb67cfe8354f85e73c51444fe562c6df3dd8b5c118fdcb9e  server/fairy/store.py",
+    "62933d7350122f34fd642ebfbe53841695d2ecaaf69b9e8ddf10930a43688fc1  server/fairy/sessions.py",
+    "e88ccd57082e5693d3311a51a5656c65c471f37cb5dac419f7e88c6b83248c45  scripts/v39/WindowTrial.swift"
+  ],
+  "parallel": [
+    "accept p95 ms 21 max 31",
+    "first p95 ms 122 max 141",
+    "cancel p95 ms 17 max 25",
+    "complete p95 ms 284 max 285"
+  ],
+  "timed": "restart, 5 completed, 5 anonymous test packets, max delay from due (s) 3.69",
+  "mixed": "PASS 20 60",
+  "learning": "paired 20 median reads [4.0, 2.0]"
+}

@@ -2,9 +2,9 @@
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
-from . import browser_session, card_layout, decision, web_search
+from . import browser_session, card_layout, decision, web_search, web_skills
 
 START = "https://kyfw.12306.cn/otn/leftTicket/init"
 NAME = r"[\u4e00-\u9fff]{1,12}"
@@ -95,6 +95,7 @@ async def lookup(visit, terms, day):
         return
     with visit.service.db.sessions() as session:
         epoch = visit.current(session)
+        ranks = web_skills.skills(session,epoch,urlsplit(START).netloc) if epoch is not None else {}
     if epoch is None:
         return
 
@@ -104,13 +105,16 @@ async def lookup(visit, terms, day):
         return current == epoch and web_search.search_url() == endpoint and browser_session.authorization(visit.service) == grant
 
     data, window = await browser_session.open_page(grant, valid, url=START, corrected=None,
+                                                   hints=web_skills.hints(ranks),
                                                    timetable=dict(stations=names, day=day.isoformat()))
     if window:
         window.close()
     if not data or not valid() or not (verified := parse(data, names, day)):
         return
     reply, visit.presentation = verified
+    web_skills.remember(visit, epoch, data, ranks, True)
     visit.rendered = visit.attempted = visit.observed = visit.visible = True
     return reply, dict(provider="searxng", result_count=len(data["rows"]), browser_used=True, cloud_used=False,
                        public_terms=terms, query_day=day.isoformat(), price_query=True,
-                       decision=decision.receipt("search", "verified", ["check", "search", "read", "desktop", "observe", "verify"]))
+                       decision=decision.receipt("search", "verified", ["check", "search", "read", "desktop", "observe", "verify"],
+                                                 learned=visit.learned))

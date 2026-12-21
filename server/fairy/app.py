@@ -483,11 +483,13 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 logging.getLogger("uvicorn.error").warning("Local voice warm-up failed: %s", type(exc).__name__)
 
         warmup = asyncio.create_task(start())
+        agent_loop = asyncio.create_task(workbench.run(service))
         try:
             yield
         finally:
             warmup.cancel()
-            await asyncio.gather(warmup, return_exceptions=True)
+            agent_loop.cancel()
+            await asyncio.gather(warmup, agent_loop, return_exceptions=True)
             mobile_calls.close()
             await streams.shutdown()
 
@@ -504,6 +506,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     app.state.evolution = evolution
     app.state.voice = voice
     app.state.home = home
+    service.home = home
     from . import resource_plan
     resource_plan.register(service.read_tools, home)
     app.state.semantic = semantic
@@ -636,6 +639,11 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
                 return service.finish_turn(r["id"], error="camera_analysis_failed")
         if owner_chat and not camera_image and not question and not device_location and not metadata.get("media_ref"):
             from . import continuity
+            from . import agent_context
+            if handled := workbench.scheduled(service, r, text, timezone_name):
+                return handled
+            if handled := agent_context.inspect(service, r, text):
+                return handled
             if handled := continuity.handle(service, r, text):
                 return handled
         if owner_chat and not camera_image and not question and not metadata.get("call_only"):
@@ -987,6 +995,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             if (capabilities and not language_hint and not requested and not verified
                     and not review and read_tools.eligible(text)):
                 context["read_tools"] = read_tools.catalog(capabilities)
+                if owner_chat and not metadata.get("call_only") and not metadata.get("media_ref"):
+                    context["read_tools"].update(workbench.catalog(service))
                 if read_tools.offers(text):
                     preview = None
             if language_hint or world:
@@ -999,6 +1009,9 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             planned_locally = result.route.get("provider") == "ollama" and not result.route.get("cloud_used") and not result.error
             steps = getattr(result, "read_plan", None)
             if planned_locally and steps and context.get("read_tools") and not getattr(result, "action_plan", None):
+                if owner_chat and not metadata.get("call_only") and not metadata.get("media_ref"):
+                    if handled := await workbench.propose(service, r, text, steps):
+                        return handled
                 verified_reply = await read_tools.execute(text, steps, capabilities, forecasts)
                 if verified_reply:
                     return service.finish_turn(r["id"], text=verified_reply, snapshot=snapshot, cognition=decision,
@@ -1170,7 +1183,8 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
     capability_review.register(api, service, file_owner, key, lambda: chat_actions(True, verify=True), state_dir)
     method_memory.register(api, db, file_owner)
     language_profile.register(api, db, file_owner)
-    from . import health_plan
+    from . import health_plan, workbench
+    workbench.register(api, service, file_owner)
     health_plan.register(api, db, file_owner)
     embodiment.register(api, file_owner, service)
     live_senses.register(api, file_owner, db, duplex, auth, web_login.authenticated)

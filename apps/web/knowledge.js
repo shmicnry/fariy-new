@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {mountWebSearch} from './web-search.js';
 import {saveConfig, facts, recordTitle, foldPanel, panelPair, sectionNav} from './workspace.js';
 import {renderWorldExplorer, worldBasis, claimContext} from './explorers.js';
@@ -203,7 +204,7 @@ export async function renderKnowledge(ui) {
         if (r.refresh_schedule?.next_check_at) {
             box.append(el(
                 'small',
-                '下次自动检查：' + new Date(r.refresh_schedule.next_check_at).toLocaleString(),
+                '下次自动检查：' + displayTime(new Date(r.refresh_schedule.next_check_at)),
                 'muted'
             ));
         }

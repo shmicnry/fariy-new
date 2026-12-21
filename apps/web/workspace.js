@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {createActivityChart} from './activity-chart.js';
 import {renderTodoSky} from './todo-sky.js';
 
@@ -474,7 +475,7 @@ function eventLabel(e) {
 
 function stamp(value) {
     const time = new Date(value);
-    return value && !Number.isNaN(time.valueOf()) ? time.toLocaleString() : '时间未记录';
+    return value && !Number.isNaN(time.valueOf()) ? displayTime(time) : '时间未记录';
 }
 
 function details(ui, heading, entries, json) {
@@ -632,7 +633,7 @@ export async function renderOverview(ui) {
         if (newCourses.status === 'fulfilled') courses = new Map(newCourses.value.map(course => [course.id, course]));
         if (newWorker.status === 'fulfilled') worker = newWorker.value;
         const complete = [newJobs, newGoals, newMood, newCourses, newWorker].every(result => result.status === 'fulfilled');
-        updated.textContent = complete ? '更新于 ' + new Date().toLocaleTimeString()
+        updated.textContent = complete ? '更新于 ' + displayTime(new Date(),{clock:true})
             : refreshed ? '部分状态暂不可用，保留上次结果。' : '部分状态暂不可用，可刷新重试。';
         refreshed ||= complete;
         draw();

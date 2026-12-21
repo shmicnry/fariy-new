@@ -1,3 +1,4 @@
+import {calendarParts} from './display-time.js';
 import {renderTodoSky} from './todo-sky.js';
 
 // A receipt fixes row order for spoken references. Only the live cards can authorize edits.
@@ -72,18 +73,14 @@ async function updateTodos(ui, target, cards, action, onUpdate) {
 
 // Keep the short heading and the list on the same calendar day when travelling.
 function shortTime(value, now, timeZone) {
-    const options = {year:'numeric', month:'long', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23'};
-    let formatter;
-    try { formatter = new Intl.DateTimeFormat('zh-CN', {...options, timeZone:timeZone || undefined}); }
-    catch { formatter = new Intl.DateTimeFormat('zh-CN', options); }
-    const parts = date => Object.fromEntries(formatter.formatToParts(date).map(p => [p.type,p.value]));
-    const day = parts(value), today = parts(now);
+    const day = calendarParts(value,timeZone), today = calendarParts(now,timeZone);
+    if (!day || !today) return '';
     const time = day.hour + ':' + day.minute;
     const calendarDay = p => Date.UTC(p.year, p.month - 1, p.day);
     const days = (calendarDay(day) - calendarDay(today)) / 86400000;
     if (days === 0) return time;
     if (days === 1) return '明天 ' + time;
-    return (day.year === today.year ? '' : day.year + '年') + day.month + '月' + day.day + '日 ' + time;
+    return (day.year === today.year ? '' : day.year + '/') + day.month + '/' + day.day + ' ' + time;
 }
 
 // Same cues as todo_planning.py. Only rank a copy, never sort the numbered receipt.

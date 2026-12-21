@@ -75,7 +75,7 @@ async function choose(page, day) {
   return true;
 }
 
-async function explore(page, {url, corrected, day, methods, article}) {
+async function explore(page, {url, corrected, day, methods, article, lesson, visible, documents}) {
   let gate;
   const go = async dest => {
     const response = await page.goto(dest,{waitUntil:'domcontentloaded',timeout:8500});
@@ -85,6 +85,14 @@ async function explore(page, {url, corrected, day, methods, article}) {
   const attempts = [];
   const initial = corrected && methods[0]==='parameter' ? corrected : url;
   if (!await go(initial)) return {blocked:true,gate,attempts};
+  if (lesson && visible && !corrected && !article) {
+    try {
+      const catalogue=await require('./web_lesson.cjs').discover(page,lesson,snapshot,documents);
+      if (catalogue.blocked) return {...catalogue,attempts};
+      if (catalogue.rows?.length && (catalogue.url===new URL(url).href || documents?.has(catalogue.url))) return {catalogue,attempts};
+      if(!lesson.price || catalogue.used?.length || page.url()!==new URL(url).href) return {attempts};
+    }catch {return {attempts}}
+  }
   let first = await stable(page,initial===url && corrected ? 1900 : 6500, null, article);
   if (first.blocked) return {...first, attempts};
   if (!corrected) return {attempts:[{key:'observe', ...first, url:page.url()}]};
@@ -157,12 +165,13 @@ async function run(runtime, args, ask) {
     });
     if (args.timetable && args.visible) {
       return await require('./timetable.cjs').read(browser, network, args.timetable,
-        async p => !!(await p.evaluate(snapshot)).blocked);
+        snapshot, args.hints);
     }
     const ctx = await browser.newContext({serviceWorkers:'block',acceptDownloads:false,permissions:[],locale:'zh-CN'});
     const page = await ctx.newPage();
     page.on('dialog', d=>d.dismiss().catch(()=>{}));
-    await install(ctx,page,new URL(args.url),new Set([args.url,args.corrected].filter(Boolean).map(s=>new URL(s).href)), network, args.visible===true);
+    args.documents=new Set([args.url,args.corrected].filter(Boolean).map(s=>new URL(s).href));
+    await install(ctx,page,new URL(args.url),args.documents, network, args.visible===true);
     try {
       return await interact(page,args,network,ask);
     } catch (error) {
@@ -171,7 +180,7 @@ async function run(runtime, args, ask) {
     }
   } finally { network.close(); await browser?.close(); }
 }
-module.exports = {run,explore,snapshot,interact};
+module.exports = {run,explore,snapshot,interact,discover:require('./web_lesson.cjs').discover};
 if (require.main === module && process.argv[3]==='--interactive') {
   const lines = require('node:readline').createInterface({input:process.stdin});
   const input = lines[Symbol.asyncIterator]();

@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 const types = {read: '书籍', music: '音乐', video: '视频'};
 const labels = {reading: '阅读进度', progress: '播放进度已核实', unverified: '播放未核实', opened: '仅打开应用'};
 
@@ -112,7 +113,7 @@ export async function mediaPanel({ui, state, space, bar, note, section, select, 
         if (!item) continue;
         const row = el('article', undefined, 'memory-row');
         row.append(el('h4', item.title + ' · ' + labels[entry.state]),
-            note(new Date(entry.at).toLocaleString('zh-CN')), el('p', playbackNotice(entry) || entry.summary));
+            note(displayTime(new Date(entry.at))), el('p', playbackNotice(entry) || entry.summary));
         if (entry.quote) row.append(note(entry.location), el('blockquote', entry.quote));
         area.append(row);
     }

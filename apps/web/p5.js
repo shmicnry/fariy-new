@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {showQuizReview} from './assessments.js';
 import {saveConfig, linkSection, panelPair, sectionNav} from './workspace.js';
 
@@ -31,12 +32,8 @@ const growthStates = {
     failed: ['验证未通过', 'danger'], review: ['待审核', 'warning'],
     active: ['已生效', 'success'], rolled_back: ['已回退'], rejected: ['已拒绝'],
 };
-const growthTime = new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
-});
-
 function growthStamp(value) {
-    return value && Number.isFinite(Date.parse(value)) ? growthTime.format(new Date(value)) : '';
+    return value && Number.isFinite(Date.parse(value)) ? displayTime(value) : '';
 }
 
 function growthTask(ui, task, confirm) {

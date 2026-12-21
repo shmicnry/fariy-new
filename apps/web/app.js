@@ -1,3 +1,4 @@
+import {displayTime, displayDates} from './display-time.js';
 import {saveConfig, character, takeMindDestination, distribution, sectionNav, linkSection, foldPanel, panelPair, facts, recordTitle, renderOverview, renderFlows} from './workspace.js';
 import {renderCognitionGraph} from './explorers.js';
 import {approvalCard, approvalState, cardSchedule, cardSummary, cardTypes, createCard, renderCardPreview,
@@ -483,7 +484,7 @@ function showNotificationCenter() {
         row.type = 'button';
         row.append(
             el('strong', item.text),
-            el('small', new Date(item.createdAt).toLocaleString() + ' · ' + item.detail),
+            el('small', displayTime(new Date(item.createdAt)) + ' · ' + item.detail),
             el('span', item.read ? '已读' : '未读', item.read ? 'tag' : 'tag tag-unread')
         );
         row.onclick = () => {
@@ -612,11 +613,11 @@ function records(p, rows) {
         row.append(el('strong', r.title || r.text || r.id));
         const state = r.stage || r.status;
         if (state) row.append(el('p', (statuses[state] || state) + (r.steps_total ? ' · 已核验 ' + r.steps_verified + ' / ' + r.steps_total : ''), 'muted'));
-        if (r.reply) row.append(el('p', r.reply));
+        if (r.reply) row.append(el('p', displayDates(r.reply)));
         if (r.error) row.append(el('p', explain(r.error)));
         if (r.summary) row.append(el('p', r.summary));
         if (r.notes) row.append(el('p', r.notes));
-        if (r.remind_at) row.append(el('p', '提醒时间：' + new Date(r.remind_at).toLocaleString(), 'muted'));
+        if (r.remind_at) row.append(el('p', '提醒时间：' + displayTime(new Date(r.remind_at)), 'muted'));
         if (r.executable === false) row.append(el('p', '知识条目，无执行权限', 'muted'));
         const details = el('details', undefined, 'record-disclosure');
         const summary = el('summary');
@@ -1166,7 +1167,7 @@ async function renderRoute(route, ui) {
             const art = cardGraphic(document, approvalCard(item), approvalState(item));
             head.append(art);
             row.append(head, el('p', item.text, 'record-text'));
-            if (item.expires_at) row.append(el('p', '截止时间 ' + new Date(item.expires_at).toLocaleString(), 'muted'));
+            if (item.expires_at) row.append(el('p', '截止时间 ' + displayTime(new Date(item.expires_at)), 'muted'));
             if (pending) {
                 const actions = el('div', undefined, 'button-row task-actions');
                 for (const [label, choice] of [['批准一次', 'allow_once'], ['拒绝请求', 'reject']]) {

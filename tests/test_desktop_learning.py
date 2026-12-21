@@ -539,3 +539,24 @@ def test_handoff_between_progress_samples_stops_immediately():
     with pytest.raises(HTTPException) as err:
         engine.solve(player, "play", "影片2", check)
     assert err.value.detail == "desktop_interrupted" and len(samples) == 1
+
+
+def test_extra_ocr_time_is_limited_to_read_only_verification(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from fairy import software_skills
+
+    calls = []
+
+    def exchange(path, command, *, timeout, payload):
+        calls.append((json.loads(payload)["action"], timeout))
+        return SimpleNamespace(returncode=0, stdout='{"window":"1:5","matched":true,"posted":true}')
+
+    monkeypatch.setattr(software_skills, "run_bridge", exchange)
+    monkeypatch.setattr(software_skills, "mac_bridge_helper", lambda: "test")
+    surface = software_skills.Native({"bundle_path": "/test", "bundle_id": "test"}, "query", lambda: None)
+    surface.observe()
+    assert surface.match_visible("1:5", "query")
+    surface.perform("1:5", "press", {}, "query")
+    assert calls == [("snapshot", 7), ("match", 15), ("press", 7)]

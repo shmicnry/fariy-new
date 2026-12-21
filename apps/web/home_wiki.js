@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 export async function wikiPanel(context) {
     const {ui, space, state, section, input, note, bar, update} = context;
     const {button, confirmButton, api, el, validateFields} = ui;
@@ -47,7 +48,7 @@ export async function wikiPanel(context) {
         const remove = confirmButton('取消关注', '取消关注这个专题', '停止核对这个专题，保留所有原始资料。',
             () => update(endpoint, 'DELETE'));
         row.append(el('h4', item.topic + ' · 第 ' + item.revision + ' 版'),
-            note('上次核对 ' + new Date(item.checked_at).toLocaleString('zh-CN') + (item.dirty ? ' · 资料有变化，待复核' : '')),
+            note('上次核对 ' + displayTime(new Date(item.checked_at)) + (item.dirty ? ' · 资料有变化，待复核' : '')),
             bar(read, remove), output);
         area.append(row);
     }

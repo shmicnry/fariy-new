@@ -143,12 +143,12 @@ def _claim(db, now, *, configured=True):
                 return row.id, device.id, device.revision, json.loads(device.payload), packet, attempts
 
 
-def deliver_pending(db):
+def deliver_pending(db, events_only=False):
     cert, key = os.environ.get("FAIRY_APNS_CERT_FILE"), os.environ.get("FAIRY_APNS_KEY_FILE")
     if not cert or not Path(cert).is_file():
         cert = None
     configured = bool(cert or apple_services.settings("apns"))
-    claim = _claim(db, datetime.now(timezone.utc), configured=configured)
+    claim = None if events_only else _claim(db, datetime.now(timezone.utc), configured=configured)
     if claim is None:
         if configured:
             _deliver_event(db, cert, key)
@@ -179,7 +179,34 @@ def _event_packet(s, event, destination, now):
     if not row or row.scope != "owner":
         return
     current = json.loads(row.payload)
-    if event.type == "card.reminder_due":
+    if event.type == "agent.delivered":
+        if (row.kind != "agent_work" or row.status != "done" or not current.get("deliver")
+                or row.revision != data.get("revision")
+                or initiative._pause_reason(initiative._prefs(s), now, s, allow_chat=False)):
+            return
+        for rid, revision in current.get("basis", {}).items():
+            referenced = s.get(Record, rid)
+            if (not referenced or referenced.revision != revision
+                    or json.loads(referenced.payload).get("hidden_roles")):
+                return
+        if source := current.get("source"):
+            original = s.get(Record, source[0])
+            delivery = s.get(Record, current.get("delivery_id"))
+            if (not original or original.scope != "owner" or original.status != "completed"
+                    or original.revision != source[1] or not delivery or delivery.status != "completed"
+                    or delivery.scope != "owner"):
+                return
+            origin = json.loads(original.payload)
+            sent = json.loads(delivery.payload)
+            sid = origin.get("session_id") or "legacy"
+            topic = s.get(Record, sid)
+            if (origin.get("hidden_roles") or origin.get("retried_by") or sent.get("hidden_roles") != ["user"]
+                    or sent.get("source_ids") != [original.id] or sent.get("session_id") != sid
+                    or (sid != "legacy" and not topic) or topic and topic.status != "active"):
+                return
+        fields = dict(route="agent", id=row.id)
+        body = "有新的核实结果，请到任务中心查看。"
+    elif event.type == "card.reminder_due":
         due = initiative._instant(data["remind_at"])
         if (row.kind != "card" or row.status != "active" or not current.get("reminded_at")
                 or not due or not timedelta() <= now - due <= timedelta(minutes=5)
@@ -227,7 +254,7 @@ def _next_event(db, now):
             events = s.scalars(select(Event).where(
                 Event.seq > seq, Event.scope == "owner", Event.created_at >= max(cutoff, device.created_at),
                 Event.created_at <= now.isoformat(),
-                Event.type.in_(("card.reminder_due", "approval.proposed", "home.task_changed"))
+                Event.type.in_(("agent.delivered", "card.reminder_due", "approval.proposed", "home.task_changed"))
             ).order_by(Event.seq).limit(64))
             for event in events:
                 if not cursor:

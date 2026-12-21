@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {growthPanel} from './home_growth.js';
 import {spacePanel} from './home_spaces.js';
 import {matchPanel} from './home_match.js';
@@ -66,7 +67,7 @@ export function resourceLines(data) {
         '已配对书目设备 ' + data.peers + ' 台', ...data.tools, ...data.skills,
         ...data.experience.map(e => '近期经验 · ' + e.method + ' ' + e.score),
         ...data.recent.map(p => [
-            new Date(p.at).toLocaleString('zh-CN'),
+            displayTime(new Date(p.at)),
             p.goal === p.selected ? p.goal : p.goal + ' → ' + p.selected,
             p.status === 'blocked' && p.attempts.some(a => ['站内搜索','隔离播放','公开检索'].includes(a.method)) ?
                 '已停止' : p.verified ? p.selected + '已验证' : p.status === 'completed' ? '待核实' : states[p.status] || '待核实',
@@ -105,7 +106,7 @@ export function studyLines(study) {
     const recent = study.recent.map(r => {
         const date = new Date(r.at);
         const time = Number.isFinite(+date) ?
-            date.toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) + ' · ' : '';
+            displayTime(date,{short:true}) + ' · ' : '';
         return time + r.application + ' · ' + r.goal + '｜' + r.result + (r.explanation ? ' · ' + r.explanation : '');
     });
     return [study.reason, summary, ...plans, ...recent];
@@ -579,7 +580,7 @@ export async function homePanel(ui, config) {
         for (const item of recent) {
             const row = el('article', undefined, 'memory-row');
             row.append(el('h3', activities[item.activity] + ' · ' + receipt(item)),
-                note(new Date(item.created_at).toLocaleString() + ' · ' + item.reason), el('p', activitySummary(item) || '处理中…'));
+                note(displayTime(new Date(item.created_at)) + ' · ' + item.reason), el('p', activitySummary(item) || '处理中…'));
             if (item.wish) row.append(note(item.wish));
             if (item.lesson) row.append(note(item.lesson));
             if (item.status === 'completed') {

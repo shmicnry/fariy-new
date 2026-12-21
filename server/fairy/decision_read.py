@@ -115,6 +115,18 @@ def unavailable(service, turn, subject="要查询的本机项目"):
                                          "decision":decision.receipt("read", "blocked", ["check"])})
 
 
+def ranked(tool, rank):
+    methods = [m for m in tool.methods if m.key not in rank or not rank[m.key].paused]
+    return sorted(methods, key=lambda m: rank[m.key].score if m.key in rank else 0, reverse=True)
+
+
+def read_method(tool, method, metric, key, goal):
+    async def read(_):
+        return await method.read(metric)
+    return decision.Method(key, goal, (), read, method.available,
+                           lambda value: tool.validate(value, metric) is not None)
+
+
 async def execute(registry, service, turn, pairs, op, refs, *, prior_epoch=None, recheck=False):
     from .read_tools import Trial
     if op != "list" and len({t.unit for t, _ in pairs}) != 1:
@@ -144,8 +156,7 @@ async def execute(registry, service, turn, pairs, op, refs, *, prior_epoch=None,
     learned = False
     for t, subject in pairs:
         rank = ranks[t.family]
-        order = [m for m in t.methods if m.key not in rank or not rank[m.key].paused]
-        order.sort(key=lambda m: rank[m.key].score if m.key in rank else 0, reverse=True)
+        order = ranked(t, rank)
         learned |= order != list(t.methods)
         metric = t.metric or subject
         probes = []
@@ -153,10 +164,7 @@ async def execute(registry, service, turn, pairs, op, refs, *, prior_epoch=None,
             key = t.key + "/" + m.key
             sources[key] = (t, m)
             dest = key if recheck else t.key
-            async def read(_, m=m, metric=metric):
-                return await m.read(metric)
-            methods.append(decision.Method(key, dest, (), read, m.available,
-                           lambda v, t=t, metric=metric: t.validate(v, metric) is not None))
+            methods.append(read_method(t, m, metric, key, dest))
             probes.append(dest)
         goals.append((t, metric, probes if recheck else probes[:1]))
 
@@ -170,6 +178,8 @@ async def execute(registry, service, turn, pairs, op, refs, *, prior_epoch=None,
     plan = decision.Plan(methods, guard=lambda: current() == epoch)
     disagreement = matched = False
     try:
+        if not recheck and len(goals) > 1 and all(probes for _, _, probes in goals):
+            await plan.solve_many([t.key for t, _, _ in goals])
         computed = await plan.solve("@result") if derive else None
         for t, metric, probes in goals:
             facts = {}

@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 const endpoint = 'cognition/language';
 const scopes = {general:'通用词', place:'地名', book:'书名', app:'应用', person:'人名', project:'项目'};
 
@@ -203,7 +204,7 @@ function words(ui, data, change) {
             const scope = usage === 'speech' ? '仅语音' : usage === 'alias' ? '语音和文字' : '';
             if (scope) pair.append(el('small', scope));
             if (pending && confirmations) pair.append(el('small', '原词对'));
-            const date = new Date(updated_at).toLocaleString('zh-CN', {dateStyle:'medium', timeStyle:'short'});
+            const date = displayTime(new Date(updated_at));
             const actions = el('div', undefined, 'action-strip');
             if (usage === 'speech' && data.enabled && !pending) actions.append(confirmButton('用于文字',
                 '扩展为长期别名？', '也用于手打文字中的匹配。敏感词仍需单独确认。',

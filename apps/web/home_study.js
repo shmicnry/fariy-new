@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 const outcomes = {
     running: '正在提取资料',
     studied: '从已有资料中准备了回忆题', collected: '从书房收录资料并准备了回忆题',
@@ -6,7 +7,7 @@ const outcomes = {
     home_stopped: '研读已停止'
 };
 
-const date = value => new Date(value).toLocaleString('zh-CN');
+const date = value => displayTime(new Date(value));
 
 export async function studyPanel({ui, state, space, section, bar, note, input, select, update}) {
     const {api, button, confirmButton, el, validateFields} = ui;

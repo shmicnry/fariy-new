@@ -62,7 +62,7 @@ func main() async throws {
     case "applications":
         try writeJSON(["applications": runningApplications()])
     case "practice":
-        try writeJSON(try practice(FileHandle.standardInput.readDataToEndOfFile()))
+        try writeJSON(try await practice(FileHandle.standardInput.readDataToEndOfFile()))
     case "ax-tree":
         guard AXIsProcessTrusted() else {
             throw BridgeError(

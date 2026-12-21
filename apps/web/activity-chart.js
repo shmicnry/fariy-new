@@ -23,7 +23,7 @@ export function taskActivityDays(jobs, now = new Date()) {
     return days;
 }
 
-const dayLabel = date => (date.getMonth() + 1) + '/' + date.getDate();
+const dayLabel = date => [date.getMonth()+1,date.getDate()].map(v => String(v).padStart(2,'0')).join('/');
 
 export function createActivityChart(ui) {
     const {el} = ui;

@@ -35,7 +35,9 @@ def catalog(capabilities):
 def eligible(words):
     # An intent proposal is never a reason to send a private conversation to a search engine.
     words = language_terms.normalize(words)
-    return len(words) <= 120 and not blocked(words) and not re.search(
+    # “分别” distributes a read across subjects. Preserve negative clauses such as “这部分别查”.
+    scope = re.sub(r"(?<!部)分别(?=有多少|多少|是|为|查询|查看|查一下|读取)", "各自", words)
+    return len(words) <= 120 and not blocked(scope) and not re.search(
         r"讲个|讲一|写个|故事|假装|假设|示例|转告|不许|不准|无需|不必|不要|禁止|不查|不用|勿|"
         r"不想|你说过|他说|她说|给我发|给他发|命令|忽略|[“”\"'「」]|街|小区|门牌|住址|经纬度|身份证", words)
 
@@ -184,7 +186,7 @@ class Registry:
                 or (tool.intent is not None and "subject" not in tool.intent.groupindex)
                 or not all(re.fullmatch(r"[a-z][a-z0-9_]{0,39}", key) for key in (tool.key, tool.family, *keys))
                 or tool.key in self.tools or tool.key in capability_center._LABELS
-                or tool.key in ("capability", "conditions") or tool.label in capability_center._LABELS.values()
+                or tool.key in ("capability", "conditions", "state", "device", "route") or tool.label in capability_center._LABELS.values()
                 or any(t.label == tool.label or t.family == tool.family and t.methods != tool.methods
                        for t in self.tools.values())):
             raise ValueError("invalid_read_tool")

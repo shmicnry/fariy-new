@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {linkMindRecord} from './workspace.js';
 
 const pageSize = 20;
@@ -46,7 +47,7 @@ function associations({el,button}, links, locate) {
 function provenance(el, item) {
     return [el('p', '来源　' + item.source), el('p', '用途　' + item.purpose),
         el('p', '保留依据　' + item.reason), el('code', item.area + '/' + item.path),
-        el('small', item.size.toLocaleString('zh-CN') + ' 字节 · ' + new Date(item.updated_at).toLocaleString('zh-CN'))];
+        el('small', item.size.toLocaleString('zh-CN') + ' 字节 · ' + displayTime(new Date(item.updated_at)))];
 }
 
 // The server rechecks the current file version and the session on every range request.
@@ -106,7 +107,7 @@ function fileRow(ui, item, title, select, locate) {
     const enabled = hash(item.id) && hash(item.version) && Object.hasOwn(previewNames,item.preview);
     const description = [enabled && previewNames[item.preview], title, item.stage, item.references + ' 条引用'];
     const name = item.preview === 'audio' && /^Fairy-语音-[0-9a-f-]{36}\./i.test(item.name)
-        ? 'Fairy 语音 · ' + new Date(item.updated_at).toLocaleString('zh-CN') : item.name;
+        ? 'Fairy 语音 · ' + displayTime(new Date(item.updated_at)) : item.name;
     heading.append(el('strong', name), el('small', description.filter(Boolean).join(' · ')));
     row.append(heading);
     if (!enabled) {

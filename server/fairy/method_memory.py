@@ -100,6 +100,12 @@ def history(s, epoch, family=None):
             prediction = events[0][2], [e[1] for e in events[:2]]
         paused = bool(prediction and not prediction[0] and events[0][0] < timedelta(minutes=15))
         rank = Rank((row.id, row.revision), wins - 2 * losses if len(events) >= 2 else 0, paused, prediction)
+        if data["family"] == "web_list":
+            # Only in-memory joins to visible source turns. Never store the hostname.
+            from urllib.parse import urlsplit
+            sources = [(view(turns[e[1]]).get("dynamic_card") or {}).get("destinations") or {}
+                       for e in events if e[2]]
+            data = dict(data, origins={urlsplit(d["source"]).netloc for d in sources if d.get("source")})
         yield row, data, rank, wins, losses, checks
 
 
@@ -119,12 +125,18 @@ def project(s, registry):
     off = growth.settings(s)[0] == "off"
     for row, data, rank, wins, losses, checks in history(s, view(host)["epoch"]):
         labels = registry.labels.get((data["family"], data["method"]))
+        if data["family"] == "web_list":
+            from .web_skills import describe
+            labels = describe(data["method"])
         if labels and labels[2] == data.get("version", "1"):
             paused = rank.paused
             state = ("学习已关" if off else "已暂停" if paused else "观察中" if wins + losses < 2
                      else "优先参考" if wins > 2 * losses else "降低优先级")
             detail = ("已停用经验，可单独忘记" if off else "连续失败，15 分钟后可重试" if paused
                       else "近 30 天最多 12 次，仅影响同类只读查询的尝试顺序")
+            if data["family"] == "web_list" and not off and not paused:
+                state = "待复核" if losses else ("重复成功" if wins >= 3 else "探索中")
+                detail = "只复用步骤，每次重新核对控件和条数。未保存搜索词、网址或权限。"
             items.append(dict(id=row.id, revision=row.revision, goal=labels[0], method=labels[1],
                               successes=wins, failures=losses, state=state, detail=detail,
                               trials=len(checks), matches=sum(checks)))

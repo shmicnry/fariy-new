@@ -201,7 +201,7 @@ test('outlook shares one snapshot and presents the basis, next choice and histor
     assert.equal(requests.length, 1);
     assert.doesNotMatch(root.text, /我想试着分辨/);
     for (const label of ['已整理公开新闻索引。', '5 天', '本机模型', '我想试着分辨不同说法', '有几次理解得太快',
-        '先看上下文', '变化轨迹', '我想把时间记得更准', '上次漏了第二件事', '2026年12月14日']) {
+        '先看上下文', '变化轨迹', '我想把时间记得更准', '上次漏了第二件事', '2026/12/14']) {
         assert.ok(outlook.text.includes(label), label);
     }
     assert.deepEqual(outlook.nodes.filter(n => n.tag === 'button').map(n => n.textContent).sort(),

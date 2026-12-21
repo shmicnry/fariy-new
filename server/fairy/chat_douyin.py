@@ -7,6 +7,7 @@ import time
 from fastapi import HTTPException
 
 from . import douyin_vision, home, home_explore, home_spaces
+from .agent_context import study_cue
 from .knowledge import KnowledgeService
 from .mac_bridge import chrome_allowed
 from .service import fail
@@ -48,7 +49,7 @@ def request(text, *, passive=False):
     cues = [p.strip() for p in re.split(r"[，,。！？?!\n]+", before + "，" + after) if p.strip()]
     if passive and (not cues or (share and re.fullmatch(r"[a-zA-Z0-9@.:/_-]{1,24}", after))):
         return link[0], caption, True
-    if cues and all(_ASK.fullmatch(p) or _OPINION.fullmatch(p) for p in cues):
+    if cues and all(_ASK.fullmatch(p) or _OPINION.fullmatch(p) or study_cue(p) for p in cues):
         return link[0], caption, any(_OPINION.fullmatch(p) or "评价" in p for p in cues)
     return None
 

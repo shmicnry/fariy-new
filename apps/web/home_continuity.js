@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 // All devices consult the same owner queue. Never replay a write after reconnecting.
 const statusNames = {
     queued: '排队中', paused: '已暂停', running: '执行中', awaiting_approval: '待批准',
@@ -14,7 +15,7 @@ const safeStates = {
     recheck: ['blocked', 'failed', 'unknown', 'awaiting_approval'],
     cancel: ['queued', 'running', 'paused', 'failed', 'blocked', 'awaiting_approval']
 };
-const date = value => new Date(value).toLocaleString();
+const date = value => displayTime(new Date(value));
 
 export async function continuityPanel({ui, state, space, section, bar, note, select}) {
     if (ui.viewSignal?.aborted) return;

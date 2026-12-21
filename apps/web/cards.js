@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {linkMindRecord, linkSection} from './workspace.js';
 import {cardGraphic} from './card-art.js';
 import {todoItems, todoGroup, renderTodoGroup} from './todo-group.js';
@@ -199,13 +200,13 @@ export function renderTaskCard(ui, card, target, onUpdate, {inChat = false, expa
 
 function displayDate(date, zone) {
     const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const options = {year: date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
-        month:'long', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false};
     if (zone && zone !== local) {
-        try { return date.toLocaleString('zh-CN', {...options, timeZone:zone, timeZoneName:'short'}); }
-        catch { /* Legacy cards may contain an unavailable time zone. */ }
+        try {
+            const name = new Intl.DateTimeFormat('en-GB', {timeZone:zone}).resolvedOptions().timeZone;
+            return displayTime(date,{short:true,zone}) + ' ' + name;
+        } catch { /* Fall back to the device zone for obsolete identifiers. */ }
     }
-    return date.toLocaleString('zh-CN', options);
+    return displayTime(date,{short:true});
 }
 
 export function renderCardPreview(ui, card, target, bodyText) {

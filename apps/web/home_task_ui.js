@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 const labels = {
     queued: '排队中', paused: '已暂停', running: '执行中', completed: '已完成',
     cancelled: '已取消', awaiting_approval: '待批准', blocked: '待协助',
@@ -32,7 +33,7 @@ const advice = {
     request_list_unavailable: '暂时无法核对求助卡，请刷新后再查看任务。',
     login_required: '请在后端 Mac 上完成登录，再重新检查任务。'
 };
-const stamp = value => new Date(value).toLocaleString();
+const stamp = value => displayTime(new Date(value));
 const desktopPlan = task => task.desktop_plan === true || Object.hasOwn(task.approval || {}, 'plan');
 
 export async function taskPanel({ui, space, state, bar, note, section, select, input}) {

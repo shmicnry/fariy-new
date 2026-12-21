@@ -76,6 +76,15 @@ final class BridgeTests: XCTestCase {
         return url
     }
 
+    func testLiteralRecheckRequiresExactLabelEvenAtLargeScale() throws {
+        let text = "Sample 58392"
+        let image = try renderedImage(text: text)
+        let lines = try XCTUnwrap(recognizeImage(image, literalASCII: true)["lines"] as? [[String: Any]])
+        XCTAssertTrue(verifiedWindowText(lines, query: text))
+        XCTAssertFalse(verifiedWindowText(lines, query: "Sample 58393"))
+        XCTAssertFalse(verifiedWindowText(lines + lines, query: text))
+    }
+
     func testRecognizeTextRejectsMissingFile() {
         let path = temporaryURL(extension: "png").path
         XCTAssertThrowsError(try recognizeText(path: path)) { error in

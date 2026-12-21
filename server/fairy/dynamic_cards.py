@@ -179,6 +179,8 @@ def _comparison(data):
         return legacy_comparison(data["reply"], data.get("finished_at"))
     if saved.get("family") == "comparison" and "feedback" not in saved.get("actions", []):
         return deepcopy(saved)
+    if saved.get("family") == "catalog" and saved.get("destinations") and route.get("provider") in ("searxng","card_layout"):
+        return deepcopy(saved)
     if saved.get("family") in ("offers", "comparison", "catalog") and route.get("provider") in ("searxng", "card_layout"):
         return card_layout.checked(saved["family"], saved["title"], deepcopy(saved["blocks"]))
     if (route.get("provider") == "searxng" and route.get("price_query")
@@ -306,6 +308,8 @@ def attach(s, data, hint=None):
     comparison = hint if (provider == "card_layout" and route.get("reformatted") or
                           provider == "searxng" and route.get("price_query")
                           and (route.get("decision") or {}).get("state") == "verified") else None
+    if provider == "searxng" and route.get("catalog_query") and hint and hint.get("family") == "catalog":
+        comparison = hint
     sections = card_layout.sections(reply) if provider in ("ollama", "cloud", "card_layout") else None
     if provider == "ollama" and isinstance(hint, card_layout.Grouping):
         sections = card_layout.bind_groups(reply, hint) or sections

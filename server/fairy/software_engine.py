@@ -202,6 +202,7 @@ def solve(surface, goal, subject, check, route=(), *, rank=None, progress=None):
     seen = played = False
     deadline = time.monotonic() + 65
     cursor = 0
+    visual_checked = False
 
     def finish(proof):
         check()
@@ -300,6 +301,15 @@ def solve(surface, goal, subject, check, route=(), *, rank=None, progress=None):
             choices = [
                 c for c in options(nodes, goal, query, seen, bound) if tuple(c.key.values()) not in tried
             ]
+        if not choices and goal == "find" and not visual_checked and not seen and waits:
+            match = getattr(surface, "match_visible", None)
+            if match:
+                visual_checked = True
+                check()
+                verified = match(window, subject)
+                check()
+                if verified is True:
+                    return finish("found")
         if not choices or (steps and waits < 1 and steps[-1]["method"] in ("query", "select", "submit")):
             if waits >= (6 if played else 2):
                 break

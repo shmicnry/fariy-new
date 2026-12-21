@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 const planStates = {
     awaiting_approval: '待批准', queued: '排队中', running: '执行中', paused: '已暂停',
     completed: '已完成', cancelled: '已取消', blocked: '待协助', unknown: '结果待核实', failed: '执行失败'
@@ -63,7 +64,7 @@ export function desktopPanel({ui, home, note}, initial) {
         const available = attention?.source === 'mac_window' && typeof attention.summary === 'string'
             && Number.isFinite(time.getTime()) && !summary.textContent.includes(attention.summary);
         checkpoint.hidden = !available;
-        checkpoint.textContent = available ? attention.summary + ' · ' + time.toLocaleString('zh-CN') : '';
+        checkpoint.textContent = available ? attention.summary + ' · ' + displayTime(time) : '';
         // Keep unchanged steps in place for screen readers across polls.
         const key = JSON.stringify(plan);
         if (key !== previousPlan) {

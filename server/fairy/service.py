@@ -653,6 +653,8 @@ class Service:
         brief_read=None,
         card_style=None,
         desktop_command=False,
+        agent_work=None,
+        agent_change=None,
         presentation=None,
         capabilities=None,
     ):
@@ -741,6 +743,17 @@ class Service:
             eligible = (data.get("owner_chat") and not data.get("call_only") and not data.get("hidden_roles")
                         and data.get("media_type", "text") in ("text", "audio"))
             rule = None
+            if (agent_work or agent_change) and not error:
+                from .workbench import create_batch, receipt, revise
+                if not eligible or data.get("media_ref") or not self.turn_source_visible(s, r):
+                    fail(403, "owner_chat_required")
+                if agent_change:
+                    text, metadata = revise(self, s, agent_change)
+                else:
+                    rows = create_batch(self, s, agent_work, source=[r.id, r.revision + 1], basis=snapshot)
+                    metadata = receipt(rows)
+                    text = (f"已安排 {agent_work.when:%m月%d日 %H:%M} 核实" +
+                            "、".join(item["goal"] for item in rows) + ("。核实成功后发回本对话。" if agent_work.deliver else "。可在任务中心查看进度和结果。"))
             if desktop_command and not error:
                 from . import desktop_chat
 

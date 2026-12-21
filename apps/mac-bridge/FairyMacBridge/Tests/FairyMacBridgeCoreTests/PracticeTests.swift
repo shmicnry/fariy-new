@@ -62,3 +62,22 @@ final class PracticeTests: XCTestCase {
         }
     }
 }
+
+extension PracticeTests {
+    func testWindowEvidenceNeverSynthesizesClickTargets() {
+        let text = "Reading-" + UUID().uuidString.prefix(5)
+        let lines: [[String: Any]] = [["text": text, "confidence": Float(0.98)]]
+        let weak: [[String: Any]] = [["text": text, "confidence": Float(0.75)]]
+        XCTAssertEqual(windowTextEvidence(weak, query: text), .recheck)
+        XCTAssertEqual(windowTextEvidence(weak + weak, query: text), .reject)
+        XCTAssertEqual(windowTextEvidence(weak + [["text": "请先登录"]], query: text), .reject)
+        XCTAssertEqual(windowTextEvidence(weak, query: "other"), .reject)
+        XCTAssertEqual(windowTextEvidence(lines, query: text), .verified)
+        XCTAssertFalse(verifiedWindowText(weak, query: text))
+        XCTAssertTrue(verifiedWindowText(lines, query: text))
+        XCTAssertFalse(verifiedWindowText(lines + lines, query: text))
+        XCTAssertFalse(verifiedWindowText(lines, query: "Reading"))
+        XCTAssertFalse(verifiedWindowText([["text": text, "confidence": Float(0.4)]], query: text))
+        XCTAssertFalse(verifiedWindowText(lines + [["text": "请先登录"]], query: text))
+    }
+}

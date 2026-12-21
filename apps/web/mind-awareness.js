@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {linkSection} from './workspace.js';
 
 const ongoing = new Set(['待授权', '待补充', '待确认', '受阻', '待复核', '待核实', '已错过']);
@@ -61,7 +62,7 @@ function renderTasks(ui, root, {awareness:{tasks, overview, judgment}, seeds}, f
             head.append(badge(el, task.state));
             const date = new Date(task.updated_at);
             if (task.updated_at && Number.isFinite(date.getTime())) {
-                const stamp = el('time', date.toLocaleString('zh-CN', {dateStyle:'medium', timeStyle:'short'}));
+                const stamp = el('time', displayTime(date));
                 stamp.dateTime = date.toISOString();
                 head.append(stamp);
             }
@@ -207,7 +208,7 @@ function renderCapabilities(ui, root, capabilities, locate) {
             } else data = await read();
             if (!active()) return false;
             if (!validReport(data)) throw Error();
-            const checked = new Date(data.checked_at).toLocaleString('zh-CN',{dateStyle:'medium',timeStyle:'medium'});
+            const checked = displayTime(new Date(data.checked_at),{seconds:true});
             const ordered = data.items.slice().sort((a,b) => Number(!!b.control) - Number(!!a.control));
             display(ordered, result + '最近核实 · ' + checked + '。手机系统授权请在 iPhone 上核对。');
         } catch (error) {
@@ -309,7 +310,12 @@ export function renderAwareness(ui, topology, focus, previous, locate) {
         const list = el('ul');
         for (const record of records) list.append(el('li', record.title));
         if (icon === 'evolution') {
-            for (const method of awareness.methods) list.append(methodRow(ui, method));
+            for (const method of awareness.methods.filter(m => m.goal !== '网页技能')) list.append(methodRow(ui, method));
+            const skills = awareness.methods.filter(m => m.goal === '网页技能');
+            if (skills.length) {
+                list.append(el('li','网页技能 · 每次使用都会重新核对结果','muted'));
+                for (const skill of skills) list.append(methodRow(ui, skill));
+            }
         }
         if (!list.children.length) list.append(el('li', '暂无记录', 'muted'));
         facts.append(heading, list);

@@ -147,10 +147,15 @@ public func accessibilityTree(
 }
 
 public func recognizeImage(_ image: CGImage, includeLines: Bool = true) throws -> [String: Any] {
+    try recognizeImage(image, includeLines: includeLines, literalASCII: false)
+}
+
+// Use a fresh accurate pass for literal Latin labels. No query text is supplied to Vision.
+func recognizeImage(_ image: CGImage, includeLines: Bool = true, literalASCII: Bool) throws -> [String: Any] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
-    request.usesLanguageCorrection = true
-    request.recognitionLanguages = ["zh-Hans", "en-US"]
+    request.usesLanguageCorrection = !literalASCII
+    request.recognitionLanguages = literalASCII ? ["en-US"] : ["zh-Hans", "en-US"]
     let handler = VNImageRequestHandler(cgImage: image)
     try handler.perform([request])
     let observations = request.results ?? []

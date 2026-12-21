@@ -25,12 +25,14 @@ class Visit:
     service: object
     turn: dict
     trial: object = None
+    catalogue: tuple | None = None
     zone: str | None = None
     presentation: dict | None = None
     comparisons: list[str] = field(default_factory=list)
     rendered: bool = False
     corrected: bool = False
     learned: bool = False
+    list_only: bool = False
     blocked: bool = False
     unavailable: bool = False
     redirected: bool = False
@@ -54,7 +56,7 @@ class Visit:
 
     async def read(self, urls, terms=None, day=None):
         from .read_tools import Trial
-        from . import browser_session
+        from . import browser_session, web_skills
 
         endpoint = web_search.search_url()
         if not endpoint or not urls:
@@ -93,6 +95,10 @@ class Visit:
                 day=day and day.isoformat(), methods=[m.key for m in methods])
             if self.visible:
                 self.attempted = True
+                if terms and not change:
+                    with self.service.db.sessions() as s:
+                        skills = web_skills.skills(s,epoch,urlsplit(url).netloc)
+                    request["lesson"] = web_skills.goal(terms, day, skills, not self.list_only)
                 result, window = await browser_session.open_page(grant, active, **request)
                 if window:
                     waiting.append((window, result["gate"]))
@@ -107,7 +113,16 @@ class Visit:
             if result.get("blocked"):
                 self.blocked = True
                 return
-            for frame in result["attempts"]:
+            if "lesson" in request and (catalogue := result.get("catalogue")) and active():
+                checked = web_skills.evaluate(catalogue, url, request["lesson"])
+                if checked:
+                    self.observed = True
+                    body, self.presentation, complete = self.catalogue = checked
+                    web_skills.remember(self, epoch, catalogue, skills, complete)
+                    return self.presentation["destinations"]["source"], body
+            if self.list_only:
+                return
+            for frame in result.get("attempts", []):
                 key = frame["key"]
                 if key not in ([m.key for m in methods] if change else ["observe"]):
                     continue
@@ -135,6 +150,7 @@ class Visit:
             return ok and (not self.visible or browser_session.authorization(self.service) == grant)
 
         async def batch(_):
+            partial = None
             pairs = list(urls.items())[:3]
             width = 1 if self.visible else 2
             for start in range(0, len(pairs), width):
@@ -143,8 +159,16 @@ class Visit:
                     break
                 results = await asyncio.gather(*(one(u) for _, u in group))
                 found = {i: result for (i, _), result in zip(group, results) if result}
-                if found:
+                if not found:
+                    continue
+                if not self.catalogue or self.catalogue[2]:
                     return found
+                if not partial or len(self.presentation["destinations"]["items"]) > len(partial[2]["destinations"]["items"]):
+                    partial = found, self.catalogue, self.presentation, self.trial
+                self.catalogue = self.presentation = None
+            if partial and active():
+                found, self.catalogue, self.presentation, self.trial = partial
+                return found
             return {}
 
         plan = decision.Plan([decision.Method("render", "pages", (), batch, timeout=30)],
@@ -158,12 +182,15 @@ class Visit:
                     self.site = urlsplit(window.url).hostname
                     waiting.pop(0)
         except decision.Invalidated:
+            self.catalogue = self.presentation = None
+            self.trial.events.clear()
+            self.corrected = self.learned = False
             return {}
         finally:
             for window, _ in waiting:
                 await asyncio.to_thread(window.close)
         if results is None:
             self.unavailable = True
-        else:
+        elif self.catalogue is None:
             self.trial.events.extend((m, outcomes[m.key], ranks.get(m.key)) for m in methods if m.key in outcomes)
         return results or {}

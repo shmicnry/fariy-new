@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {saveConfig, distribution, facts, sectionNav, panelPair} from './workspace.js';
 
 import {homePanel} from './home.js';
@@ -236,7 +237,7 @@ export async function renderMac(ui) {
     task.addEventListener('change', drawCapability);
     const showPermissions = state => {
         current = state;
-        checkedAt.textContent = '最近检查 ' + new Date().toLocaleString();
+        checkedAt.textContent = '最近检查 ' + displayTime(new Date());
         permissions.replaceChildren(facts(ui, [
             ['设备', state.platform + ' ' + (state.macos_version || '')],
             ['只读桥接', state.helper_version ? '已连接' : '未探测'],

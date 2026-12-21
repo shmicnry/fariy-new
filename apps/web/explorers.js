@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {capabilityNote, mountMindAtlas, mindTopology} from './mind-atlas.js';
 import {renderAwareness, renderBody} from './mind-awareness.js';
 import {renderFileOrganization, renderResources} from './mind-resources.js';
@@ -142,7 +143,7 @@ export async function renderCognitionGraph(ui) {
         }
         for (const observation of snapshot.practice_observations) {
             const row = ui.el('div', undefined, 'inspection-entry');
-            row.append(ui.el('span', new Date(observation.created_at).toLocaleString() + ' · ' +
+            row.append(ui.el('span', displayTime(new Date(observation.created_at)) + ' · ' +
                 (observation.outcome === 'encouraging' ? '鼓励' : '嘲弄')),
                 ui.confirmButton('撤回反馈', '撤回这次训练反馈？', '这条模拟经历将从记忆和后续训练估计中移除。', () => perform('records/'+encodeURIComponent(observation.id)+'?revision='+observation.revision,'DELETE')));
             practice.append(row);
@@ -448,7 +449,7 @@ const assessments = {unavailable:'来源不可用', past:'已过期', future:'�
 const outcomes = {pending:'等待独立观察', supported:'后续观察支持', refuted:'后续观察不支持', contested:'后续观察有分歧'};
 
 export function claimContext(c) {
-    const stamp = date => new Date(date).toLocaleString('zh-CN', {dateStyle:'medium', timeStyle:'short'});
+    const stamp = date => displayTime(new Date(date));
     const result = outcomes[c.prediction_result];
     return [worldBasis[c.basis], c.assessment === 'prediction' && result ? '' : assessments[c.assessment],
         c.independent_sources > 1 && c.independent_sources + ' 组同值来源', result,

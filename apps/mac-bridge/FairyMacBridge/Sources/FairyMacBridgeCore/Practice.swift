@@ -126,7 +126,7 @@ private func describeControl(_ node: AXUIElement, anchor: String) throws -> Prac
 }
 
 @MainActor
-public func practice(_ data: Data) throws -> [String:Any] {
+public func practice(_ data: Data) async throws -> [String:Any] {
     let op = try JSONDecoder().decode(PracticeRequest.self, from:data)
     guard AXIsProcessTrusted() else { throw BridgeError(errorDescription:"accessibility_permission_required") }
     guard desktopIdle() else { throw BridgeError(errorDescription:"desktop_interrupted") }
@@ -166,6 +166,29 @@ public func practice(_ data: Data) throws -> [String:Any] {
     truncated = truncated || index < queue.count
     if loginRequired(items.map(\.name)) { throw BridgeError(errorDescription:"login_required") }
     guard try token() == initial else { throw mismatch }
+    if op.action == "match" {
+        // A read-only exact match cannot supply either coordinates or an actionable AX node.
+        guard !truncated, op.window == initial, let query = op.query,
+              !items.contains(where: { $0.role == "search" && !$0.value.isEmpty }),
+              !PracticeNode.sensitive(query), (2...80).contains(query.count)
+        else { throw unsafeControl }
+        guard CGPreflightScreenCaptureAccess() else { return ["window": initial, "matched": false] }
+        let frame = try bounds(win)
+        func recheck() throws {
+            guard desktopIdle(), CGPreflightScreenCaptureAccess(), try token() == initial,
+                  try bounds(win) == frame else { throw mismatch }
+        }
+        let lines = try await readWindowLines(request, pid: pid, frame: frame, liveToken: initial, recheck: recheck)
+        let evidence = windowTextEvidence(lines, query: query)
+        if evidence == .recheck {
+            // Only resample a unique exact reading. A second weak result is never sufficient.
+            let second = try await readWindowLines(request, pid: pid, frame: frame, liveToken: initial,
+                                                   literalASCII: query.utf8.allSatisfy { $0 < 128 },
+                                                   recheck: recheck)
+            return ["window": initial, "matched": verifiedWindowText(second, query: query)]
+        }
+        return ["window": initial, "matched": evidence == .verified]
+    }
     if op.action == "snapshot" {
         // Never export pre-existing search text, only whether it equals this task's parameter.
         let filtered = items.map { entry -> PracticeNode in
@@ -188,12 +211,12 @@ public func practice(_ data: Data) throws -> [String:Any] {
         guard try focused(previous), try describeControl(previous,anchor:button.anchor) == button,
               AXUIElementSetAttributeValue(node,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
         else { return ["window":initial] }
-        Thread.sleep(forTimeInterval:0.12)
+        try await Task.sleep(nanoseconds: 120_000_000)
         guard try focused(node) else { throw staleControl }
         let seconds = attribute(node,kAXValueAttribute as CFString) as? NSNumber
         guard AXUIElementSetAttributeValue(previous,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
         else { throw staleControl }
-        Thread.sleep(forTimeInterval:0.08)
+        try await Task.sleep(nanoseconds: 80_000_000)
         guard try focused(previous), try describeControl(previous,anchor:button.anchor) == button,
               let fresh = try describeControl(node,anchor:selected.anchor), fresh.frame == selected.frame,
               fresh.name == selected.name, let seconds, seconds.doubleValue.isFinite, seconds.doubleValue >= 0
@@ -213,4 +236,20 @@ public func practice(_ data: Data) throws -> [String:Any] {
     if result == .actionUnsupported || result == .attributeUnsupported { throw BridgeError(errorDescription:"control_unsupported") }
     guard result == .success else { throw BridgeError(errorDescription:"outcome_unknown") }
     return ["window":initial,"posted":true]
+}
+
+func verifiedWindowText(_ lines: [[String: Any]], query: String) -> Bool {
+    windowTextEvidence(lines, query: query) == .verified
+}
+
+enum WindowTextEvidence { case reject, recheck, verified }
+
+func windowTextEvidence(_ lines: [[String: Any]], query: String) -> WindowTextEvidence {
+    let labels = lines.compactMap { $0["text"] as? String }
+    guard !query.isEmpty, !PracticeNode.sensitive(query), labels.count == lines.count, !loginRequired(labels),
+          !labels.contains(where: PracticeNode.sensitive) else { return .reject }
+    let matches = lines.filter { ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == query }
+    guard matches.count == 1, let confidence = matches[0]["confidence"] as? Float,
+          (0.5...1).contains(confidence) else { return .reject }
+    return confidence >= 0.92 ? .verified : .recheck
 }

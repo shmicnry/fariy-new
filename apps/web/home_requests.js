@@ -1,3 +1,4 @@
+import {displayTime} from './display-time.js';
 import {renderTodoSky} from './todo-sky.js';
 
 // One owner snapshot backs both the Mac workspace and the cards in ordinary chat.
@@ -28,8 +29,7 @@ function requestTitle(item, grant) {
         default: return item.title;
     }
 }
-const time = value => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN',
-    {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false}) : '';
+const time = value => Number.isFinite(Date.parse(value)) ? displayTime(new Date(value),{short:true}) : '';
 
 // A summary is derived from the same visible tickets as the list, not a second model or a success estimate.
 export function requestSummary(items, now = Date.now()) {

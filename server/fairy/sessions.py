@@ -124,8 +124,9 @@ TURN_DETAILS = """
     CASE WHEN page.role='assistant' AND page.type='text' AND r.status='completed'
               AND (coalesce(r.payload::jsonb->'hidden_roles','[]'::jsonb)='[]'::jsonb
                    OR (r.payload::jsonb->'hidden_roles'='["user"]'::jsonb
-                       AND r.payload::jsonb#>>'{model_route,provider}'='initiative'
-                       AND r.payload::jsonb#>>'{model_route,trigger}'='news_brief'))
+                       AND (r.payload::jsonb#>>'{model_route,provider}'='agent_delivery'
+                            OR (r.payload::jsonb#>>'{model_route,provider}'='initiative'
+                                AND r.payload::jsonb#>>'{model_route,trigger}'='news_brief'))))
          THEN r.payload::jsonb->'dynamic_card' END AS dynamic_card,
     CASE WHEN page.role='assistant' AND page.type='text' AND r.status='completed'
               AND NOT (r.payload::jsonb ? 'dynamic_card')

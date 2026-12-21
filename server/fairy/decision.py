@@ -24,7 +24,7 @@ class Method:
 
 
 class Plan:
-    """Resolve requirements backwards; execute one observation at a time in ranked order."""
+    """Resolve requirements backwards; run independent reads concurrently and serialize alternatives."""
     def __init__(self, methods, *, guard=lambda: True, seconds=10):
         if not 1 <= len(methods) <= 24 or not 0 < seconds <= 60:
             raise ValueError("plan_size")
@@ -32,8 +32,10 @@ class Plan:
         self.guard = guard
         self.deadline = monotonic() + seconds
         self.values = {}
+        self.locks = {}
         self.selected = {}
         self.attempts = []
+        self.invalid_observation = False
         self.fallback = False
         seen = set()
         for m in methods:
@@ -60,7 +62,21 @@ class Plan:
         if any(not m.valid(self.values[k]) for k, m in self.selected.items()):
             raise Invalidated()
 
+    async def solve_many(self, goals):
+        jobs = [asyncio.create_task(self.solve(key)) for key in goals]
+        try:
+            return await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                if not job.done():
+                    job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+
     async def solve(self, goal):
+        async with self.locks.setdefault(goal, asyncio.Lock()):
+            return await self._solve(goal)
+
+    async def _solve(self, goal):
         self.verify()
         if goal in self.values:
             return self.values[goal]
@@ -86,6 +102,7 @@ class Plan:
                 async with asyncio.timeout(min(method.timeout, remaining)):
                     result = await method.run(inputs)
                 ok = result is not None and method.valid(result)
+                self.invalid_observation |= result is not None and not ok
             except (TimeoutError, OSError, RuntimeError, ValueError):
                 ok = False
             self.attempts.append((method, ok))

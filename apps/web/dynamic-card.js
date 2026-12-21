@@ -1,3 +1,4 @@
+import {displayDates} from './display-time.js';
 // Version 1 is data only. An unsupported card leaves the original message intact.
 const actions = ['copy', 'speak', 'share', 'favorite', 'feedback'];
 const feedbackOptions = [
@@ -50,14 +51,41 @@ function validBlock(block) {
     }
 }
 
+function publicURL(value) {
+    if (!string(value, 1000) || !/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\/(?!\/)/.test(value) || /[^\x21-\x7e]/.test(value)) return;
+    try {
+        const url = new URL(value);
+        const decoded = decodeURIComponent(value);
+        if (!value.startsWith(url.origin + '/') || /[\s\\<>#()@\[\]\x00-\x1f]|%[\da-f]{2}|:\/\/.+:\/\/|login|session|token|passwd|secret|password|credential|api.?key|checkout|cart|logout|payment|purchase|createorder|subscribe|delete|redirect|sign(?:ature|in)|callback|oauth/i.test(decoded)) return;
+        return url;
+    } catch { return; }
+}
+
+function validDestinations({family,blocks,destinations:d}) {
+    if (d === undefined) return true;
+    if (family !== 'catalog' || !only(d,['source','items']) || !array(d.items,200)) return false;
+    const url = publicURL(d.source);
+    return !!url && blocks.every(b => b.kind === 'text' || b.kind === 'table')
+        && blocks.reduce((n,b)=>n+(b.rows ? b.rows.length-1 : 0),0) === d.items.length
+        && d.items.every(item=>item === '' || publicURL(item)?.origin === url.origin);
+}
+
+function catalogLink(el, url, label) {
+    const link = el('a', label + ' · ' + new URL(url).host,'dc-article');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return link;
+}
+
 export function validDynamicCard(card) {
-    return only(card, ['version', 'family', 'revision', 'title', 'style', 'blocks', 'actions'])
+    return only(card, ['version', 'family', 'revision', 'title', 'style', 'blocks', 'actions', 'destinations'])
         && card.version === 1 && revision(card.revision) && string(card.title, 100)
         && typeof card.family === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(card.family)
         && ['compact', 'standard', 'expanded'].includes(card.style)
         && array(card.actions, actions.length) && card.actions.every(name => actions.includes(name))
         && new Set(card.actions).size === card.actions.length
-        && array(card.blocks, 16) && card.blocks.every(validBlock);
+        && array(card.blocks, 16) && card.blocks.every(validBlock) && validDestinations(card);
 }
 
 function trendLine(values) {
@@ -77,6 +105,10 @@ function trendLine(values) {
 }
 
 function renderBlock(el, {kind, title, text, items, rows, values, url}) {
+    title = displayDates(title);
+    text = displayDates(text);
+    items = items?.map(displayDates);
+    rows = rows?.map(row => row.map(displayDates));
     if (kind === 'article') {
         const link = el('a', undefined, 'dc-article');
         link.href = url;
@@ -158,8 +190,14 @@ function renderBody(el, card) {
         const limit = card.style === 'expanded' ? 6 : 3;
         const more = el('details', undefined, 'dc-details');
         more.append(el('summary', '其余 ' + (rows.length-limit) + ' 条'));
-        rows.forEach((row, i) => (i < limit ? body : more).append(renderBlock(el, {kind:'text',text:row.join('\n')})));
+        rows.forEach((row,i) => {
+            const item = renderBlock(el, {kind:'text',text:row.join('\n')});
+            const url = card.destinations?.items[i];
+            if (url) item.append(catalogLink(el,url,'查看此条'));
+            (i < limit ? body : more).append(item);
+        });
         if (rows.length > limit) body.append(more);
+        if (card.destinations) body.append(catalogLink(el,card.destinations.source,'来源入口，可能需重新查询'));
         for (const b of card.blocks.filter(b => b.kind === 'text').slice(1)) body.append(renderBlock(el, b));
         return body;
     }
@@ -253,12 +291,12 @@ export function dynamicCard(ui, turn, speak, previous) {
     }
     const {el} = ui;
     const root = el('section', undefined, 'dynamic-card dc-' + card.style + (['offers','comparison','catalog'].includes(card.family) ? ' dc-' + card.family : ''));
-    root.setAttribute('aria-label', card.title);
+    root.setAttribute('aria-label', displayDates(card.title));
     const header = el('div', undefined, 'dc-header');
     const body = renderBody(el, card);
     const priced = ['offers','catalog'].includes(card.family) || (card.family === 'comparison' &&
         card.blocks.some(b => b.kind === 'text' && b.text.endsWith(' · 以结算价为准')));
-    const destinations = priced && offerLinks(el, reply);
+    const destinations = priced && !card.destinations && offerLinks(el, reply);
     if (destinations) body.append(destinations);
     const raw = el('p', reply, 'dc-original');
     raw.hidden = true;
@@ -268,7 +306,7 @@ export function dynamicCard(ui, turn, speak, previous) {
         toggle.textContent = raw.hidden ? '查看原文' : '查看卡片';
         return false;
     }, 'secondary');
-    header.append(el('h3', card.title), toggle);
+    header.append(el('h3', displayDates(card.title)), toggle);
     root.append(header, body, raw);
     const controls = el('div', undefined, 'dc-actions');
     const status = el('p', '', 'dc-status');

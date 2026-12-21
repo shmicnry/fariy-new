@@ -167,7 +167,7 @@ test('a yearly anniversary keeps its next timer while unconfirmed and after ackn
     assert.equal(conversationCards([delivered], [{...done, acknowledged_turn_id:'another'}]).size, 0);
     const surface = new Node('article');
     renderTaskCard(ui, done, surface, () => {}, {inChat:true});
-    assert.match(surface.words, /已知晓.*下次.*12月14日/);
+    assert.match(surface.words, /已知晓.*下次.*12\/14/);
     assert.ok(!surface.all.some(node => node.tag === 'button'));
 });
 
@@ -292,7 +292,7 @@ test('due beats future, future beats unscheduled and cross-day hints include the
     const tomorrow = {...open[0], remind_at:'2026-12-15T08:00:00+08:00'};
     assert.match((await drawChecklist([open[0],future],'list')).title,/下一件在 07:00.*第 2 件 · 紧急：提交/);
     assert.match((await drawChecklist([tomorrow,future],'list')).title,/下一件在 07:00/);
-    assert.match((await drawChecklist([tomorrow,open[1]],'list')).title,/(明天|12月15日).*08:00/);
+    assert.match((await drawChecklist([tomorrow,open[1]],'list')).title,/(明天|12\/15).*08:00/);
     const overdue = {...open[0], remind_at:new Date(now).toISOString()};
     assert.match((await drawChecklist([overdue,future],'list')).title,/先做第 1 件吧.*这件已经到点了/);
     const earlier = {...open[1], remind_at:new Date(now-60000).toISOString()};
@@ -479,4 +479,13 @@ test('the message projection cannot re-enable a moved list item or turn an old t
     assert.equal(target.all.filter(n => n.tag === 'button').length,0);
     const done = {...card,status:'completed',remind_at:null};
     assert.equal(conversationCards([message('created',done)],[done]).size,0);
+});
+
+test('numeric dates use the requested zone and leave action data untouched', async () => {
+    const {displayTime,displayDates} = await import('../apps/web/display-time.js');
+    assert.equal(displayTime('2026-12-31T16:05:06Z',{zone:'Asia/Shanghai'}),'2027/01/01 00:05');
+    assert.equal(displayTime('2026-12-31T16:05:06Z',{zone:'UTC',seconds:true}),'2026/12/31 16:05:06');
+    assert.equal(displayDates('1月3日，2027年1月4日，2027-01-05'),'01/03，2027/01/04，2027/01/05');
+    const raw = 'https://example.org/x/2026-12-21 2026-12-21T01:30:00Z `2026-12-21`';
+    assert.equal(displayDates(raw),raw);
 });
