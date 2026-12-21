@@ -15,7 +15,7 @@ def _array(value, low, high):
     return type(value) is list and low <= len(value) <= high
 
 
-def _valid(block):
+def _valid(block, detail_limit=300):
     if type(block) is not dict or ("title" in block and not _string(block["title"], 100)):
         return False
     kind = block.get("kind")
@@ -31,7 +31,9 @@ def _valid(block):
                 or not _array(rows[0], 2, 5)):
             return False
         columns = 2 if kind == "metrics" else len(rows[0])
-        return all(_array(row, columns, columns) and all(_string(cell, 300) for cell in row) for row in rows)
+        return all(_array(row, columns, columns) and all(
+            _string(cell, detail_limit if i and j == 1 and kind == "table" and columns == 2 else 300)
+            for j, cell in enumerate(row)) for i, row in enumerate(rows))
     values = block.get("values")
     if kind == "progress":
         return (fields == {"values"} and _array(values, 1, 1)
@@ -45,9 +47,9 @@ def _valid(block):
     return False
 
 
-def checked(family, title, blocks):
+def checked(family, title, blocks, *, detail_limit=300):
     """Validate the whole layout. Callers control the family and authority to use articles."""
-    if (_string(title, 100) and _array(blocks, 1, 16) and all(_valid(block) for block in blocks)
+    if (_string(title, 100) and _array(blocks, 1, 529 if family == "catalog" else 16) and all(_valid(block, detail_limit) for block in blocks)
             and any(block["kind"] != "heading" for block in blocks)):
         return dict(family=family, title=title, blocks=blocks)
 
@@ -333,10 +335,15 @@ def build(words: str, reply: str, route: dict, *, force: bool = False) -> dict |
     return sections(reply) or _generic(reply, force)
 
 
+def catalog_detail_limit(count):
+    # Retain the original short-cell allowance even for very large catalogs.
+    return max(300, min(2000, 400_000 // max(1, count)))
+
+
 def catalog(title, header, items, footer):
     """Keep every item in the payload. Clients may fold the preview only."""
     blocks = [dict(kind="text", text=header)]
     for index in range(0, len(items), 19):
         blocks.append(dict(kind="table", rows=[["选项", "详情"], *items[index:index + 19]]))
     blocks.append(dict(kind="text", text=footer))
-    return checked("catalog", title, blocks) if items else None
+    return checked("catalog", title, blocks, detail_limit=catalog_detail_limit(len(items))) if items else None

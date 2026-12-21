@@ -29,7 +29,27 @@ def _rows():
     return select(Record).filter_by(scope='owner', kind=KIND).order_by(Record.created_at)
 
 
+_STEPS = {
+    "claimed": "开始核对条件", "read": "读取本机指标", "search": "检索公开来源",
+    "source": "核对网页原文", "verify": "复核证据和任务版本", "done": "结果已核实",
+    "yielded": "已为优先任务让路", "lease_expired": "上次执行中断", "offline": "读取未完成",
+    "fallback": "改用等价读取方式", "changed": "任务或授权条件有变化",
+    "no_evidence": "未找到匹配的原文", "unavailable": "读取方式暂不可用",
+    "invalid_observation": "结果未通过检查", "expired": "证据已过期",
+    "cancelled": "已取消", "waiting": "已暂停", "queued": "已排队",
+}
+
+
+def _trail(row, step):
+    history = json.loads(row.payload).get('history', [])
+    if not history or history[-1] != step:
+        history = history[-7:] + [step]
+    return dict(history=history, updated=datetime.now(UTC).isoformat())
+
+
 def _update(row, status, **values):
+    step = values.get("reason") or ("claimed" if status == "running" else status)
+    values.update(_trail(row, step if step in _STEPS else status))
     row.revision += 1
     row.status = status
     row.payload = json.dumps({**json.loads(row.payload), **values}, ensure_ascii=False)
@@ -116,21 +136,40 @@ class Queue:
                     continue
                 return _update(row,'running',attempts=d['attempts']+1,lease=(now+timedelta(seconds=90)).isoformat())
 
-    def finish(self, job, event, evidence, *, method=None, valid=None):
+    def note(self, job, step):
+        # Keep the lease revision stable. Never persist raw observations as progress.
+        if step not in ("search", "read", "source", "verify", "fallback"):
+            return False
+        with self.db.tx() as s:
+            row = s.scalar(_rows().where(Record.id == job["id"]))
+            if not self._owns(row, job):
+                return False
+            row.payload = json.dumps({**json.loads(row.payload), **_trail(row, step)}, ensure_ascii=False)
+            return True
+
+    @staticmethod
+    def _owns(row, job):
+        return (row is not None and row.status == "running" and row.revision == job["revision"]
+                and datetime.fromisoformat(view(row)["lease"]) > datetime.now(UTC))
+
+    def finish(self, job, event, evidence, *, method=None, valid=None, trial=None):
         with self.db.tx() as s:
             row = s.scalar(_rows().where(Record.id == job['id']))
-            if not row or row.status != 'running' or row.revision != job['revision']:
-                return False
-            if datetime.fromisoformat(view(row)['lease']) <= datetime.now(UTC):
+            if not self._owns(row, job):
                 return False
             if event == 'done' and evidence and (valid is None or valid(s)):
                 observed = datetime.now(UTC).isoformat()
-                delivery = _publish(self.db, s, view(row), evidence, observed)
+                current = view(row)
+                delivery = _publish(self.db, s, current, evidence, observed)
+                if trial and current.get("source") and current["tool"] == "measure":
+                    original = s.get(Record, current["source"][0])
+                    if original and original.revision == trial.revision == current["source"][1]:
+                        method_memory.record(self.db, s, original, trial)
                 return _update(row, 'done', result=evidence, method=method, reason=None,
                                delivery_id=delivery, observed=observed)
             if event == 'done':
                 event = 'changed'
-            if event == 'offline' and job['attempts'] < 3:
+            if event in ('offline', 'yielded') and job['tool'] in ('measure', 'research') and job['attempts'] < 3:
                 return _update(row,'queued', reason=event)
             return _update(row,'waiting',reason=event)
 
@@ -219,15 +258,25 @@ async def _execute(service, queue, job):
         return (tool is not None and _readers(service).get(tool.key) is tool
                 and decision_read.signature(tool) == job['inputs']['signature'])
 
+    yielded = False
+
     def check():
+        nonlocal yielded
         with db.sessions() as s:
-            return valid(s) and not live_priority.busy(db)
+            if not valid(s):
+                return False
+        yielded |= live_priority.busy(db)
+        return not yielded
+
+    def note(step):
+        if not check() or not queue.note(job, step):
+            raise decision.Invalidated()
 
     try:
-        if not check():
-            return queue.finish(job, 'changed', '')
+        note("search" if research else "read")
         if research:
-            reason, evidence = await agent_research.lookup(job['goal'], check)
+            reason, evidence = await agent_research.lookup(job['goal'], check, note)
+            note('verify')
             return queue.finish(job, reason, evidence, method='公开网页原文摘录',
                                 valid=lambda s: valid(s) and not live_priority.busy(db))
         with db.sessions() as s:
@@ -240,6 +289,9 @@ async def _execute(service, queue, job):
             return queue.finish(job, 'unavailable', '')
         plan = decision.Plan(methods, guard=check)
         observed = await plan.solve(tool.key)
+        if plan.fallback:
+            note("fallback")
+        note("verify")
         if observed is None:
             return queue.finish(job, 'invalid_observation' if plan.invalid_observation else 'offline', '')
         plan.verify()
@@ -247,10 +299,15 @@ async def _execute(service, queue, job):
         value = tool.validate(observed, tool.metric)
         if value is None:
             return queue.finish(job, 'expired', '')
-        return queue.finish(job, 'done', f'{value}{tool.unit}', method=chosen.label,
+        trial = None
+        if source := job.get('source'):
+            by_key = {m.key: m for m in choices}
+            events = [(by_key[m.key], ok, ranking.get(m.key)) for m, ok in plan.attempts]
+            trial = read_tools.Trial(job['inputs']['epoch'], tool.family, events, source[1])
+        return queue.finish(job, 'done', f'{value}{tool.unit}', method=chosen.label, trial=trial,
                             valid=lambda s: valid(s) and chosen.available() and not live_priority.busy(db))
     except (decision.Invalidated, HTTPException):
-        return queue.finish(job, 'changed', '')
+        return queue.finish(job, 'yielded' if yielded else 'changed', '')
 
 
 async def cycle(service, active=None):
@@ -317,8 +374,18 @@ class Control(BaseModel):
 
 
 def _public(task):
-    return {k: task[k] for k in ('id','goal','revision','status','attempts','due','result','method','observed','reason','deliver','resource')
+    public = {k: task[k] for k in ('id','goal','revision','status','attempts','due','result','method','observed','reason','deliver','resource')
             if k in task}
+    if task.get("history"):
+        public.update(progress=[_STEPS[k] for k in task["history"] if k in _STEPS], updated=task["updated"])
+    if task["status"] == "queued" and task.get("reason"):
+        public["next_step"] = "空闲时重新核实，丢弃上次未确认的结果"
+    elif task["status"] == "waiting":
+        public["next_step"] = {
+            "changed": "请核对原任务和授权，条件已变时需重新安排",
+            "no_evidence": "可换用更准确的公开关键词新建任务，或稍后继续",
+        }.get(task.get("reason"), "确认条件后可继续，执行前会重新核实")
+    return public
 
 
 def _time(dt):

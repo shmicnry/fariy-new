@@ -2,17 +2,30 @@
 const path = require('node:path');
 const {install,proxy} = require('./public_network.cjs');
 
-function snapshot() {
+function snapshot(guardOnly=false) {
   const text = e => (e.innerText || '').trim().replace(/[ \t]+/g,' ');
   const visible = e => e.checkVisibility({opacityProperty:true,visibilityProperty:true}) && e.getClientRects().length;
   const nodes = q => Array.from(document.querySelectorAll(q)).slice(0,3000).filter(visible);
   const body = text(document.body).slice(0,30000);
-  if (/人机验证|请完成验证|拖动滑块|安全验证|verify you are human|captcha/i.test(body) ||
+  // Mislabelled UTF-8 can hide a gate behind mojibake. Only use this second
+  // representation to stop, never to reinterpret content as evidence.
+  function gate(pattern) {
+    if (pattern.test(body)) return true;
+    if (!/^(gbk|gb18030|big5|windows-1252)$/i.test(document.characterSet)) return false;
+    const bytes = new TextEncoder(), decoder = new TextDecoder(document.characterSet);
+    return (pattern.source.match(/[一-鿿]{4,}/g)||[]).some(word =>
+      body.includes(decoder.decode(bytes.encode(word))));
+  }
+  if (gate(/人机验证|请完成验证|拖动滑块|安全验证|verify you are human|captcha/i) ||
       nodes('iframe[src*=captcha]').length) return {blocked:true,gate:'verification'};
-  if (/请先登录|登录(?:后|才|后才|即可|可)(?:可)?查看(?:余票|价格|票价|报价|库存|详情|内容)|登录后查看|sign in to continue/i.test(body) ||
+  if (gate(/请先登录|登录(?:后|才|后才|即可|可)(?:可)?查看(?:余票|价格|票价|报价|库存|详情|内容)|登录后查看|sign in to continue/i) ||
       nodes('input[type=password]').length) return {blocked:true,gate:'login'};
-  if (/访问受限|access denied/i.test(body)) return {blocked:true};
-  if (/需授权后查看|请先授权|permission required/i.test(body)) return {blocked:true,gate:'permission'};
+  if (gate(/访问受限|access denied/i)) return {blocked:true};
+  if (gate(/需授权后查看|请先授权|permission required/i)) return {blocked:true,gate:'permission'};
+  const busy=!!nodes('[aria-busy=true],[role=progressbar]').length || /正在加载|正在搜索|查询中[.…]/.test(body);
+  // During a table traversal only the gate and loading state are needed.
+  // Do not read input values or enumerate price candidates on every pass.
+  if(guardOnly===true)return {busy};
   const fields = nodes('input[type=text],input:not([type]),input[type=date],input[type=search],select,[aria-selected=true],[aria-current=date]')
     .filter(e=>!/(?:password|username|tel|email|one-time-code)/i.test(e.autocomplete || ''))
     .map(e => String(e.value || text(e)).trim().slice(0,80)).filter(Boolean).slice(0,20);
@@ -43,7 +56,7 @@ function snapshot() {
   }
   return {title:document.title.slice(0,200), fields, rows:[...rows].sort((a,b)=>Number(/\d:\d\d/.test(b))-Number(/\d:\d\d/.test(a))).slice(0,50),
     body:body.slice(0,9000),
-    busy:!!nodes('[aria-busy=true],[role=progressbar]').length || /正在加载|正在搜索|查询中[.…]/.test(body)};
+    busy};
 }
 
 async function stable(page, limit, before, article=false) {
@@ -78,20 +91,38 @@ async function choose(page, day) {
 async function explore(page, {url, corrected, day, methods, article, lesson, visible, documents}) {
   let gate;
   const go = async dest => {
-    const response = await page.goto(dest,{waitUntil:'domcontentloaded',timeout:8500});
+    const response = await page.goto(dest,{waitUntil:'domcontentloaded',timeout:lesson && !article ? 13000 : 8500});
     if (response?.status()===401) gate='login';
     return response?.ok();
   };
   const attempts = [];
   const initial = corrected && methods[0]==='parameter' ? corrected : url;
-  if (!await go(initial)) return {blocked:true,gate,attempts};
+  let loaded, recovered=false;
+  try { loaded=await go(initial); }
+  catch (error) {
+    // One retry only before the first public document commits. Never replay
+    // a search, a consent gate, a redirect or an uncertain control action.
+    if (!lesson || lesson.price || article || corrected || !visible ||
+        !['about:blank','chrome-error://chromewebdata/'].includes(page.url()) ||
+        !/net::ERR_(?:CONNECTION_(?:CLOSED|RESET)|TIMED_OUT|NETWORK_CHANGED)\b/.test(error.message))throw error;
+    // Chrome commits its local error document asynchronously. A second
+    // navigation before that commit is itself cancelled by chrome-error.
+    if(page.url()==='about:blank' && page.waitForURL)
+      await page.waitForURL('chrome-error://chromewebdata/',{timeout:600,waitUntil:'commit'}).catch(()=>{});
+    if(!['about:blank','chrome-error://chromewebdata/'].includes(page.url()))throw error;
+    loaded=await go(initial);
+    recovered=true;
+  }
+  if (!loaded) return {blocked:true,gate,attempts};
   if (lesson && visible && !corrected && !article) {
     try {
       const catalogue=await require('./web_lesson.cjs').discover(page,lesson,snapshot,documents);
+      if(recovered && catalogue.rows?.length)catalogue.reconciled=true;
       if (catalogue.blocked) return {...catalogue,attempts};
-      if (catalogue.rows?.length && (catalogue.url===new URL(url).href || documents?.has(catalogue.url))) return {catalogue,attempts};
-      if(!lesson.price || catalogue.used?.length || page.url()!==new URL(url).href) return {attempts};
-    }catch {return {attempts}}
+      if (catalogue.rows?.length && (catalogue.url===new URL(url).href || documents?.has(catalogue.url))) return {catalogue,attempts,diagnosis:catalogue.diagnosis};
+      if(!lesson.price || catalogue.used?.length || page.url()!==new URL(url).href || catalogue.diagnosis==='conflict' || catalogue.diagnosis==='scope_changed')
+        return {attempts,diagnosis:catalogue.diagnosis||'unconfirmed'};
+    }catch {return {attempts,diagnosis:'unconfirmed'}}
   }
   let first = await stable(page,initial===url && corrected ? 1900 : 6500, null, article);
   if (first.blocked) return {...first, attempts};

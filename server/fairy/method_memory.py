@@ -34,7 +34,7 @@ def _valid(s, row, suppressed):
 
 
 def record(db, s, turn, trial):
-    # Called only while committing the original turn, never by the model or a replay.
+    # Only in a turn or its verified work transaction. No replayed values.
     if (not trial.events or growth.settings(s)[0] == "off"
             or not _valid(s, turn, initiative._suppressed(s))):
         return
@@ -47,6 +47,9 @@ def record(db, s, turn, trial):
             continue  # A concurrent reset must also discard the in-flight prediction.
         same = old.get("epoch") == trial.epoch and old.get("version", "1") == source.version
         events = old["events"] if same else []
+        if any(event[0] == turn.id for event in events):
+            # Several tasks from one utterance cannot count as independent training.
+            continue
         events.append([turn.id, turn.revision, success, forecast.prediction if forecast else None])
         if len(events) > 12:
             expired = events.pop(0)[0]
@@ -66,6 +69,18 @@ class Rank(NamedTuple):
     score: int
     paused: bool
     prediction: tuple[bool, list[str]] | None
+
+
+def _rank(row, events):
+    wins = sum(e[2] for e in events)
+    losses = len(events) - wins
+    # Only two consistent, still visible observations justify a next-use prediction.
+    prediction = None
+    if len(events) >= 2 and events[0][2] == events[1][2]:
+        prediction = events[0][2], [e[1] for e in events[:2]]
+    paused = bool(prediction and not prediction[0] and events[0][0] < timedelta(minutes=15))
+    rank = Rank((row.id, row.revision), wins - 2 * losses if len(events) >= 2 else 0, paused, prediction)
+    return rank, wins, losses
 
 
 def history(s, epoch, family=None):
@@ -92,20 +107,20 @@ def history(s, epoch, family=None):
         events.sort()
         recent = {e[1] for e in events}
         checks = [pred[0] == ok for _, _, ok, pred in events if pred and recent.issuperset(pred[1])]
-        wins = sum(e[2] for e in events)
-        losses = len(events) - wins
-        # Only two consistent, still visible observations justify a next-use prediction.
-        prediction = None
-        if len(events) >= 2 and events[0][2] == events[1][2]:
-            prediction = events[0][2], [e[1] for e in events[:2]]
-        paused = bool(prediction and not prediction[0] and events[0][0] < timedelta(minutes=15))
-        rank = Rank((row.id, row.revision), wins - 2 * losses if len(events) >= 2 else 0, paused, prediction)
+        rank, wins, losses = _rank(row, events)
         if data["family"] == "web_list":
             # Only in-memory joins to visible source turns. Never store the hostname.
             from urllib.parse import urlsplit
-            sources = [(view(turns[e[1]]).get("dynamic_card") or {}).get("destinations") or {}
-                       for e in events if e[2]]
-            data = dict(data, origins={urlsplit(d["source"]).netloc for d in sources if d.get("source")})
+            grouped = {}
+            for event in events:
+                card = view(turns[event[1]]).get("dynamic_card") or {}
+                source = (card.get("destinations") or {}).get("source")
+                if source:
+                    grouped.setdefault(urlsplit(source).netloc, []).append(event)
+            by_origin = {host: _rank(row, group) for host, group in grouped.items()}
+            data = dict(data, by_origin=by_origin, origins={host for host, (_, n, _) in by_origin.items() if n})
+            # A redesign at one source cannot suspend the method at all other sites.
+            rank = rank._replace(paused=bool(by_origin) and all(v[0].paused for v in by_origin.values()))
         yield row, data, rank, wins, losses, checks
 
 

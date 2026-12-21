@@ -4,17 +4,30 @@ const planStates = {
     completed: '已完成', cancelled: '已取消', blocked: '待协助', unknown: '结果待核实', failed: '执行失败'
 };
 
-function desktopPlan({plan, paused, stage}) {
+function desktopPlan({plan, paused, stage, running}) {
     const {steps, completed, status} = plan || {};
-    if (!Array.isArray(steps) || !steps.length || steps.length > 5
+    if (!Array.isArray(steps) || !steps.length || steps.length > 8
         || !steps.every(step => typeof step === 'string' && step.trim())
         || !Number.isInteger(completed) || completed < 0 || completed > steps.length
         || (status === 'completed' && completed !== steps.length)
         || typeof status !== 'string' || !Object.hasOwn(planStates, status)) return;
     const interrupted = status === 'running' && (paused || stage === 'stopping');
-    const label = interrupted ? (paused ? planStates.paused : '正在停止') : planStates[status];
-    const current = status === 'running' && !interrupted ? completed : -1;
-    return {steps, completed, current, title: `操作计划 · ${label} · 已完成 ${completed}/${steps.length} 步`};
+    const preparing = status === 'running' && !running && !interrupted;
+    const label = interrupted ? (paused ? planStates.paused : '正在停止') :
+        preparing ? '准备启动' : planStates[status];
+    const current = status === 'running' && running && !interrupted ? completed : -1;
+    return {steps, completed, current, preparing, title: `操作计划 · ${label} · 已完成 ${completed}/${steps.length} 步`};
+}
+
+function windowEvidence({enabled, paused, running, stage, plan, evidence}) {
+    if (enabled !== true || paused !== false || running !== false || stage !== 'idle'
+        || plan.status !== 'completed' || evidence?.source !== 'window_verification') return '';
+    const {checks, rereads, switches, documents} = evidence;
+    if (![checks, rereads, switches, documents].every(Number.isInteger)
+        || checks < 1 || checks > 32 || rereads < 0 || rereads > checks
+        || switches < 0 || switches > 12 || documents < 0 || documents > 4) return '';
+    const counts = '窗口核验 ' + checks + ' 次 · 切换窗口 ' + switches + ' 次 · 文档副本 ' + documents + ' 份。';
+    return rereads > 0 ? counts + '重新读取成功 ' + rereads + ' 次，未重复执行操作。' : counts;
 }
 
 function observation(vision) {
@@ -45,21 +58,24 @@ export function desktopPanel({ui, home, note}, initial) {
     const pause = button('我来接管', () => change(true));
     const resume = button('解除接管', () => change(false), 'secondary');
     row.append(heading, summary, progress, actions);
-    const planTitle = el('p'), steps = el('ol'), vision = note('');
+    const planTitle = el('p'), steps = el('ol'), evidence = note(''), vision = note('');
     planTitle.setAttribute('role', 'status');
     steps.setAttribute('aria-label', 'Mac 桌面操作步骤');
+    evidence.setAttribute('role', 'status');
     vision.setAttribute('role', 'status');
     const examples = el('details', undefined, 'record-disclosure');
     examples.append(el('summary', '怎样让 Fairy 操作 Mac？'),
         note('在手机或网页对话里说「在 Mac 上先打开计算器，再打开预览」或「在 Mac 上观察抖音画面」。'),
         note('新版桥接也支持「在 Mac 上连续观察抖音画面」和「在 Mac 上标出计算器的等号」。标出按钮不会点击它。'),
         note('请到「求助与授权」核对步骤，批准后才会执行。想暂停时可以说「我来接管 Mac」。'));
-    home.append(row, planTitle, steps, vision, checkpoint, notice, examples);
+    home.append(row, planTitle, steps, evidence, vision, checkpoint, notice, examples);
 
     const visible = () => !stopped && home.isConnected && !home.hidden && !doc.hidden;
     const observer = new view.MutationObserver(visibility);
     let previousPlan = '';
-    function details(plan, sample, attention) {
+    function details(plan, sample, attention, proof = '') {
+        evidence.hidden = !proof;
+        if (evidence.textContent !== proof) evidence.textContent = proof;
         const time = new Date(attention?.observed_at);
         const available = attention?.source === 'mac_window' && typeof attention.summary === 'string'
             && Number.isFinite(time.getTime()) && !summary.textContent.includes(attention.summary);
@@ -87,8 +103,8 @@ export function desktopPanel({ui, home, note}, initial) {
     function render(next) {
         if (!valid(next)) throw Error('invalid_desktop_status');
         const plan = desktopPlan(next);
-        const running = next.running || plan?.current >= 0;
-        const status = next.paused ? '由你接管' : next.stage === 'stopping' ? '正在停止' : running ? '正在操作' :
+        const status = next.paused ? '由你接管' : next.stage === 'stopping' ? '正在停止' : next.running ? '正在操作' :
+            plan?.preparing ? '准备启动' :
             next.enabled ? '空闲' : '居家桌面未启用';
         heading.textContent = 'Mac 桌面 · ' + status;
         if (summary.textContent !== next.summary) summary.textContent = next.summary;
@@ -97,10 +113,10 @@ export function desktopPanel({ui, home, note}, initial) {
             progress.max = next.total;
             progress.value = next.completed;
         }
-        if (visible()) details(plan, next.vision, next.attention);
+        if (visible()) details(plan, next.vision, next.attention, plan && windowEvidence(next));
         else details();
         if (state?.paused !== next.paused) actions.replaceChildren(next.paused ? resume : pause);
-        state = {paused: next.paused, revision: next.revision, running};
+        state = {paused: next.paused, revision: next.revision, running: next.running || plan?.preparing};
     }
     function cancelRead() {
         view.clearTimeout(timer);

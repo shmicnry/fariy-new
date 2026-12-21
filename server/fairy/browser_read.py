@@ -9,6 +9,12 @@ from .link_fetch import validate_url
 from .store import Record
 
 
+# Keep a margin inside the 30-second plan for cancellation, browser cleanup
+# and final grant checks, even if a second source never finishes.
+_READ_SECONDS = 27
+_SECONDARY_SECONDS = 12
+
+
 class Strategy(NamedTuple):
     key: str
     label: str
@@ -33,6 +39,7 @@ class Visit:
     corrected: bool = False
     learned: bool = False
     list_only: bool = False
+    gaps: set[str] = field(default_factory=set)
     blocked: bool = False
     unavailable: bool = False
     redirected: bool = False
@@ -107,6 +114,9 @@ class Visit:
             if not result:
                 self.unavailable = True
                 return
+            gap = result.get("diagnosis")
+            if isinstance(gap, str) and gap in ("scope_changed","conflict","no_stable_region","ambiguous_region","unconfirmed"):
+                self.gaps.add(gap)
             if result.get("redirected"):
                 self.redirected = True
                 return
@@ -118,8 +128,9 @@ class Visit:
                 if checked:
                     self.observed = True
                     body, self.presentation, complete = self.catalogue = checked
-                    web_skills.remember(self, epoch, catalogue, skills, complete)
+                    web_skills.remember(self, epoch, catalogue, skills, complete, task=request["lesson"])
                     return self.presentation["destinations"]["source"], body
+                self.gaps.add("scope")
             if self.list_only:
                 return
             for frame in result.get("attempts", []):
@@ -153,21 +164,43 @@ class Visit:
             partial = None
             pairs = list(urls.items())[:3]
             width = 1 if self.visible else 2
+            deadline = asyncio.get_running_loop().time() + _READ_SECONDS
             for start in range(0, len(pairs), width):
                 group = pairs[start:start + width]
                 if not group or not active():
                     break
-                results = await asyncio.gather(*(one(u) for _, u in group))
+                if self.visible and self.list_only:
+                    # One foreground reader at a time. A late source must not
+                    # consume the only copy of an earlier checked catalogue.
+                    left = deadline - asyncio.get_running_loop().time()
+                    if left <= 0:
+                        break
+                    try:
+                        async with asyncio.timeout(min(left, _SECONDARY_SECONDS) if partial else left):
+                            results = [await one(group[0][1])]
+                    except OSError:
+                        self.unavailable = True
+                        continue
+                    if not active():
+                        raise decision.Invalidated()
+                    if start and results[0] and self.catalogue:
+                        self.corrected = True
+                else:
+                    results = await asyncio.gather(*(one(u) for _, u in group))
                 found = {i: result for (i, _), result in zip(group, results) if result}
                 if not found:
                     continue
                 if not self.catalogue or self.catalogue[2]:
                     return found
-                if not partial or len(self.presentation["destinations"]["items"]) > len(partial[2]["destinations"]["items"]):
-                    partial = found, self.catalogue, self.presentation, self.trial
+                # Only keep feedback belonging to the result actually shown.
+                quality = (bool(self.trial.events), len(self.presentation["destinations"]["items"]))
+                if not partial or quality > partial[0]:
+                    partial = quality, found, self.catalogue, self.presentation, self.trial, self.learned, self.corrected
                 self.catalogue = self.presentation = None
+                self.learned = self.corrected = False
+                self.trial = Trial(epoch, Corrections.family, [], self.turn["revision"])
             if partial and active():
-                found, self.catalogue, self.presentation, self.trial = partial
+                _, found, self.catalogue, self.presentation, self.trial, self.learned, self.corrected = partial
                 return found
             return {}
 

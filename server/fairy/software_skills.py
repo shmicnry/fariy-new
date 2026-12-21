@@ -59,14 +59,9 @@ def choices(s):
     settings = view(config) if config else {}
     if not settings.get("mac_execute"):
         return []
-    allowed = set(settings.get("mac_allowed_apps", []))
-    return [
-        a
-        for a in mac_bridge.installed_apps()
-        if a["bundle_id"].casefold() not in DENIED
-        and re.fullmatch(APP_NAME, a["name"])
-        and (settings.get("mac_installed_apps") or allowed.intersection(a.values()))
-    ]
+    return [app for app in mac_bridge.application_catalog(settings)
+            if app["allowed"] and app["bundle_id"].casefold() not in DENIED
+            and re.fullmatch(APP_NAME, app["name"])]
 
 
 def enqueue(db, s, request, *, topic=None, typed=True, lesson=None):
@@ -100,11 +95,25 @@ def submit(service, request, key):
 
 def describe(task, s=None):
     spec = task["practice"]
+    if steps := spec.get("pair"):
+        from .desktop_workflow import describe as describe_steps
+        return dict(title="跨应用核对", message="只运行一次，每个窗口都要独立复核。",
+                    detail=describe_steps(steps) + "。将启动应用并读屏。" +
+                    (("将把全文交给上述应用，核对后清理临时只读副本。应用可能保留打开记录。"
+                      + ("查看器使用无脚本的静态网页。" if any(v.get("role")==".html查看器" for v in steps) else ""))
+                     if steps[0].get("source") else
+                     ("格式用于选择应用，不自动打开文件。" if any(v.get("role") for v in steps) else "")) +
+                    ("可能使用搜索框并选择栏目。" if any(v["goal"]=="navigate" for v in steps) else "") +
+                    ("搜索词会交给对应应用。" if any(v["goal"]=="find" for v in steps) else "") +
+                    ("系统提示或接管会中止操作，可能需要手动恢复宽度。" if any(v["goal"]=="layout" for v in steps) else ""),
+                    persistent=False)
     goal = engine.GOALS[spec["goal"]]
     app = task["application"]
     term = spec.get("subject")
     detail = f"{app} · {goal}" + (f"「{term}」" if term else "")
-    persistent = not task.get("attempts") and spec["goal"] in ("find", "navigate")
+    if spec.get("role"):
+        detail += f"。按{spec['role']}选择应用，不自动打开文件"
+    persistent = not spec.get("proposed") and not task.get("attempts") and spec["goal"] in ("find", "navigate")
     detail += "。可查看该窗口、搜索和切换栏目。搜索词可能交给该应用。"
     if spec["goal"] == "play":
         detail += "播放后如进度停滞，会短暂聚焦时间滑块核对播放，再恢复焦点。"
@@ -115,6 +124,112 @@ def describe(task, s=None):
     )
 
 
+class TaskWindows:
+    """Ephemeral group of process-bound Native surfaces. No PID or seal from model output."""
+
+    def __init__(self):
+        self._members = {}
+        self._active = None
+        self.switches = 0
+        self.checks = self.rereads = 0
+        self.complete_samples = True
+
+    def pin(self, surface, *, document_tag=None):
+        from .document_roles import MAX_TARGETS
+        pid = surface.base.get("expectedPID")
+        if (type(pid) is not int or pid <= 0 or pid in self._members or len(self._members) >= MAX_TARGETS
+                or surface.window or surface.base.get("bundle", "").lower() in DENIED):
+            fail(409, "focus_mismatch")
+        deadline = time.monotonic() + 6
+        while True:
+            try:
+                receipt = surface.exchange("pin", **({"documentTag":document_tag} if document_tag else {}))
+                break
+            except HTTPException as error:
+                if error.detail != "window_pending" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.15)
+        seal = receipt.get("seal")
+        if (not isinstance(seal, dict) or seal.get("pid") != pid
+                or any(seal.get(k) != surface.base[k] for k in ("path", "bundle"))
+                or seal.get("window") != receipt["window"] or not re.fullmatch(fr"{pid}:[1-9]\d*", receipt["window"])
+                or not re.fullmatch("[0-9a-f]{64}", str(seal.get("stamp")))):
+            fail(409, "document_mismatch")
+        self._members[pid] = (surface, seal)
+        surface.group = self
+        self._active = surface
+        return receipt
+
+    def _seal(self, surface):
+        member, seal = self._members.get(surface.base.get("expectedPID"), (None, None))
+        if member is not surface:
+            fail(409, "focus_mismatch")
+        member.check()
+        return seal
+
+    def inspect(self, surface):
+        seal = self._seal(surface)
+        receipt = surface.exchange("inspect", seal=seal)
+        if receipt.get("seal") != seal:
+            fail(409, "document_mismatch")
+        return receipt
+
+    def focus(self, surface):
+        seal = self._seal(surface)
+        try:
+            receipt = self.inspect(surface)
+        except HTTPException as exc:
+            if exc.detail != "focus_mismatch" or self.switches >= 12:
+                raise
+            # Focus may have moved to another pinned document. Probe only
+            # live task members, then let the bridge recheck both seals.
+            peers = [member for member, _ in self._members.values() if member is not surface]
+            peers.sort(key=lambda member: member is not self._active)
+            for peer in peers:
+                other = self._seal(peer)
+                try:
+                    current = peer.exchange("inspect", seal=other)
+                except HTTPException as error:
+                    if error.detail != "focus_mismatch":
+                        raise
+                    continue
+                if current.get("seal") != other:
+                    fail(409, "document_mismatch")
+                break
+            else:
+                raise
+            seal = self._seal(surface)
+            self.switches += 1
+            surface.exchange("resume", seal=seal, peer=other)
+            receipt = self.inspect(surface)
+        self._active = surface
+        return receipt
+
+    def verify(self, surface, text):
+        self.focus(surface)
+        receipt = surface.exchange("verify", seal=self._seal(surface), query=text)
+        samples = receipt.get("samples", [])
+        if not isinstance(samples, list) or "protected" in samples:
+            fail(409, "unsafe_focus")
+        if receipt.get("matched") is not True:
+            return False
+        if (not 1 <= len(samples) <= 3 or samples[-1] != "verified"
+                or any(k not in ("weak", "spacing", "split", "witnessedMiss", "witnessedLow") for k in samples[:-1])):
+            self.complete_samples = False
+        self.checks += 1
+        self.rereads += int(len(samples) > 1)
+        return True
+
+    def resize(self, surface, width):
+        if self._active is not surface:
+            fail(409, "focus_mismatch")
+        seal = self._seal(surface)
+        result = surface.exchange("resize", seal=seal, width=width)
+        if result.get("seal") != seal or result.get("width") != width:
+            fail(409, "outcome_unknown")
+        return result
+
+
 class Native:
     """Use only the signed host bridge. Never forward arbitrary UI events to the owner API."""
 
@@ -122,6 +237,9 @@ class Native:
         self.subject, self.check = subject, check
         self.base = {"path": target["bundle_path"], "bundle": target["bundle_id"]}
         self.window = None
+        self.document = None
+        self.recoveries = 0
+        self.group = None
         try:
             self.executable = mac_bridge_helper()
         except ValueError:
@@ -129,12 +247,16 @@ class Native:
 
     def exchange(self, action, **fields):
         self.check()
+        if self.group is not None and action in ("snapshot", "fill", "submit", "press", "sample"):
+            fields["seal"] = self.group._seal(self)
+        if self.document:
+            fields["document"] = self.document
         try:
             reply = run_bridge(
                 self.executable,
                 "practice",
-                # A read-only match may perform two accurate Vision passes on a cold start.
-                timeout=15 if action == "match" else 7,
+                # A read-only match may perform up to three accurate Vision passes on a cold start.
+                timeout=15 if action in ("match", "verify") else 7,
                 payload=json.dumps(dict(self.base, action=action, window=self.window, **fields)),
             )
             if reply.returncode:
@@ -142,6 +264,7 @@ class Native:
                 if code in {
                     "login_required",
                     "accessibility_permission_required",
+                    "window_pending",
                     "stale_control",
                     "control_unsupported",
                     "unsafe_focus",
@@ -156,17 +279,62 @@ class Native:
                 raise ValueError
         except (OSError, ValueError, subprocess.SubprocessError):
             fail(409, "outcome_unknown" if action != "snapshot" else "skill_unverified")
-        if self.window and result["window"] != self.window:
+        window = result["window"]
+        doc = result.get("document")
+        if self.document and action in ("snapshot", "locate") and doc != self.document:
+            fail(409, "document_mismatch")
+        if action == "locate":
+            if not self.document or not re.fullmatch(fr"{self.base['expectedPID']}:\d+", window):
+                fail(409, "document_mismatch")
+        elif self.window and window != self.window:
             fail(409, "focus_mismatch")
-        self.window = result["window"]
+        if not self.window and action == "snapshot" and doc:
+            if not (re.fullmatch(r"[1-9]\d*:\d+", window) and isinstance(doc, str)
+                    and re.fullmatch("[0-9a-f]{64}", doc)):
+                fail(409, "document_mismatch")
+            pid = int(window.split(":")[0])
+            if self.base.get("expectedPID", pid) != pid:
+                fail(409, "focus_mismatch")
+            self.base["expectedPID"] = pid
+            self.document = doc
+        self.window = window
         return result
 
     def observe(self):
+        if self.group is not None:
+            switches = self.group.switches
+            self.group.focus(self)
+            self.recoveries += self.group.switches - switches
+            snapshot = self.exchange("snapshot", query=self.subject)
+            self.group.inspect(self)
+            return snapshot
+        try:
+            return self.exchange("snapshot", query=self.subject)
+        except HTTPException as error:
+            if (not self.document or self.recoveries >= 2
+                    or error.detail not in ("focus_mismatch", "document_mismatch")):
+                raise
+        # The bridge independently checks document identity and uniqueness before raising.
+        self.recoveries += 1
+        # During transient app switches the bridge cannot inspect the other app.
+        # Only retry the scoped locator. Never activate a process or replay a press.
+        for delay in (0, .25, .5, .75):
+            if delay:
+                time.sleep(delay)
+            try:
+                self.exchange("locate", query=self.subject)
+                break
+            except HTTPException as error:
+                if error.detail != "focus_mismatch" or delay == .75:
+                    raise
+        self.check()
         return self.exchange("snapshot", query=self.subject)
 
     def match_visible(self, window, query):
         if self.window != window or self.subject != query:
             fail(409, "focus_mismatch")
+        if self.group is not None:
+            return self.group.verify(self, query)
         return self.exchange("match", query=query).get("matched") is True
 
     def sample_progress(self, target):
@@ -175,6 +343,8 @@ class Native:
     def perform(self, window, verb, target, query):
         if self.window != window:
             fail(409, "stale_control")
+        if self.group is not None:
+            self.group.inspect(self)
         if self.exchange(verb, target=target, query=query).get("posted") is not True:
             fail(409, "outcome_unknown")
 
@@ -269,7 +439,7 @@ def identities(apps):
     return {a["name"]: mac_bridge.bundle_identity(a) for a in apps}
 
 
-def recommendations(s, prefs, snapshot=None):
+def ranked_applications(s, prefs, snapshot=None, *, minimum=2):
     """The resource planner may propose an app. Only the consent queue can authorize execution."""
     if not prefs.desktop_enabled or "desktop" not in prefs.activities or not learning(s, prefs):
         return {}
@@ -281,13 +451,18 @@ def recommendations(s, prefs, snapshot=None):
         v = view(row)
         app = v["application"]
         if (
-            not v.get("training") and v["evidence"] >= 2
+            not v.get("training") and v["evidence"] >= minimum
             and snapshot.get(app) == v["identity"]
             and supported(s, v, stamp, lookup=snapshot.get)
         ):
             score = (v["evidence"], -v["attempts"], v["updated"], app)
-            rated[v["goal"]] = max(score, rated.get(v["goal"], ()))
-    return {goal: score[-1] for goal, score in rated.items()}
+            rated.setdefault(v["goal"], []).append(score)
+    return {goal: list(dict.fromkeys(score[-1] for score in sorted(scores,reverse=True)))
+            for goal,scores in rated.items()}
+
+
+def recommendations(s, prefs, snapshot=None):
+    return {goal: apps[0] for goal, apps in ranked_applications(s,prefs,snapshot).items()}
 
 
 def repertoire(s):
@@ -367,7 +542,10 @@ def valid(s, prefs, record):
     return True
 
 
-def perform(service, rid, prefs, guard, name, spec):
+def perform(service, rid, prefs, guard, name, spec, *, bound=None):
+    if steps := spec.get("pair"):
+        from . import desktop_workflow
+        return desktop_workflow.perform(service,rid,prefs,guard,steps)
     with service.db.sessions() as s:
         target = next((a for a in choices(s) if a["name"] == name), None)
         if not target or target["bundle_id"] != spec["identity"][0]:
@@ -405,13 +583,15 @@ def perform(service, rid, prefs, guard, name, spec):
                 fail(409, "home_stopped")
 
     def progress(count, mode):
+        if bound is not None:
+            return  # The enclosing workflow owns progress across applications.
         desktop_control.progress(service.db, rid, "replanning" if mode == "adapt" else "acting", issued=True)
 
     check()
     from contextlib import nullcontext
     from . import practice_lab
     manager = (practice_lab.workspace(service, target, spec, check, epoch) if spec.get("lesson")
-               else nullcontext(native_surface(service, target, spec, check, epoch)))
+               else nullcontext(bound if bound is not None else native_surface(service, target, spec, check, epoch)))
     try:
         with manager as surface:
             result = engine.solve(surface, spec["goal"], spec["subject"], check,
@@ -434,6 +614,7 @@ def perform(service, rid, prefs, guard, name, spec):
         application=name,
         summary=f"{name} · {engine.PROOFS[result['proof']]}。",
         skill_steps=result["attempts"],
+        target_recoveries=getattr(surface, "recoveries", 0),
     )
     if learn and result["route"]:
         details["_method"] = record

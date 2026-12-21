@@ -21,7 +21,28 @@ def valid(job):
                 and job['inputs']['signature'] == web_search.search_url() and job['inputs']['signature'])
 
 
-async def lookup(topic, guard):
+def passage(topic, page):
+    """Prefer literal evidence, then match reordered words in one small passage."""
+    terms = list(dict.fromkeys(topic.split()))
+    if not terms or len(terms) > 12:
+        return
+    def pattern(word):
+        return (r"(?<![a-z0-9_])" if word[0].isascii() and word[0].isalnum() else "") + re.escape(word) + (
+            r"(?![a-z0-9_])" if word[-1].isascii() and word[-1].isalnum() else "")
+    chunks = [" ".join(c.split()) for c in re.split(r"\n\s*\n", page[:30000])]
+    for words in ([topic], terms):
+        for chunk in chunks:
+            starts = {}
+            for m in re.finditer("|".join(map(pattern, sorted(words, key=len, reverse=True))), chunk, re.I):
+                starts[m[0].casefold()] = m.start()
+                left = min(starts.values())
+                if len(starts) == len(words) and m.end()-left <= 160:
+                    quote = chunk[max(0, left-40):m.end()+140]
+                    if not chat_search.PRIVATE.search(quote):
+                        return quote
+
+
+async def lookup(topic, guard, note=None):
     if not guard():
         return 'changed', ''
     try:
@@ -39,15 +60,16 @@ async def lookup(topic, guard):
             continue
         if host in hosts:
             continue
-        page = await chat_search.source_text(hit)
+        if note:
+            note('source')
+        try:
+            page = await chat_search.source_text(hit)
+        except (HTTPException, TimeoutError, OSError):
+            continue
         if not page or not guard():
             continue
-        text = ' '.join(page.split())
-        match = re.search(re.escape(topic), text, re.I)
-        if not match:
-            continue
-        quote = text[max(0, match.start()-40):match.end()+140]
-        if chat_search.PRIVATE.search(quote):
+        quote = passage(topic, page)
+        if not quote:
             continue
         excerpts.append(f'「{quote}」\n{url}')
         hosts.add(host)

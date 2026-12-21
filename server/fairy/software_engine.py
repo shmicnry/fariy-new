@@ -221,7 +221,12 @@ def solve(surface, goal, subject, check, route=(), *, rank=None, progress=None):
     waits = 0
     while observations < 35 and time.monotonic() < deadline:
         check()
+        generation = getattr(surface, "recoveries", 0)
         frame = surface.observe()
+        if getattr(surface, "recoveries", 0) > generation:
+            # Old node handles, playback samples and coordinates are no longer evidence.
+            window, clock, visual_checked = None, None, False
+            repairs += 1
         observations += 1
         check()
         if not window:

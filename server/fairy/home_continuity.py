@@ -177,7 +177,7 @@ def _actions(task, expired):
         return []
     if status == "unknown":
         return ["recheck"]
-    if task.get("desktop_steps") and task["attempts"] and status in ("blocked", "failed", "paused"):
+    if home_tasks.multi_step(task) and task["attempts"] and status in ("blocked", "failed", "paused"):
         return ["cancel"]
     if status == "paused":
         return ["resume", "cancel"]

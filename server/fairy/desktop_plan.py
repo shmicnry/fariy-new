@@ -155,6 +155,10 @@ def describe(task, activity, info, revision):
                   if info.get("desktop_revision") == revision and not info.get("desktop_stop")
                   and (state in ("running", "completed")
                        or info.get("verification") in ("visual_unstable", "visual_condition_unmet")) else None)
+    elif task and (pair := view(task).get("practice", {}).get("pair")):
+        from .desktop_workflow import labels as workflow_labels
+        steps = workflow_labels(pair)
+        state, done, vision = task.status, 0, None
     elif task and view(task).get("desktop_steps"):
         steps = labels(view(task)["desktop_steps"])
         state, done, vision = task.status, 0, None

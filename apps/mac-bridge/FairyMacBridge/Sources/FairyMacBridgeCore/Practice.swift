@@ -77,11 +77,25 @@ func practiceProcessMatches(expected: pid_t?, actual: pid_t) -> Bool {
     actual > 0 && (expected == nil || expected == actual)
 }
 
-private struct PracticeRequest: Decodable {
+struct PracticeRequest: Decodable {
+    let seal, peer: WindowSeal?
+    let width: Int?
     let expectedPID: pid_t?
+    let document: String?
+    let documentTag: TaskDocumentTag?
     let bundle, path, action: String
     let window, query: String?
     let target: PracticeNode?
+
+    func checkControlBinding(pid: pid_t) throws {
+        guard practiceProcessMatches(expected:expectedPID, actual:pid), documentTag == nil else { throw mismatch }
+        if let seal {
+            guard peer == nil, document == nil, expectedPID == pid,
+                  seal.matches(pid:pid,bundle:bundle,path:path,token:window),
+                  ["snapshot","fill","submit","press","sample","match"].contains(action)
+            else { throw mismatch }
+        }
+    }
 }
 
 private func describeControl(_ node: AXUIElement, anchor: String) throws -> PracticeNode? {
@@ -130,22 +144,40 @@ public func practice(_ data: Data) async throws -> [String:Any] {
     let op = try JSONDecoder().decode(PracticeRequest.self, from:data)
     guard AXIsProcessTrusted() else { throw BridgeError(errorDescription:"accessibility_permission_required") }
     guard desktopIdle() else { throw BridgeError(errorDescription:"desktop_interrupted") }
-    guard mayInspectTree(op.bundle), !["com.apple.terminal","com.apple.scripteditor2","com.apple.automator",
-            "com.apple.systempreferences","com.apple.keychainaccess","com.apple.passwords"].contains(op.bundle.lowercased()),
-          let app = NSWorkspace.shared.frontmostApplication, app.isActive, app.bundleIdentifier == op.bundle,
+    guard practiceBundle(op.bundle), op.documentTag == nil || op.action == "pin" else { throw mismatch }
+    if ["pin","resume","resize","inspect","verify"].contains(op.action) { return try await taskWindow(op) }
+    guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, app.bundleIdentifier == op.bundle,
           app.bundleURL?.resolvingSymlinksInPath().path == op.path else { throw mismatch }
     let pid = app.processIdentifier
-    guard practiceProcessMatches(expected:op.expectedPID, actual:pid) else { throw mismatch }
+    try op.checkControlBinding(pid:pid)
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.35)
-    let win = try focusedElement(root, kAXFocusedWindowAttribute)
+    let win: AXUIElement
+    if op.action == "locate" {
+        guard let key = op.document, op.expectedPID == pid,
+              op.window?.hasPrefix("\(pid):") == true, op.target == nil else { throw mismatch }
+        win = try await locateDocument(key, root:root, app:app)
+    } else {
+        win = try focusedElement(root, kAXFocusedWindowAttribute)
+    }
+    let doc = op.document ?? (op.seal == nil && standardDocumentWindow(win) ? documentHandle(win, app) : nil)
     let request = HomeRequest(activity:"desktop", action:"observe", bundleID:op.bundle)
     func token() throws -> String {
         guard !app.isTerminated, app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               CFEqual(win, try focusedElement(root, kAXFocusedWindowAttribute)) else { throw mismatch }
+        if let seal = op.seal {
+            let (_,liveWindow,current) = try inspectTaskWindow(pid,op.bundle,op.path,active:true)
+            try seal.require(live:current)
+            guard CFEqual(win,liveWindow) else { throw mismatch }
+            return current.window
+        }
+        if let doc {
+            guard standardDocumentWindow(win), documentHandle(win, app) == doc else { throw mismatch }
+        }
         return try activeWindowToken(request, pid:pid, window:win)
     }
     let initial = try token()
+    if op.action == "locate", let doc { return ["window":initial,"document":doc] }
     guard op.window == nil || op.window == initial else { throw mismatch }
     var queue: [(AXUIElement,String)] = [(win,"0")]
     var items: [PracticeNode] = [], refs = [String: AXUIElement]()
@@ -178,16 +210,8 @@ public func practice(_ data: Data) async throws -> [String:Any] {
             guard desktopIdle(), CGPreflightScreenCaptureAccess(), try token() == initial,
                   try bounds(win) == frame else { throw mismatch }
         }
-        let lines = try await readWindowLines(request, pid: pid, frame: frame, liveToken: initial, recheck: recheck)
-        let evidence = windowTextEvidence(lines, query: query)
-        if evidence == .recheck {
-            // Only resample a unique exact reading. A second weak result is never sufficient.
-            let second = try await readWindowLines(request, pid: pid, frame: frame, liveToken: initial,
-                                                   literalASCII: query.utf8.allSatisfy { $0 < 128 },
-                                                   recheck: recheck)
-            return ["window": initial, "matched": verifiedWindowText(second, query: query)]
-        }
-        return ["window": initial, "matched": evidence == .verified]
+        return ["window":initial,"matched":try await verifyVisibleText(request,pid:pid,frame:frame,token:initial,
+                                                                         query:query,recheck:recheck)]
     }
     if op.action == "snapshot" {
         // Never export pre-existing search text, only whether it equals this task's parameter.
@@ -196,8 +220,10 @@ public func practice(_ data: Data) async throws -> [String:Any] {
             if entry.role == "search" && !entry.value.isEmpty { copy.value = entry.value == op.query ? "match" : "occupied" }
             return copy
         }
-        return ["window":initial,"nodes":try JSONSerialization.jsonObject(with: JSONEncoder().encode(filtered)),
-                "truncated":truncated]
+        var snapshot: [String:Any] = ["window":initial, "truncated":truncated,
+            "nodes":try JSONSerialization.jsonObject(with: JSONEncoder().encode(filtered))]
+        if let doc { snapshot["document"] = doc }
+        return snapshot
     }
     guard !truncated, var selected = op.target, let node = refs[selected.anchor], let source = op.window else { throw staleControl }
     if op.action == "sample" {
@@ -208,7 +234,7 @@ public func practice(_ data: Data) async throws -> [String:Any] {
             guard desktopIdle(), try token() == initial else { throw staleControl }
             return CFEqual(try focusedElement(root,kAXFocusedUIElementAttribute),expected)
         }
-        guard try focused(previous), try describeControl(previous,anchor:button.anchor) == button,
+        guard try describeControl(previous,anchor:button.anchor) == button, try focused(previous),
               AXUIElementSetAttributeValue(node,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
         else { return ["window":initial] }
         try await Task.sleep(nanoseconds: 120_000_000)
@@ -225,7 +251,7 @@ public func practice(_ data: Data) async throws -> [String:Any] {
     }
     if selected.role == "search" && selected.value == "match" { selected.value = op.query ?? "" }
     _ = try selected.permits(op.action,query:op.query ?? "",source:source,current:initial,live:items)
-    guard desktopIdle(), try token() == initial, try describeControl(node,anchor:selected.anchor) == selected
+    guard desktopIdle(), try describeControl(node,anchor:selected.anchor) == selected, try token() == initial
     else { throw staleControl }
     let result: AXError
     switch op.action {
@@ -244,12 +270,118 @@ func verifiedWindowText(_ lines: [[String: Any]], query: String) -> Bool {
 
 enum WindowTextEvidence { case reject, recheck, verified }
 
-func windowTextEvidence(_ lines: [[String: Any]], query: String) -> WindowTextEvidence {
-    let labels = lines.compactMap { $0["text"] as? String }
-    guard !query.isEmpty, !PracticeNode.sensitive(query), labels.count == lines.count, !loginRequired(labels),
-          !labels.contains(where: PracticeNode.sensitive) else { return .reject }
-    let matches = lines.filter { ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == query }
-    guard matches.count == 1, let confidence = matches[0]["confidence"] as? Float,
-          (0.5...1).contains(confidence) else { return .reject }
-    return confidence >= 0.92 ? .verified : .recheck
+// Only these opaque categories may reach the caller. A segmentation hint
+// can request another capture but can never authorize a successful match.
+enum WindowTextSample: String {
+    case verified, weak, spacing, split, empty, missing, witnessedMiss, witnessedLow, ambiguous, protected, invalid, low
+
+    func withWitness(_ exact: Bool) -> Self {
+        self == .missing && exact ? .witnessedMiss : self
+    }
+
+    var evidence: WindowTextEvidence {
+        switch self {
+        case .verified: return .verified
+        case .weak, .spacing, .split, .witnessedMiss, .witnessedLow: return .recheck
+        default: return .reject
+        }
+    }
+}
+
+private func neighbours(_ left: [String:Any], _ right: [String:Any]) -> Bool {
+    func box(_ item: [String:Any]) -> CGRect? {
+        guard let x = item["x"] as? CGFloat, let y = item["y"] as? CGFloat,
+              let w = item["width"] as? CGFloat, let h = item["height"] as? CGFloat,
+              x >= 0, y >= 0, w > 0, h > 0, x+w <= 1, y+h <= 1 else { return nil }
+        return CGRect(x:x, y:y, width:w, height:h)
+    }
+    guard let a = box(left), let b = box(right) else { return false }
+    let gap = b.minX - a.maxX
+    let height = min(a.height, b.height)
+    return gap >= 0 && gap <= min(0.04,height) && abs(a.midY-b.midY) < height/3
+}
+
+func windowTextSample(_ lines: [[String: Any]], query: String, editorConfirmed: Bool = false) -> WindowTextSample {
+    let labels = lines.compactMap { ($0["text"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) }
+    guard labels.count == lines.count, !query.isEmpty, lines.count < 500 else { return .invalid }
+    guard !PracticeNode.sensitive(query), !loginRequired(labels) else { return .protected }
+    // Passive toolbar verbs alone do not veto a read-only match in a pinned,
+    // independently confirmed editor. Authentication prompts always stop it.
+    if editorConfirmed {
+        if labels.contains(where: {
+            $0.range(of: #"密码|口令|验证码|授权|安全验证|password|passcode|verification code|one.time code"#,
+                     options:[.caseInsensitive,.regularExpression]) != nil
+        }) { return .protected }
+    } else if labels.contains(where: PracticeNode.sensitive) { return .protected }
+
+    let compact = query.replacingOccurrences(of:" ", with:"")
+    guard !compact.isEmpty else { return .invalid }
+    var result: WindowTextSample?
+    for i in labels.indices {
+        let value = labels[i]
+        guard !value.isEmpty else { continue }
+        let exact = value == query
+        let spacing = !exact && value.replacingOccurrences(of:" ", with:"") == compact
+        let split = i+1 < labels.count && !labels[i+1].isEmpty &&
+            value + " " + labels[i+1] == query && neighbours(lines[i],lines[i+1])
+        guard exact || spacing || split else { continue }
+        guard result == nil else { return .ambiguous }
+        guard let confidence = lines[i]["confidence"] as? Float, (0...1).contains(confidence) else { return .invalid }
+        // Keep scanning after low confidence. A later duplicate invalidates both observations.
+        if confidence < 0.5 { result = .low; continue }
+        if split {
+            guard let second = lines[i+1]["confidence"] as? Float, (0...1).contains(second) else { return .invalid }
+            if second < 0.5 { result = .low; continue }
+            result = .split
+        } else if spacing {
+            result = .spacing
+        } else {
+            result = confidence >= 0.92 ? .verified : .weak
+        }
+    }
+    return result ?? (labels.allSatisfy(\.isEmpty) ? .empty : .missing)
+}
+
+func windowTextEvidence(_ lines: [[String: Any]], query: String, editorConfirmed: Bool = false) -> WindowTextEvidence {
+    windowTextSample(lines,query:query,editorConfirmed:editorConfirmed).evidence
+}
+
+@MainActor
+func confirmWindowText(_ sample: (CGFloat) async throws -> WindowTextEvidence) async throws -> Bool {
+    for scale: CGFloat in [1, 1, 0.75] {
+        switch try await sample(scale) {
+        case .verified: return true
+        case .reject: return false
+        case .recheck: continue
+        }
+    }
+    return false
+}
+
+func witnessedSample(_ lines: [[String:Any]], query: String, editorConfirmed: Bool,
+                     witness: () throws -> Bool) rethrows -> WindowTextSample {
+    let sample = windowTextSample(lines, query:query, editorConfirmed:editorConfirmed)
+    if sample == .missing { return sample.withWitness(try witness()) }
+    // Require agreement on a unique unmodified line. Spacing and split fragments
+    // cannot recover a low score. Success still requires a new verified image.
+    if sample == .low, lines.contains(where: { $0["text"] as? String == query }), try witness() {
+        return .witnessedLow
+    }
+    return sample
+}
+
+@MainActor
+func verifyVisibleText(_ request: HomeRequest, pid: pid_t, frame: CGRect, token: String,
+                       query: String, recheck: () throws -> Void, editorConfirmed: Bool = false,
+                       witness: () throws -> Bool = { false },
+                       report: (String) -> Void = { _ in }) async throws -> Bool {
+    var literal = false
+    return try await confirmWindowText { scale in
+        let lines = try await readWindowLines(request, pid: pid, frame: frame, liveToken: token,
+                                              literalASCII: literal, relativeScale: scale, recheck: recheck)
+        let sample = try witnessedSample(lines, query:query, editorConfirmed:editorConfirmed, witness:witness)
+        report(sample.rawValue)
+        literal = query.utf8.allSatisfy { $0 < 128 }
+        return sample.evidence
+    }
 }

@@ -38,7 +38,7 @@ def _target(task):
             or task["source"] or task.get("knowledge_id")):
         return None
     if spec := task.get("practice"):
-        if spec["goal"] not in ("find", "navigate"):
+        if spec.get("pair") or spec.get("proposed") or spec["goal"] not in ("find", "navigate"):
             return None
         fields = ("kind","space","desktop","activity","action","application","url","control","source")
         return {**{key:task[key] for key in fields},
@@ -166,7 +166,7 @@ def routine(s, task):
         return None
     if spec := task.get("practice"):
         subject = spec["subject"]
-        if (task["action"] != "observe" or spec["identity"] != identity
+        if (spec.get("pair") or spec.get("proposed") or task["action"] != "observe" or spec["identity"] != identity
                 or spec["goal"] not in ("find", "navigate", "read", "play")
                 or not software_engine.subject_ok(subject)
                 or software_engine.RISK.search(software_engine.norm(subject))

@@ -24,7 +24,7 @@ function officialArticle(url) {
         && (!cctv || day.replaceAll('-', '').slice(2) === cctv[2]);
 }
 
-function validBlock(block) {
+function validBlock(block, detailLimit) {
     if (!block || (block.title !== undefined && !string(block.title, 100))) return false;
     const fields = (...extra) => only(block, ['kind', 'title', ...extra]);
     const {kind, title, text, items, values, rows, url} = block;
@@ -35,9 +35,9 @@ function validBlock(block) {
             return fields('items') && array(items, 20) && items.every(item => string(item, 500));
         case 'metrics': case 'table':
             return fields('rows') && array(rows, 20) && (kind === 'metrics' || rows.length > 1)
-                && rows.every(row => array(row, 5) && row.length >= 2
+                && rows.every((row,i) => array(row, 5) && row.length >= 2
                     && row.length === (kind === 'metrics' ? 2 : rows[0].length)
-                    && row.every(cell => string(cell, 300)));
+                    && row.every((cell,j) => string(cell, i && j === 1 && kind === "table" && row.length === 2 ? detailLimit : 300)));
         case 'progress':
             return fields('values') && array(values, 1) && Number.isFinite(values[0])
                 && values[0] >= 0 && values[0] <= 100;
@@ -63,7 +63,7 @@ function publicURL(value) {
 
 function validDestinations({family,blocks,destinations:d}) {
     if (d === undefined) return true;
-    if (family !== 'catalog' || !only(d,['source','items']) || !array(d.items,200)) return false;
+    if (family !== 'catalog' || !only(d,['source','items']) || !array(d.items,10000)) return false;
     const url = publicURL(d.source);
     return !!url && blocks.every(b => b.kind === 'text' || b.kind === 'table')
         && blocks.reduce((n,b)=>n+(b.rows ? b.rows.length-1 : 0),0) === d.items.length
@@ -85,7 +85,9 @@ export function validDynamicCard(card) {
         && ['compact', 'standard', 'expanded'].includes(card.style)
         && array(card.actions, actions.length) && card.actions.every(name => actions.includes(name))
         && new Set(card.actions).size === card.actions.length
-        && array(card.blocks, 16) && card.blocks.every(validBlock) && validDestinations(card);
+        && array(card.blocks, card.family === 'catalog' && card.destinations ? 529 : 16) && card.blocks.every(block => validBlock(block,
+            card.family === "catalog" && Array.isArray(card.destinations?.items)
+                ? Math.max(300, Math.min(2000, Math.floor(400000 / Math.max(1, card.destinations.items.length)))) : 300)) && validDestinations(card);
 }
 
 function trendLine(values) {
@@ -189,13 +191,27 @@ function renderBody(el, card) {
         const rows = card.blocks.flatMap(b => b.kind === 'table' ? b.rows.slice(1) : []);
         const limit = card.style === 'expanded' ? 6 : 3;
         const more = el('details', undefined, 'dc-details');
-        more.append(el('summary', '其余 ' + (rows.length-limit) + ' 条'));
-        rows.forEach((row,i) => {
+        more.append(el('summary', '其余 ' + Math.max(0,rows.length-limit) + ' 条'));
+        if (rows.length > limit) more.append(el('small', '本卡已读 ' + rows.length + ' 条'));
+        // Keep the message lightweight even for long public directories.
+        let index = 0;
+        const appendPage = () => {
+          const end = Math.min(rows.length,index+100);
+          while (index < end) {
+            const i = index++, row = rows[i];
             const item = renderBlock(el, {kind:'text',text:row.join('\n')});
             const url = card.destinations?.items[i];
             if (url) item.append(catalogLink(el,url,'查看此条'));
             (i < limit ? body : more).append(item);
-        });
+          }
+          if (index < rows.length) {
+            const load = el('button', '继续显示 · 还剩 ' + (rows.length-index) + ' 条');
+            load.type = 'button';
+            load.onclick = () => { load.remove(); appendPage(); };
+            more.append(load);
+          }
+        };
+        appendPage();
         if (rows.length > limit) body.append(more);
         if (card.destinations) body.append(catalogLink(el,card.destinations.source,'来源入口，可能需重新查询'));
         for (const b of card.blocks.filter(b => b.kind === 'text').slice(1)) body.append(renderBlock(el, b));

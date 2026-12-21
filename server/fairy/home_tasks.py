@@ -203,7 +203,10 @@ def _policy(s, task):
             desktop_control.require_available(s)
         if practice := task.get("practice"):
             from .mac_bridge import launch_identity
-            if launch_identity(task["application"]) != practice["identity"]:
+            if practice.get("pair") or practice.get("role"):
+                from .desktop_workflow import resolve
+                resolve(s, practice.get("pair") or [practice])
+            elif launch_identity(task["application"]) != practice["identity"]:
                 fail(409, "home_preferences_changed")
         if any(step["activity"] not in prefs.activities for step in task.get("desktop_steps", [])):
             fail(403, "home_activity_denied")
@@ -397,9 +400,14 @@ def stop_tasks(db, s):
         _transition(db, s, row, "stop", "paused", approved=False, code="home_stopped")
 
 
+def multi_step(task):
+    """A single-step recheck cannot safely resume a partially executed plan."""
+    return bool(task.get("desktop_steps") or (task.get("practice") or {}).get("pair"))
+
+
 def _recheck(db, s, row, op, *, require_same_policy=False):
     task = view(row)
-    if task.get("practice", {}).get("lesson") or task.get("desktop_steps") and task["attempts"]:
+    if task.get("practice", {}).get("lesson") or (multi_step(task) and task["attempts"]):
         fail(409, "task_transition_denied")
     policy = _policy(s, task)
     if require_same_policy and policy != task["policy_revision"]:

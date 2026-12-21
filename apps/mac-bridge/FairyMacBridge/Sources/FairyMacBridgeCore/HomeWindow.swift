@@ -167,7 +167,7 @@ func scanWindow(
 
 @MainActor
 func readWindowLines(_ request: HomeRequest, pid: pid_t, frame: CGRect, liveToken: String?,
-                     literalASCII: Bool = false, recheck: () throws -> Void) async throws -> [[String: Any]] {
+                     literalASCII: Bool = false, relativeScale: CGFloat = 1, recheck: () throws -> Void) async throws -> [[String: Any]] {
     try connectWindowServer()
     try recheck()
     let shared = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -187,7 +187,7 @@ func readWindowLines(_ request: HomeRequest, pid: pid_t, frame: CGRect, liveToke
     // Never fall back to a display, a screen rectangle, or a different app.
     let filter = SCContentFilter(desktopIndependentWindow: target)
     let config = SCStreamConfiguration()
-    let scale = min(2, 1800 / max(frame.width, frame.height))
+    let scale = min(2, 1800 / max(frame.width, frame.height)) * relativeScale
     config.width = max(1, Int(frame.width * scale))
     config.height = max(1, Int(frame.height * scale))
     config.showsCursor = false

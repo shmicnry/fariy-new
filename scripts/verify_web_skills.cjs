@@ -21,7 +21,7 @@ function fixture(index, shape, hazard) {
     '<button type="button" onclick="window.wrong=true">支付</button>'+ (hazard||'')+
     '<h2></h2>'+outer+'<button id="more" hidden>'+next+'</button><script>'+
     'const rows='+JSON.stringify(rows)+',display=document.querySelector("tbody,section");'+
-    'go.onclick=()=>{if(document.querySelector("[type=search]").value!=="蓝帽"||document.querySelector("[type=date]").value!=="2027-04-02")return;'+
+    'go.onclick=()=>{window.submits=(window.submits||0)+1;if(document.querySelector("[type=search]").value!=="蓝帽"||document.querySelector("[type=date]").value!=="2027-04-02")return;'+
     'document.querySelector("h2").innerText="蓝帽 2027-04-02 共 "+rows.length+" 条";'+
     'setTimeout(()=>{display.innerHTML=rows.slice(0,3).join("");more.hidden=false},100)};'+
     'more.onclick=()=>{display.innerHTML=rows.slice('+(index%3===0?3:0)+').join("");more.hidden=true}</script>';
@@ -42,6 +42,7 @@ async function main(){
     const result=await observer.discover(p,{query,day:'2027-04-02',hints,price:true},observer.snapshot,documents);
     assert.equal(await p.evaluate(()=>!!window.wrong),false);
     if(hazard){assert.ok(result?.blocked);return}
+    assert.equal(await p.evaluate(()=>window.submits),1);
     assert.ok(result?.complete,'missing verified list: '+i+' '+shape+' '+JSON.stringify(result)?.slice(0,240));
     assert.deepEqual(result.bound,[query,'2027-04-02']);
     assert.equal(result.rows.length,4+i%6);

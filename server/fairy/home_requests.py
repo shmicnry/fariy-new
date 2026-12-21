@@ -99,7 +99,7 @@ def blocked_task(db, s, row):
         "skill_unverified", "skill_ambiguous", "desktop_interrupted", "stale_control", "focus_mismatch"
     }:
         return  # Preserve the failed receipt without asking for an unrelated permission.
-    if task.get("desktop_steps"):
+    if home_tasks.multi_step(task):
         return  # Never restore an already attempted plan from a single-step help card.
     code = task["code"]
     if (task["space"] != "life" or code not in HELP or code in ("outcome_unknown", "task_approval")

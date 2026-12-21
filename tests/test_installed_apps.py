@@ -59,3 +59,34 @@ def test_ordinary_app_discovery_does_not_enable_unverified_input(software):
     assert desktop_chat.parse("在Mac上打开Sample Studio然后删除文件") is None
     reply = send(client,"在Mac上打开Sample Studio")
     assert "Sample Studio" in reply["reply"] and "已按现有授权排队" in reply["reply"]
+
+
+def test_bundle_only_launch_is_unique_path_bound_and_does_not_fall_back_to_lookup(software, monkeypatch):
+    bridge,c,root = software
+    key = "org.example.SampleStudio"
+    c.put("/v2/config",json=dict(revision=0,mac_execute=True,mac_allowed_apps=[key])).raise_for_status()
+    calls = []
+
+    def stub(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(mac_bridge.subprocess, "run", stub)
+    for identifier in ("Sample Studio",key):
+        bridge.open_app(identifier)
+        assert calls[-1] == ["/usr/bin/open","-a",str(root/"Sample Studio.app")]
+    twin = root/"Other.app"/"Contents"
+    twin.mkdir(parents=True)
+    (twin/"Info.plist").write_bytes((root/"Sample Studio.app"/"Contents"/"Info.plist").read_bytes())
+    for denied in ("Sample Studio","Other",key,"Google Chrome"):
+        with pytest.raises(HTTPException,match="application_outside_allowlist"):
+            bridge.open_app(denied)
+    assert not any(a["allowed"] for a in bridge.applications()["applications"])
+    from fairy import software_skills
+    with c.app.state.service.db.sessions() as s:
+        assert not software_skills.choices(s)
+    c.put("/v2/config",json=dict(revision=1,mac_execute=True,mac_allowed_apps=["Sample Studio"])).raise_for_status()
+    twin.parent.rename(root/"SampleStudio.app")
+    with pytest.raises(HTTPException,match="application_outside_allowlist"):
+        bridge.open_app("Sample Studio")
+    assert len(calls)==2

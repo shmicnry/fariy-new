@@ -108,6 +108,14 @@ def state_dir() -> Path:
     return Path("var")
 
 
+def files_dir(state=None) -> Path:
+    if override := os.getenv("FAIRY_FILES_ROOT"):
+        return Path(override).absolute()
+    if data := os.getenv("FAIRY_DATA_ROOT"):
+        return area(Path(data), "files").absolute()
+    return (Path(state or state_dir()) / "files").absolute()
+
+
 def create_v12(root: Path) -> None:
     """Initialize an empty private staging folder, never merge into a user tree."""
     root.mkdir(mode=0o700, exist_ok=True)

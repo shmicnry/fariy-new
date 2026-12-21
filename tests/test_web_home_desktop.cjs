@@ -287,7 +287,7 @@ test('malformed or missing plan and vision clear independently, and all text sta
     assert.ok(stepList(home).children[0].textContent.includes(literal));
     assert.ok(home.all.some(n => n.role === 'status' && n.textContent.includes(literal)));
     assert.ok(!home.all.some(n => n.tag === 'img' || n.innerHTML));
-    for (const bad of [{steps: []}, {steps: Array(6).fill('打开预览')}, {steps: [{}]},
+    for (const bad of [{steps: []}, {steps: Array(9).fill('打开预览')}, {steps: [{}]},
         {completed: -1}, {completed: 4}, {status: '__proto__'}, {status: 'completed', completed: 0}]) {
         tick();
         calls.at(-1).resolve({...active, plan: {...plan, ...bad}, vision});
@@ -355,4 +355,56 @@ test('a hidden panel waits for a fresh observation and disposal clears it withou
     assert.equal(stepList(home), undefined);
     assert.equal(timers.size, 0);
     assert.equal(calls.length, 1);
+});
+
+test('eight verified steps can be rendered together', async t => {
+    const steps=Array.from({length:8},(_,i)=>'步骤 '+i);
+    const {home}=await setup(t,{...active,plan:{steps,status:'running',completed:5}});
+    assert.equal(stepList(home)?.children.length,8);
+    assert.equal(currentStep(home),stepList(home).children[5]);
+});
+
+test('dispatch is not proof that the first window action was issued', async t => {
+    const {home, calls, tick} = await setup(t, {...idle, stage:'dispatching', plan:{...plan, completed:0}});
+    assert.match(home.text, /Mac 桌面 · 准备启动/);
+    assert.match(home.text, /操作计划 · 准备启动/);
+    assert.equal(currentStep(home), undefined);
+    tick();
+    calls.at(-1).resolve({...active, revision:7, plan:{...plan,completed:0}});
+    await settle();
+    assert.match(home.text,/Mac 桌面 · 正在操作/);
+    assert.ok(currentStep(home));
+});
+
+test('window checks belong only to the current fully verified plan and clear on stale reads', async t => {
+    const evidence = {source: 'window_verification', checks: 4, rereads: 1, switches: 2, documents: 1};
+    const done = {...idle, stage: 'idle', plan: {...plan, status: 'completed', completed: plan.steps.length}, evidence};
+    const {home, calls, tick, hide} = await setup(t, done);
+    const clear = () => assert.doesNotMatch(home.all.map(n => n.textContent).join(' '), /窗口核验|重新读取成功/);
+    const refresh = async patch => {
+        tick();
+        calls.at(-1).resolve({...done, ...patch});
+        await settle();
+    };
+    assert.match(home.text, /窗口核验 4 次 · 切换窗口 2 次 · 文档副本 1 份/);
+    assert.match(home.text, /重新读取成功 1 次，未重复执行操作/);
+    for (const patch of [{source: 'simulated'}, {checks: 0}, {checks: 33}, {checks: true}, {rereads: 5},
+        {rereads: -1}, {documents: 5}, {documents: '1'}, {switches: 13}, {switches: 1.2}, {checks: undefined}]) {
+        await refresh({evidence: {...evidence, ...patch}});
+        clear();
+        assert.ok(stepList(home));
+    }
+    for (const patch of [{plan: null}, {plan}, {plan: {...done.plan, completed: 0}}, {stage: 'dispatching'},
+        {paused: true}, {running: true}, {enabled: false}, {evidence: null}]) {
+        await refresh(patch);
+        clear();
+    }
+    await refresh({evidence: {...evidence, rereads: 0}});
+    assert.match(home.text, /窗口核验 4 次/);
+    assert.doesNotMatch(home.text, /重新读取成功/);
+    await refresh({revision: done.revision - 1});
+    clear();
+    await refresh({});
+    hide(true);
+    clear();
 });

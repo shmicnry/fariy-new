@@ -2037,8 +2037,7 @@ def create_app(url=None, token=None, transport=None, secrets_dir=None):
             snapshot["attention"] = {"focus": items[0] if items else None, "alternatives": items[1:]}
         return snapshot
 
-    default_files = storage_layout.area(home_root, "files") if home_root else state_dir / "files"
-    file_root = Path(os.environ.get("FAIRY_FILES_ROOT") or default_files)
+    file_root = db.desktop_files
     from . import file_detail, file_plan, host_readings
     host_readings.register(service.read_tools, file_root)
 

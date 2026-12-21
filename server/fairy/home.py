@@ -13,7 +13,7 @@ from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import aliased
 
-from . import desktop_control, home_game, home_intent, home_library, home_spaces, initiative
+from . import desktop_control, home_game, home_intent, home_library, home_spaces, initiative, storage_layout
 from .home_desktop import HomeDesktop, desktop_idle, public_observation
 from .home_policy import (
     HomePreferences,
@@ -186,6 +186,9 @@ class HomeService(Service):
         super().__init__(db)
         self.semantic = semantic
         self.storage = FairyHome(state_dir)
+        # The API and background worker open independent stores.
+        if db is not None and not hasattr(db, "desktop_files"):
+            db.desktop_files = storage_layout.files_dir(state_dir)
 
     def lookup(self, query, limit=5, *, space="life"):
         """Run in an API thread. Recheck authorization and source versions after local inference."""
@@ -486,11 +489,12 @@ class HomeService(Service):
             prefs, host = preferences(s)
             activity = view(row)["activity"]
             method = details.pop("_method", None)
+            methods = details.pop("_paired_methods", []) if not method else [method]
             if practice_guard:
                 from . import software_skills
                 try:
                     practice_guard(s)
-                    if method and not software_skills.valid(s, prefs, method):
+                    if any(not software_skills.valid(s, prefs, m) for m in methods):
                         code = "home_stopped"
                 except HTTPException:
                     code = "home_stopped"
@@ -598,8 +602,8 @@ class HomeService(Service):
                     )
                     details["source_ids"] = [info["id"]]
                 if practice_guard:
-                    if method:
-                        software_skills.remember(self.db, s, method, row.id)
+                    for learned in methods:
+                        software_skills.remember(self.db, s, learned, row.id)
                 else:
                     _resolve(s, activity, operation=view(row).get("action", ""), application=application)
                 _change(row, "completed", **details, finished_at=now())
@@ -639,6 +643,9 @@ class HomeService(Service):
             if auto or not guard or desktop_steps or request.activity != "desktop" or request.action != "observe":
                 fail(409, "desktop_plan_approval_required")
             decision["practice_goal"] = practice["goal"]
+            if pair := practice.get("pair"):
+                from .desktop_workflow import labels as workflow_labels
+                decision["desktop_labels"] = workflow_labels(pair)
         if desktop_steps:
             from .desktop_plan import labels
 

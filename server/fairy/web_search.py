@@ -15,6 +15,25 @@ from .link_fetch import fetch_text as read_page
 _RUNTIME = Path.home() / "Library/Application Support/Fairy/browser-runtime"
 
 
+async def _stop_worker(proc):
+    # A cancelled communicate() can leave stdout paused above its high-water
+    # mark. Waiting for exit without draining can then block even after SIGKILL.
+    async def drain():
+        while await proc.stdout.read(65536):
+            pass
+        await proc.wait()
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, sig)
+        try:
+            await asyncio.wait_for(drain(), 1)
+            return
+        except TimeoutError:
+            continue
+
+
 async def _worker(script, payload, timeout):
     if not (_RUNTIME / "node_modules/playwright-core").is_dir():
         return None
@@ -31,10 +50,8 @@ async def _worker(script, payload, timeout):
                 if isinstance(payload, dict):
                     return payload
         finally:
-            if proc.returncode is None:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGTERM)
-                await proc.wait()
+            if proc.returncode is None or not proc.stdout.at_eof():
+                await _stop_worker(proc)
     except (OSError, ValueError, TimeoutError):
         return None
 

@@ -10,6 +10,7 @@ import plistlib
 import re
 import secrets
 import subprocess
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -86,6 +87,23 @@ def bundle_identity(app):
 def launch_identity(name):
     """Always rediscover the app before an action, even when planning had a snapshot."""
     return next((bundle_identity(app) for app in installed_apps() if app["name"] == name), None)
+
+
+def application_catalog(config):
+    """Resolve grants against the entire inventory, before role or skill filtering."""
+    allowed = set(config.get("mac_allowed_apps", []))
+    all_installed = bool(config.get("mac_execute") and config.get("mac_installed_apps"))
+    apps = installed_apps()
+    ids = Counter(a["bundle_id"].casefold() for a in apps)
+    names = {a["name"].casefold() for a in apps}
+
+    def eligible(app):
+        bundle, name = app["bundle_id"], app["name"]
+        return (all_installed or app["bundle_path"] in allowed
+                or (name in allowed and name.casefold() not in ids)
+                or (bundle in allowed and bundle.casefold() not in names and ids[bundle.casefold()] == 1))
+
+    return [dict(app, allowed=eligible(app)) for app in apps]
 
 
 def application_grants(config):
@@ -208,6 +226,7 @@ class MacBridge:
             "desktop_vision": bool(helper and helper.get("desktop_vision") is True),
             "desktop_prepare": bool(helper and helper.get("desktop_prepare") is True),
             "practice_pid": bool(helper and helper.get("practice_pid") is True),
+            "practice_seal": bool(helper and helper.get("practice_seal") is True),
             "desktop_practice": bool(helper and helper.get("desktop_practice") is True),
             "home_window_ocr": bool(helper and helper.get("home_window_ocr") is True),
             "wechat_read": native_chat and helper.get("wechat_read") is True,
@@ -227,39 +246,36 @@ class MacBridge:
 
     def applications(self):
         config = self._config()
-        allowed = set(config.get("mac_allowed_apps", []))
-        all_installed = bool(config.get("mac_execute") and config.get("mac_installed_apps"))
-        apps = installed_apps()
-        for app in apps:
-            app["allowed"] = all_installed or bool(allowed.intersection(app.values()))
-        return {"applications": apps, "allowlist_count": len(allowed),
-                "launch_available": bool(config.get("mac_execute") and (allowed or all_installed))}
+        apps = application_catalog(config)
+        count = len(set(config.get("mac_allowed_apps", [])))
+        return {"applications": apps, "allowlist_count": count,
+                "launch_available": bool(config.get("mac_execute") and (count or config.get("mac_installed_apps")))}
 
-    def open_app(self, name, *, desktop_revision=None):
+    def open_app(self, name, *, desktop_revision=None, document=None, expected_identity=None):
         revision = self.require_desktop(desktop_revision)
         config = self._config()
         if not config.get("mac_execute"):
             fail(409, "mac_execute_not_enabled")
         allowed = set(config.get("mac_allowed_apps", []))
-        applications = {
-            item["name"]: item["bundle_path"]
-            for item in self.applications()["applications"]
-        }
-        if name in allowed:
-            if name in applications:
-                flag, target = "-a", applications[name]
-            else:
-                flag, target = "-b", name
-        elif name in applications and (config.get("mac_installed_apps") or applications[name] in allowed):
-            flag, target = "-a", applications[name]
-        else:
+        # Resolve only the scanned bundle. Never let Launch Services choose
+        # an unobserved copy for a missing, ambiguous or stale identifier.
+        candidates = [app for app in self.applications()["applications"]
+                      if name == app["name"] or (name in allowed and name == app.get("bundle_id"))]
+        if len(candidates) != 1 or not candidates[0]["allowed"]:
             fail(403, "application_outside_allowlist")
+        target = candidates[0]["bundle_path"]
         self.require_desktop(revision)
         if self._config() != config:
             fail(409, "home_preferences_changed")
+        args = ["/usr/bin/open", "-a", target]
+        if document is not None:
+            document.check()
+            args.append(str(document.path))
+        if expected_identity is not None and bundle_identity(candidates[0]) != expected_identity:
+            fail(409, "home_preferences_changed")
         try:
             process = subprocess.run(
-                ["/usr/bin/open", flag, target],
+                args,
                 capture_output=True,
                 text=True,
                 timeout=5,

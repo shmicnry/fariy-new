@@ -22,6 +22,8 @@ class Command(NamedTuple):
     steps: tuple = ()
     condition: str = ""
     practice: tuple = ()
+    targets: tuple = ()
+    document: str = ''
 
 
 _APPS = {
@@ -40,16 +42,36 @@ def parse(text):
     if not text or len(text) > 180 or "\n" in text or "\r" in text:
         return None
     raw = unicodedata.normalize("NFKC", text).strip().rstrip("。!")
+    from . import desktop_workflow
+    if document := re.fullmatch(r"(?:请)?(?:帮我)?在\s*(?:后端)?Mac\s*(?:mini)?\s*上?\s*"
+                                r"(打开|交叉核对)共享文件「([^「」]*)」(.*)", raw, re.I):
+        from .desktop_documents import valid_name
+        verb, name, rest = document.groups()
+        # Never substitute a normalized filename for what the owner typed.
+        original = re.search(r"共享文件「([^「」]*)」", text)
+        if not valid_name(name) or not original or original[1] != name:
+            return Command("invalid_document")
+        if verb == "交叉核对" and re.fullmatch("中的「[^「」]+」",rest):
+            rest = "用查看器和编辑器核对"+rest[2:]
+        group = desktop_workflow.parse("在Mac上"+rest.lstrip(", "))
+        if (group and len(group)==2 and {slot.partition(" ")[0] for slot, _, _ in group} == {"查看器", "编辑器"}
+                and all(goal in ("verify", "layout") for _, goal, _ in group)):
+            return Command("enqueue", targets=group, document=name)
+        return Command("invalid_document")
+    if targets := desktop_workflow.parse(raw):
+        return Command("enqueue", targets=targets)
     match = re.fullmatch(
         r"(?:请)?(?:帮我|给我)?在\s*(?:后端)?Mac(?:\s*mini)?\s*上?\s*(?:用\s*(.{1,90}?)|自己选应用)\s*(搜索|查找|播放|阅读|进入栏目)\s*(.{1,80})",
         raw, re.I)
     if match:
         name, verb, subject = match.groups()
+        if desktop_workflow.compound_name(name):
+            return None
         from . import software_engine
         goal = {"搜索":"find","查找":"find","播放":"play","阅读":"read","进入栏目":"navigate"}[verb]
         subject = subject.removeprefix("《").removesuffix("》").strip()
         if ((name is None or re.fullmatch(r"\w[\w -]*(?:\.[\w-]+)*", name)) and software_engine.subject_ok(subject)
-                and not re.search(r"然后|接着|再帮我|[，,;；?!？]", subject)):
+                and not re.search(r"然后|接着|再帮我|并(?:且|帮我|删除|购买|发送)|[，,;；?!？]", subject)):
             return Command("enqueue", application=name or "", practice=(goal, subject))
         return None
     words = unicodedata.normalize("NFKC", text).strip().rstrip("。!").replace(" ", "").casefold()
@@ -148,6 +170,8 @@ def _previous_task(s, turn, data):
 
 def _apply(db, s, turn, data, command, audio, route):
     op = command.op
+    if op == "invalid_document" or (command.document and audio):
+        return "未打开文件。请用文字指定 Fairy 共享目录下的文本文件和要核对的内容。"
     if op == "status":
         return desktop_control.spoken_status(s)
     if audio and op in ("resume", "replace", "cancel", "redirect", "stop"):
@@ -187,12 +211,18 @@ def enqueue(db, s, command, topic, *, allow_grant):
     from . import desktop_plan
 
     prefs = home.check_enabled(s)
+    if command.targets:
+        from . import desktop_workflow
+        return desktop_workflow.enqueue(db, s, command.targets, topic, document=command.document)
     if command.practice:
         from . import software_skills
         goal, subject = command.practice
         application = command.application or software_skills.recommendations(s, prefs).get(goal)
         if not application:
-            return "暂时没有已复验且可用的方法。请在软件技能中选一个应用练习。", None
+            if goal == "find" and not software_skills.engine.RISK.search(software_skills.engine.norm(subject)):
+                from . import desktop_workflow
+                return desktop_workflow.enqueue(db,s,(("",goal,subject),),topic)
+            return "还没有可复验的方法，请指明要使用的应用。", None
         spec = software_skills.SoftwarePractice(application=application, goal=goal, subject=subject)
         task = software_skills.enqueue(db, s, spec, topic=topic, typed=allow_grant and bool(command.application))
         state = "已按现有授权排队" if task["status"] == "queued" else "待确认，请在求助卡核对操作范围"
@@ -253,5 +283,8 @@ def handle(db, s, turn, data):
         with s.begin_nested():
             reply = _apply(db, s, turn, data, command, audio, route)
     except HTTPException as exc:
-        reply = _PAUSED if exc.detail == "desktop_paused" else _SETTINGS
+        if exc.detail == "document_mismatch":
+            reply = "共享文件不可用或不是支持的文本格式。没有启动应用。"
+        else:
+            reply = _PAUSED if exc.detail == "desktop_paused" else _SETTINGS
     return reply, route

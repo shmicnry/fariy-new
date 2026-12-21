@@ -423,6 +423,25 @@ async def weather_reply(city, day, forecasts, router, count):
     return reply, {**route, "weather_city": city, "weather_day": day, "forecast_days": count}
 
 
+def list_gap(visit):
+    reasons = {
+        "ambiguous_region": "页面里有多张同样匹配的表格，请指定要看的表名或栏目。",
+        "scope_changed": "翻页时查询范围有变化，已停止合并。",
+        "conflict": "不同批次的条目或总数冲突，未合并。",
+        "scope": "页面范围与查询条件或记录内容未能对应。",
+        "no_stable_region": "页面未显示能稳定核对的列表。",
+        "unconfirmed": "未能确认页面操作后的结果。",
+    }
+    for code, explanation in reasons.items():
+        if code in getattr(visit, "gaps", ()):
+            return explanation
+    if visit.redirected:
+        return "来源发生跳转，目标页尚未核实。"
+    if visit.blocked:
+        return "来源限制了访问。"
+    return "当前未能核实列表。"
+
+
 async def list_lookup(visit, hits, keywords, day):
     visit.list_only = True
     try:
@@ -471,8 +490,12 @@ async def search_reply(keywords, router, weather=False, *, price_terms=None, day
             reply, used, verified = await verify_price(
                 hits, price_terms, day, visit if router.transport is None else None, partial=response["partial"])
         elif (visit and router.transport is None and re.search(r"列表|清单|目录|全部|所有|一览|列表页",keywords)
-              and (catalogue := await list_lookup(visit, hits, keywords, day))):
-            reply, used, verified = catalogue
+              and not weather):
+            catalogue = await list_lookup(visit, hits, keywords, day)
+            if catalogue:
+                reply, used, verified = catalogue
+            else:
+                reply, used = list_gap(visit), []
         elif weather:
             reply = f"暂时未能核实{keywords}的预报数据。可查看最新预报："
             used = [0]

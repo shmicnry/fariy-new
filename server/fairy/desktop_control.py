@@ -54,7 +54,7 @@ def require_available(s, expected=None):
 def snapshot(s):
     from . import desktop_plan
     from .home import _rows, host_active, preferences
-    from .home_tasks import _tasks
+    from .home_tasks import _receipt, _tasks
     from .initiative import DATA
     from .home_policy import LABELS
 
@@ -66,14 +66,25 @@ def snapshot(s):
         DATA["desktop_revision"].astext.is_not(None)
     ).limit(1))
     info = view(last) if last else {}
+    now = datetime.now(UTC)
     expired = bool(last and last.status == "running" and info.get("desktop_started_at")
-                   and datetime.now(UTC) - datetime.fromisoformat(info["desktop_started_at"]) >= timedelta(minutes=10))
+                   and now - datetime.fromisoformat(info["desktop_started_at"]) >= timedelta(minutes=10))
     running = bool(last and last.status == "running" and not expired)
     stopping = running and (not enabled or info["desktop_revision"] != revision or info.get("desktop_stop"))
     pending = ("queued", "awaiting_approval")
     task = s.scalar(_tasks().where(DATA["desktop"].astext == "true").order_by(
-        Record.status.in_(pending).desc(), Record.created_at.desc(), Record.id.desc(),
+        (Record.status == "running").desc(), Record.status.in_(pending).desc(),
+        Record.created_at.desc(), Record.id.desc(),
     ).limit(1))
+    # A worker claim precedes the idle check and activity receipt. Only a
+    # receipt proves native execution, even when another plan is waiting.
+    claim = view(task) if task and task.status == "running" and not running else None
+    preparing = claim is not None and _receipt(s, claim) is None
+    use_task = bool(task and not running and (
+        preparing or not last or task.status in pending or task.created_at > last.created_at
+    ))
+    if use_task:
+        expired = preparing and now >= datetime.fromisoformat(claim["lease_until"])
     stage = info.get("desktop_stage", "starting") if running else "idle"
     done = info.get("desktop_completed", 0)
     total = info.get("desktop_total", 0)
@@ -93,12 +104,24 @@ def snapshot(s):
                         else f"，已核对 {done}/{total} 个页面")
     elif not enabled:
         summary = "居家桌面操作尚未开启。"
+    elif preparing:
+        if claim.get("desktop_revision", 0) != revision:
+            stage, summary = "stopping", "已接管过 Mac，正在停止旧任务。"
+        else:
+            stage, summary = "dispatching", "正在准备 Mac 任务，尚未收到桌面操作回执。"
     elif task and task.status in pending:
         summary = ("有 Mac 任务待确认，请在「Fairy 的家」核对授权请求。"
                    if task.status == "awaiting_approval" else "有 Mac 任务正在排队，尚未执行。")
-    elif task and task.status == "blocked" and (not last or task.created_at > last.created_at):
+    elif use_task and task.status == "blocked":
         summary = ("无法确认 Mac 桌面空闲，任务未执行。请检查桌面会话和空闲状态。"
                    if view(task).get("code") == "desktop_busy" else "任务受阻，请到「Fairy 的家」查看任务记录。")
+    elif use_task:
+        summary = {
+            "paused": "Mac 任务已暂停，不会自动恢复。",
+            "cancelled": "Mac 任务已取消。",
+            "unknown": "Mac 任务结果待核实，不会自动重做。",
+            "failed": "Mac 任务失败，请查看任务记录。",
+        }.get(task.status, "没有可核实的桌面操作回执。")
     elif last:
         outcome = {
             "cancelled": "上次操作已停止，已发出的动作可能已生效。",
@@ -109,9 +132,6 @@ def snapshot(s):
         summary = outcome
     else:
         summary = "当前没有桌面活动。"
-    # A new plan may still be waiting for consent, or fail the idle check
-    # before creating an activity. Never splice an old receipt into its status.
-    use_task = (task and not running and (not last or task.status in pending or task.created_at > last.created_at))
     plan, vision = desktop_plan.describe(task, None if use_task else last, info, revision)
     if expired or paused or not enabled:
         vision = None
@@ -132,7 +152,20 @@ def snapshot(s):
                          summary=f"已核对 {verified} 步，{unconfirmed} 步待核实，{left} 步尚未执行。")
         if unconfirmed and (paused or expired or not running):
             summary += attention["summary"]
-    return dict(attention=attention, enabled=enabled, paused=paused, revision=revision, running=running, plan=plan, vision=vision,
+    evidence = None
+    proof = info.get("window_evidence")
+    if (isinstance(proof, dict) and enabled and not (paused or use_task or expired or running)
+            and last and task and task.status == last.status == "completed"
+            and plan and plan["completed"] == len(plan["steps"]) and info.get("desktop_revision") == revision
+            and not info.get("desktop_stop") and info.get("verification") == "skill_found"
+            and _receipt(s, view(task)) is last and info.get("desktop_observed_at")):
+        observed = datetime.fromisoformat(info["desktop_observed_at"])
+        limits = dict(checks=32, rereads=32, switches=12, documents=4)
+        if (timedelta() <= now - observed < timedelta(minutes=10)
+                and all(type(proof.get(k)) is int and 0 <= proof[k] <= limit for k, limit in limits.items())
+                and 0 < proof["checks"] and proof["rereads"] <= proof["checks"]):
+            evidence = dict(source="window_verification", **{k:proof[k] for k in limits})
+    return dict(evidence=evidence, attention=attention, enabled=enabled, paused=paused, revision=revision, running=running, plan=plan, vision=vision,
                 stage=stage, completed=done if running else 0, total=total if running else 0,
                 summary=summary)
 
@@ -177,7 +210,8 @@ def set_paused(db, s, pause, expected):
 
 def progress(db, rid, stage, completed=0, total=0, *, vision=None, issued=False):
     from .home import _change
-    if stage not in _STAGES or not 0 <= completed <= total <= 5:
+    from .document_roles import MAX_TARGETS
+    if stage not in _STAGES or not 0 <= completed <= total <= 2 * MAX_TARGETS:
         raise ValueError("invalid desktop progress")
     with db.tx() as s:
         row = s.get(Record, rid)
@@ -186,6 +220,8 @@ def progress(db, rid, stage, completed=0, total=0, *, vision=None, issued=False)
         require_available(s, view(row)["desktop_revision"])
         if view(row).get("desktop_stop"):
             fail(409, "desktop_interrupted")
+        if total > 5 and total != len(view(row).get("desktop_labels", [])):
+            raise ValueError("missing desktop plan")
         extra = {"desktop_vision": vision} if vision else {}
         _change(row, "running", desktop_stage=stage, desktop_observed_at=datetime.now(UTC).isoformat(),
                 desktop_issued=issued, desktop_completed=completed, desktop_total=total, **extra)

@@ -333,6 +333,14 @@ function showWork({api,el,button}, body, signal) {
                 row.append(el('strong',item.goal),el('small',workLabels[item.status] || '待核实'));
                 row.append(el('p',[item.result,item.method,displayTime(new Date(item.observed || item.due))]
                     .filter(Boolean).join(' · ')));
+                const trail = workProgress(item);
+                if (trail.length) {
+                    const detail = el('details');
+                    const time = item.updated ? displayTime(new Date(item.updated)) : '';
+                    detail.append(el('summary', [trail.at(-1),time].filter(Boolean).join(' · ')));
+                    for (const line of trail.slice(0,-1)) detail.append(el('p',line));
+                    row.append(detail);
+                }
                 const controls = workActions(item.status).filter(action =>
                     Array.isArray(item.actions) ? item.actions.includes(action) : item.resource !== 'desktop');
                 if (knownId(item.id)) for (const action of controls) {
@@ -346,7 +354,7 @@ function showWork({api,el,button}, body, signal) {
                         else render('agent/tasks/' + item.id, {revision:item.revision,action:'move',when:request.when});
                     }));
                 }
-                if (item.reason === 'no_evidence') row.append(el('small','未核实到匹配的公开原文'));
+                if (!trail.length && item.reason === 'no_evidence') row.append(el('small','未核实到匹配的公开原文'));
                 if (item.resource === 'desktop' && item.status === 'waiting') row.append(el('small','请在 Mac 任务中查看详情'));
                 body.append(row);
             }
@@ -356,4 +364,10 @@ function showWork({api,el,button}, body, signal) {
         } finally { pending = false; }
     };
     void render();
+}
+
+
+export function workProgress(item) {
+    const steps = Array.isArray(item.progress) ? item.progress.slice(-8) : [];
+    return [...steps, item.next_step].filter(x => typeof x === 'string' && x.length && x.length <= 80);
 }

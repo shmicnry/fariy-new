@@ -1,0 +1,54 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE);
+const observer=require('../../server/fairy/page_observer.cjs');
+(async()=>{
+ const browser=await chromium.launch({executablePath:process.env.CHROME_EXECUTABLE,chromiumSandbox:true});
+ try {
+  const page=await browser.newPage();
+  await page.route('**/*',r=>r.abort());
+  const read=async (html,query='Quartz')=>{
+   await page.setContent('<title>Catalog</title><main><h1>'+query+'</h1>'+html+'</main>');
+   return observer.discover(page,{query,price:false},observer.snapshot);
+  };
+  const defs=await read('<p>Total 2</p><dl><dt>North</dt><dd>17</dd><dt>South</dt><dd>42</dd></dl>');
+  assert.equal(defs?.rows?.length,2);
+  assert.equal(defs.complete,true);
+  assert.match(defs.scope,/Quartz/);
+  const distractor=await read('<section><h2>Other</h2><ul><li><strong>X</strong> old</li><li><strong>Y</strong> old</li></ul></section><section><h2>Quartz</h2><ul><li><strong>A</strong> new</li><li><strong>B</strong> new</li></ul></section>');
+  assert.deepEqual(distractor.rows.map(x=>x.label),['A','B']);
+  const inner=await read('<p>Total 6</p><div style="overflow:auto;height:55px" onscroll="this.querySelector(\'ul\').innerHTML=window.last"><ul><li style="height:60px"><strong>N</strong> 12</li><li><strong>S</strong> 21</li></ul></div><script>window.last=["E","W","A","B"].map(x=>"<li><strong>"+x+"</strong> 36</li>").join("")</script>');
+  assert.equal(inner.rows.length,6);
+  assert.equal(inner.complete,true);
+  const unrelated=await read('<aside>Total 2</aside><table><tr><td>a</td><td>10</td></tr><tr><td>b</td><td>11</td></tr></table>');
+  assert.ok(!unrelated.complete && !unrelated.total);
+  const changed=await read(`<p>Total 4</p><dl><dt>K</dt><dd>10</dd><dt>J</dt><dd>11</dd></dl><button onclick="document.querySelector('p').innerText='Total 5'; document.querySelector('dt').innerText='M'">Next</button>`);
+  assert.equal(changed.diagnosis,'scope_changed');
+  const pre=await read('<pre><a href="https://public.example/a">Nord</a>   2026-07-05   1 MiB\n<a href="https://public.example/b">East</a>  2026-07-06   2 MiB</pre>');
+  assert.equal(pre.rows?.length,2);
+  assert.equal(pre.rows[1].detail,'2026-07-06 2 MiB');
+  assert.ok(!pre.complete);
+  const duplicate=await read('<p>Total 4</p><dl><dt>X</dt><dd>1</dd><dt>Y</dt><dd>2</dd><dt>X</dt><dd>3</dd><dt>Z</dt><dd>4</dd></dl>');
+  assert.deepEqual(duplicate.rows?.map(x=>x.label),['Y','Z']);
+  assert.equal(duplicate.complete,false);
+  const table=(caption,label)=>'<table><caption>'+caption+'</caption><tr><th>Key</th><th>Amount</th></tr><tr><td>'+label+'</td><td>123</td></tr></table>';
+  const captioned=await read(table('Old','wrong')+table('Quartz','fresh'));
+  assert.equal(captioned.rows[0].label,'fresh');
+  const unsure=await read(table('East','one')+table('West','two')+'<dl><dt>Note</dt><dd>Irrelevant</dd></dl>');
+  assert.equal(unsure.diagnosis,'ambiguous_region');
+  assert(!unsure.rows);
+  const pageOnly=await read('<p>Page 1 of 2</p>'+table('Single','row'));
+  assert(!pageOnly.complete && !pageOnly.total);
+  const sparse=await read('<table aria-rowcount="35"><tr><td>North</td><td>15</td></tr></table>');
+  assert(!sparse.tableProof);
+  const repeated=await read('<table>'+Array.from({length:1251},(_,i)=>'<tr><td>Group</td><td>'+i+'</td></tr>').join('')+'</table>');
+  assert.equal(repeated.rows?.length,1251);
+  assert.equal(repeated.tableProof?.[1250][1],'1250');
+  assert(!repeated.complete);
+  const virtual=await read('<table aria-rowcount="40"><tr><td>A</td><td>1</td></tr><tr><td>A</td><td>2</td></tr></table>');
+  assert(!virtual.tableProof && !virtual.complete);
+  const gated=await read('<input type=password><dl><dt>User</dt><dd>Secret</dd></dl>');
+  assert.ok(gated.blocked && !gated.rows);
+  console.log('definition list, local relevance, inner scroll, protected stop passed');
+ } finally {await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});
